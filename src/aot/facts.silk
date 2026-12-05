@@ -65,6 +65,7 @@ import ast.kind {
   KindPropertySignature,
   KindShorthandPropertyAssignment,
   KindSlashToken,
+  KindStringKeyword,
   KindStringLiteral,
   KindThrowStatement,
   KindTildeToken,
@@ -101,6 +102,12 @@ pub const TY_F64: ValTy = 1
 
 /// First byte of static data in linear memory. Bytes `0..16` stay zero so a null pointer reads zeros.
 pub const DATA_BASE: u32 = 16
+
+/// Shape marker for a value known to be a string. It has no fields; string arithmetic is rejected.
+pub const SHAPE_STRING: i32 = -2
+
+/// Error-tag payload layout marker: fail sites disagree, so the layout is unknown.
+const SHAPE_MIXED: i32 = -3
 
 /// Every bit set: "any error tag" / "any service".
 pub const MASK_ALL: u64 = 0xFFFFFFFFFFFFFFFF
@@ -188,6 +195,8 @@ pub struct LocalVar {
   pub errTagLocal: i32,
   /// The binding is known to hold a closure (it was initialized from a lambda or a function).
   pub closure: bool,
+  /// For a closure whose body is an object literal: the layout of the struct it returns, else `-1`.
+  pub retShape: i32,
 }
 
 /// Stage 1 thin summary for one function declaration, completed by Stage 2.
@@ -214,9 +223,12 @@ pub struct FnSummary {
 pub struct ServiceSlot {
   pub name: String,
   pub globalIdx: u32,
+  /// Initial value: an integer, or raw IEEE-754 bits when `ty` is `TY_F64`.
   pub defaultValue: i64,
   /// Struct layout of a service object, or `-1` for a scalar service.
   pub shape: i32,
+  /// Value type of the slot: `TY_F64` when its `Layer.succeed` value is a float constant.
+  pub ty: ValTy,
 }
 
 /// Closed-world error tag. `id` is its integer in `$err_tag` (`1..N`, in source order).
@@ -238,6 +250,8 @@ pub struct ModuleGlobal {
   pub isConst: bool,
   /// The binding holds a closure record.
   pub closure: bool,
+  /// For a closure whose body is an object literal: the layout of the struct it returns, else `-1`.
+  pub retShape: i32,
 }
 
 /// Fixed struct layout: fields are 8-byte slots at `index * 8`.
@@ -766,6 +780,9 @@ pub struct ProgramFacts {
   /// union of every lifted lambda and every function used as a value. The module has no imports, so
   /// each `call_indirect` target is one of them, and an indirect call is an edge to this node.
   pub userFunctionCount: u32,
+  /// VibeLang's unqualified intrinsics (`succeed(x)`, `scoped(e)`, ...) are recognized only when the
+  /// file declares no variable or parameter with one of those names.
+  pub bareIntrinsics: bool,
 }
 
 impl ProgramFacts {
@@ -788,6 +805,7 @@ impl ProgramFacts {
       linkIterations: 0,
       hasUntaggedFail: false,
       userFunctionCount: 0,
+      bareIntrinsics: true,
     }
   }
 
@@ -956,20 +974,31 @@ impl ProgramFacts {
     return id
   }
 
+  /// Payload layout of tag `id`, or `-1` when it is a scalar, unknown, or differs between fail sites.
   pub fn tagShape(self: &Self, id: u32) -> i32 {
     if id == 0 {
       return -1
     }
-    return List<ErrorTag>.asSlice(&self.tags)[u32.toUsize(id - 1)].shape
+    let shape = List<ErrorTag>.asSlice(&self.tags)[u32.toUsize(id - 1)].shape
+    if shape < 0 {
+      return -1
+    }
+    return shape
   }
 
-  fn setTagShape(self: &mut Self, id: u32, shape: i32) -> () {
-    if id == 0 || shape < 0 {
+  /// Records the payload layout seen at one fail site of tag `id` (`-1` for a payload that is not
+  /// a struct literal). Sites that disagree leave the layout unknown.
+  fn mergeTagShape(self: &mut Self, id: u32, shape: i32) -> () {
+    if id == 0 {
       return ()
     }
     let slice = List<ErrorTag>.asMutSlice(&mut self.tags)
-    if slice[u32.toUsize(id - 1)].shape < 0 {
-      slice[u32.toUsize(id - 1)].shape = shape
+    let t = u32.toUsize(id - 1)
+    let seen = if shape < 0 { SHAPE_MIXED } else { shape }
+    if slice[t].shape == -1 {
+      slice[t].shape = seen
+    } else if slice[t].shape != seen {
+      slice[t].shape = SHAPE_MIXED
     }
   }
 
@@ -987,6 +1016,7 @@ impl ProgramFacts {
       globalIdx: slot,
       defaultValue: 0,
       shape: -1,
+      ty: TY_I64,
     })
     return slot
   }
@@ -1115,6 +1145,9 @@ impl ProgramFacts {
     if node.kind == KindTypeReference {
       return self.findShapeByName(sf.nodeText(node.a))
     }
+    if node.kind == KindStringKeyword {
+      return SHAPE_STRING
+    }
     return -1
   }
 
@@ -1164,6 +1197,18 @@ impl ProgramFacts {
     return -1
   }
 
+  /// Layout of the struct a lambda returns when its body is an object literal, else `-1`.
+  pub fn lambdaStructResult(self: &Self, sf: &SourceFile<'_>, lambdaId: NodeId) -> i32 {
+    if !isLambda(sf, lambdaId) {
+      return -1
+    }
+    let body = unwrapParens(sf, sf.arena.get(lambdaId).c)
+    if body.isSome() && sf.arena.get(body).kind == KindObjectLiteralExpression {
+      return self.shapeOfLiteral(sf, body)
+    }
+    return -1
+  }
+
   /// Finds a registered layout for literal `id`: the same field names in any order, and for every
   /// property that is itself a literal, the same nested layout (`nested[p]`).
   fn matchLiteralShape(self: &Self, sf: &SourceFile<'_>, id: NodeId, nested: &List<i32>) -> i32 {
@@ -1181,6 +1226,17 @@ impl ProgramFacts {
           if !info.found || (inner >= 0 && info.shape != inner) {
             all = false
             break
+          }
+          // An interface keeps its declared field types, so a literal that initializes an integer
+          // field with a float constant does not belong to it.
+          if prop.kind == KindPropertyAssignment && info.ty == TY_I64
+            && String.byteLength(String.view(&shapes[s].name)) > 0 {
+            let empty = List<LocalVar>.make()
+            let folded = self.constEval(sf, prop.b, &empty)
+            if folded.known && folded.ty == TY_F64 {
+              all = false
+              break
+            }
           }
           p = p + 1
         }
@@ -1298,7 +1354,7 @@ impl ProgramFacts {
       method = sf.nodeText(callee.b)
     } else if callee.kind == KindIdentifier {
       method = sf.nodeText(node.a)
-      if self.findFunc(method) >= 0 {
+      if !self.bareIntrinsics || self.findFunc(method) >= 0 {
         return I_NONE
       }
     } else {
@@ -1345,10 +1401,10 @@ impl ProgramFacts {
         return FailSite { kind: 1, nameNode: node.a, payload: NodeId.none() }
       }
     }
-    // `Tag(payload)` where `Tag` is a registered error tag and not a function
+    // `Tag(payload)` where `Tag` is a registered error tag and not a function or module binding
     if node.kind == KindCallExpression && sf.arena.get(node.a).kind == KindIdentifier {
       let name = sf.nodeText(node.a)
-      if self.findTag(name) != 0 && self.findFunc(name) < 0 {
+      if self.findTag(name) != 0 && self.findFunc(name) < 0 && !self.isModuleBinding(sf, name) {
         let payload = if node.list.count >= 1 { sf.arena.listAt(node.list, 0) } else { NodeId.none() }
         return FailSite { kind: 1, nameNode: node.a, payload: payload }
       }
@@ -1503,6 +1559,17 @@ impl ProgramFacts {
     ! OutOfMemoryError
     ? &mut Allocator {
     let root = sf.arena.get(sf.root)
+
+    // A binding named like an unqualified intrinsic would be mistaken for it: when the file
+    // declares one, only the `Effect.`-qualified forms are intrinsics.
+    let bareNames: [string; 10] = ["succeed", "fail", "gen", "catchAll", "catchTag", "provideService", "scoped", "acquireRelease", "addFinalizer", "sync"]
+    let mut bn: usize = 0
+    while bn < bareNames.length {
+      if (run countDecls(sf, sf.root, bareNames[bn])) > 0 {
+        self.bareIntrinsics = false
+      }
+      bn = bn + 1
+    }
 
     // Pass A: declarations in source order (functions, interfaces, VibeLang `error Tag`).
     let mut exportNext = false
@@ -1730,6 +1797,14 @@ impl ProgramFacts {
     let k = node.kind
     if k == KindObjectLiteralExpression {
       drop run self.registerLiteralShape(sf, id)
+      let mut p: u32 = 0
+      while p < node.list.count {
+        let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+        if prop.kind == KindPropertyAssignment && sf.nodeText(prop.a) == "_tag" && isStringLiteralKind(sf, prop.b) {
+          drop run self.registerTag(stringLiteralText(sf, prop.b))
+        }
+        p = p + 1
+      }
     }
     if k == KindThrowStatement {
       run self.collectFail(sf, node.a, fnRoot)
@@ -1813,11 +1888,14 @@ impl ProgramFacts {
       return ()
     }
     let node = sf.arena.get(id)
-    // VibeLang `throw Tag(payload)`: a call to a name that is neither a function nor a local.
+    // VibeLang `throw Tag(payload)`: a call to a name that is neither a function, a binding, nor a
+    // builtin. A name that a local may shadow is also an untagged failure of the call's result.
     if node.kind == KindCallExpression && sf.arena.get(node.a).kind == KindIdentifier {
       let name = sf.nodeText(node.a)
-      if self.findFunc(name) < 0 && self.intrinsicOf(sf, id) == I_NONE
-        && (run countDecls(sf, fnRoot, name)) == 0 && !self.isModuleBinding(sf, name) {
+      if (run countDecls(sf, fnRoot, name)) > 0 {
+        self.hasUntaggedFail = true
+      } else if self.findFunc(name) < 0 && self.intrinsicOf(sf, id) == I_NONE
+        && !self.isModuleBinding(sf, name) && name != "Number" && name != "BigInt" {
         drop run self.registerTag(name)
       }
     }
@@ -1828,13 +1906,14 @@ impl ProgramFacts {
     }
     let tagName = self.failTagName(sf, site)
     let tagId = run self.registerTag(tagName)
+    let mut payloadShape: i32 = -1
     if site.payload.isSome() {
       let payload = unwrapParens(sf, site.payload)
       if sf.arena.get(payload).kind == KindObjectLiteralExpression {
-        let shape = run self.registerLiteralShape(sf, payload)
-        self.setTagShape(tagId, shape)
+        payloadShape = run self.registerLiteralShape(sf, payload)
       }
     }
+    self.mergeTagShape(tagId, payloadShape)
   }
 
   /// Pass C: `const L = Layer.succeed(Service, value)` and module `let` / `const` bindings.
@@ -1863,15 +1942,26 @@ impl ProgramFacts {
             let valueId = unwrapParens(sf, sf.arena.listAt(call.list, 1))
             let mut value: i64 = 0
             let mut shape: i32 = -1
+            let mut slotTy: ValTy = TY_I64
             if sf.arena.get(valueId).kind == KindObjectLiteralExpression {
               shape = self.shapeOfLiteral(sf, valueId)
               value = u32.toI64(run self.staticObject(sf, valueId, -1))
             } else {
-              value = run self.staticScalar(sf, valueId, TY_I64)
+              // A float constant makes the slot an f64 global.
+              let empty = List<LocalVar>.make()
+              let folded = self.constEval(sf, valueId, &empty)
+              if folded.known && folded.ty == TY_F64 {
+                slotTy = TY_F64
+              }
+              if isStringLiteralKind(sf, valueId) {
+                shape = SHAPE_STRING
+              }
+              value = run self.staticScalar(sf, valueId, slotTy)
             }
             let services = List<ServiceSlot>.asMutSlice(&mut self.services)
             services[u32.toUsize(slot)].defaultValue = value
             services[u32.toUsize(slot)].shape = shape
+            services[u32.toUsize(slot)].ty = slotTy
             self.eliminatedOps = self.eliminatedOps + 1
           }
         }
@@ -1896,13 +1986,15 @@ impl ProgramFacts {
         } else if init.isSome() && isStringLiteralKind(sf, init) {
           value = ConstVal.int(u32.toI64(run self.internString(stringLiteralText(sf, init))))
           constKnown = isConst
+          shape = SHAPE_STRING
         } else if init.isSome() {
           let empty = List<LocalVar>.make()
           let folded = self.constEval(sf, init, &empty)
           if folded.known {
             value = folded
             constKnown = isConst
-            if decl.b.isNone() {
+            // Like a local: `number` takes the initializer's type; only `f64` forces a type.
+            if ty != TY_F64 {
               ty = folded.ty
             }
           } else {
@@ -1911,9 +2003,8 @@ impl ProgramFacts {
         }
         if ty == TY_F64 && value.ty == TY_I64 {
           value = ConstVal.float(i64.toF64(value.i))
-        } else if ty == TY_I64 && value.ty == TY_F64 {
-          value = ConstVal.int(f64.toI64(value.f))
         }
+        let closureResult = self.lambdaStructResult(sf, init)
         let owned = run String.copy(name)
         let slot = usize.toU32(List<ModuleGlobal>.length(&self.globals))
         run List<ModuleGlobal>.append(&mut self.globals, ModuleGlobal {
@@ -1924,6 +2015,7 @@ impl ProgramFacts {
           init: value,
           isConst: constKnown,
           closure: isClosure,
+          retShape: closureResult,
         })
       }
       d = d + 1
@@ -2144,6 +2236,15 @@ impl ProgramFacts {
         }
         if intrinsic == I_SCOPED {
           run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, true)
+          // Closing the scope runs finalizers here. They are closures: their failures are
+          // discarded, but the services they read are read by this function.
+          run List<CallEdge>.append(&mut self.edges, CallEdge {
+            caller: fnIdx,
+            callee: self.userFunctionCount,
+            errPass: 0,
+            envPass: envPass,
+            inScoped: true,
+          })
           return ()
         }
         if intrinsic == I_ACQUIRE_RELEASE || intrinsic == I_ADD_FINALIZER {
@@ -2185,7 +2286,7 @@ impl ProgramFacts {
         let name = sf.nodeText(calleeId)
         let shadowed = (run countDecls(sf, fnRoot, name)) > 0
         direct = self.findFunc(name)
-        if !shadowed && (direct >= 0 || name == "Number" || name == "BigInt" || self.findTag(name) != 0) {
+        if !shadowed && (direct >= 0 || name == "Number" || name == "BigInt") {
           closureCall = false
         }
       } else if callee.kind == KindPropertyAccessExpression && sf.arena.get(callee.a).kind == KindIdentifier
@@ -2242,8 +2343,24 @@ impl ProgramFacts {
       self.addLocalErr(fnIdx, errPass)
       return ()
     }
+    if site.kind == 0 {
+      // An untagged failure of a struct takes its tag from the struct's `_tag` field at run time.
+      // Only a constant payload is known to be the plain `Error` tag.
+      let empty = List<LocalVar>.make()
+      if !self.constEval(sf, exprId, &empty).known {
+        self.addLocalErr(fnIdx, errPass)
+        return ()
+      }
+    }
     let tagId = self.findTag(self.failTagName(sf, site))
     self.addLocalErr(fnIdx, tagBit(tagId) & errPass)
+    if site.kind == 1 && inner.isSome() && sf.arena.get(inner).kind == KindCallExpression
+      && (run countDecls(sf, fnRoot, sf.nodeText(site.nameNode))) > 0 {
+      // `fail(Name(x))` where a local may shadow the tag: the walker then raises the untagged
+      // `Error` with the call's result, so both tags count.
+      let untagged = tagBit(self.findTag("Error"))
+      self.addLocalErr(fnIdx, untagged & errPass)
+    }
   }
 
   // ---- Stage 2: Link ----

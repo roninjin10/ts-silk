@@ -2,9 +2,11 @@
 // Compiles the Effect.ts and VibeLang examples to WebAssembly with `ts-silk aot`, runs them, and
 // asserts every result. The benchmark checksums are verified against plain-JavaScript references.
 import { execFileSync } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
+import os from "node:os";
 import path from "node:path";
+import { cases as reviewCases2 } from "./effect-edge-cases/review-cases.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const bin = path.join(root, "build/aarch64-apple-darwin/release/ts-silk");
@@ -400,6 +402,38 @@ eq(closureParam.sections.has(4), true, "table section exists without table entri
 assert.throws(() => closureParam.exports.invoke(0n), WebAssembly.RuntimeError);
 assertions++;
 console.log(`  ✓ review.wasm + closure-param.wasm: all ${assertions - reviewStart} review regression assertions passed!`);
+
+// Second-review cases: each is compiled on its own. It either returns the listed values with no
+// diagnostics, or the compiler must refuse it with the listed diagnostic.
+{
+  const start = assertions;
+  const dir = mkdtempSync(path.join(os.tmpdir(), "ts-silk-review-"));
+  let refused = 0;
+  for (const c of reviewCases2) {
+    const input = path.join(dir, `${c.name}.ts`);
+    const output = path.join(dir, `${c.name}.wasm`);
+    writeFileSync(input, c.source);
+    execFileSync(bin, ["aot", input, "-o", output], { stdio: "pipe" });
+    const module = new WebAssembly.Module(readFileSync(output)); // must validate even when refused
+    const diagnostics = WebAssembly.Module.customSections(module, "ts-silk.diagnostics")
+      .map((buf) => new TextDecoder().decode(buf).trim())
+      .join("\n");
+    if (c.diagnostic) {
+      refused++;
+      eq(diagnostics.includes(c.diagnostic), true, `${c.name} (${c.about}) must be refused with "${c.diagnostic}", got: ${diagnostics || "no diagnostic"}`);
+      continue;
+    }
+    eq(diagnostics, "", `${c.name} (${c.about}) compiles without diagnostics`);
+    const ex = new WebAssembly.Instance(module).exports;
+    for (const [call, want, wantTag = 0] of c.checks) {
+      const got = call(ex);
+      eq(ex.__ts_silk_err_tag(), wantTag, `${c.name} ${call} error tag`);
+      eq(got, want, `${c.name} (${c.about}) ${call}`);
+      eq(ex.__ts_silk_scope_depth(), 0, `${c.name} ${call} finalizer stack`);
+    }
+  }
+  console.log(`  ✓ review-cases.mjs: ${reviewCases2.length} programs (${refused} refused with a diagnostic), all ${assertions - start} assertions passed!`);
+}
 
 // =================================================================================================
 // Benchmarks. Inputs are data-dependent, and each checksum must equal a plain-JS reference.

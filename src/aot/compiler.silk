@@ -17,7 +17,11 @@
 //!
 //! Value model: every value is an `i64` (integers, booleans, pointers to structs, strings, closures)
 //! or an `f64`. A value is float-typed when it comes from a float literal, an `f64`-annotated binding,
-//! or arithmetic on one. Integer `/` truncates.
+//! or arithmetic on one. Integer `/` truncates. `i64` widens to `f64` implicitly; `f64` narrows to
+//! `i64` only through `Math.trunc` / `floor` / `ceil` / `round`, and anywhere else it is a diagnostic.
+//!
+//! Anything the compiler cannot lower faithfully is reported in `AotOutput.diagnostics` (and in the
+//! `ts-silk.diagnostics` custom section) and lowered to a trap, never to a silently different value.
 //!
 //! Failure model: a failing function stores the tag in `$err_tag` and the payload in `$err_val`, then
 //! returns a dummy value. Call sites test `$err_tag` only when Link proved the callee can fail.
@@ -27,6 +31,7 @@ import aot.facts {
   ClosurePatch,
   ConstVal,
   ErrorTag,
+  FailSite,
   FnSummary,
   ModuleGlobal,
   ServiceSlot,
@@ -51,6 +56,7 @@ import aot.facts {
   LocalVar,
   MASK_ALL,
   ProgramFacts,
+  SHAPE_STRING,
   TY_F64,
   TY_I64,
   TierPure,
@@ -85,6 +91,8 @@ import aot.wasm_encoder {
   OP_F64_CEIL,
   OP_F64_CONVERT_I64_S,
   OP_F64_EQ,
+  OP_F64_GE,
+  OP_F64_SUB,
   OP_F64_FLOOR,
   OP_F64_LOAD,
   OP_F64_MAX,
@@ -287,6 +295,7 @@ struct VarInfo {
   constant: ConstVal,
   errTagLocal: i32,
   closure: bool,
+  retShape: i32,
 }
 
 impl Copy for VarInfo {}
@@ -320,6 +329,7 @@ impl Copy for Adapter {}
 struct TypeHint {
   nameNode: NodeId,
   ty: ValTy,
+  shape: i32,
 }
 
 impl Copy for TypeHint {}
@@ -416,8 +426,8 @@ struct FnCtx {
   resultTy: ValTy,
   /// Struct layout of the declared result, or `-1`.
   resultShape: i32,
-  /// The function is a lifted closure: its parameters and result are `i64`.
-  isClosure: bool,
+  /// The expression most recently lowered: where a conversion diagnostic points.
+  site: NodeId,
   root: NodeId,
 }
 
@@ -436,7 +446,7 @@ impl FnCtx {
       loops: List<LoopTarget>.make(),
       resultTy: resultTy,
       resultShape: -1,
-      isClosure: false,
+      site: NodeId.none(),
       root: root,
     }
     let fnTarget = Target { depth: 0, isFunction: true, resLocal: -1, resTy: resultTy, resShape: -1 }
@@ -467,13 +477,16 @@ impl FnCtx {
       constant: ConstVal.unknown(),
       errTagLocal: errTagLocal,
       closure: false,
+      retShape: -1,
     })
   }
 
-  /// Marks the most recent binding as holding a closure.
-  fn markClosure(self: &mut Self) -> () {
+  /// Marks the most recent binding as holding a closure that returns a struct of layout `retShape`
+  /// (`-1` when unknown).
+  fn markClosure(self: &mut Self, retShape: i32) -> () {
     let vars = List<LocalVar>.asMutSlice(&mut self.vars)
     vars[vars.length - 1].closure = true
+    vars[vars.length - 1].retShape = retShape
   }
 
   /// Allocates a Wasm local and binds `name` to it.
@@ -509,6 +522,7 @@ impl FnCtx {
       constant: slice[v].constant,
       errTagLocal: slice[v].errTagLocal,
       closure: slice[v].closure,
+      retShape: slice[v].retShape,
     }
   }
 
@@ -690,13 +704,6 @@ impl FnCtx {
     run self.zero(ty)
   }
 
-  effect fn coerceToResult(self: &mut Self, from: ValTy) -> ()
-    ! OutOfMemoryError
-    ? &mut Allocator {
-    let ty = self.resultTy
-    run self.coerce(from, ty)
-  }
-
   /// Opens a block that failures inside it branch out of.
   effect fn openFailBlock(self: &mut Self) -> ()
     ! OutOfMemoryError
@@ -808,8 +815,19 @@ impl AotCompiler {
     if k == KindObjectLiteralExpression {
       return self.facts.shapeOfLiteral(sf, inner)
     }
+    if isStringLiteralKind(sf, inner) {
+      return SHAPE_STRING
+    }
     if k == KindIdentifier {
       let name = sf.nodeText(inner)
+      let hints = List<TypeHint>.asSlice(&self.hints)
+      let mut h = hints.length
+      while h > 0 {
+        h = h - 1
+        if sf.nodeText(hints[h].nameNode) == name {
+          return hints[h].shape
+        }
+      }
       let vi = ctx.find(name)
       if vi >= 0 {
         return ctx.info(vi).shape
@@ -827,13 +845,40 @@ impl AotCompiler {
     if k == KindPropertyAccessExpression {
       return self.fieldOfAccess(sf, inner, ctx).shape
     }
-    if k == KindCallExpression && sf.arena.get(node.a).kind == KindIdentifier {
-      let name = sf.nodeText(node.a)
-      if ctx.find(name) < 0 {
-        let fi = self.facts.findFunc(name)
-        if fi >= 0 {
-          return List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(fi)].retShape
+    if k == KindConditionalExpression {
+      // Known only when both arms agree.
+      let whenTrue = self.shapeOf(sf, node.b, ctx)
+      if whenTrue == self.shapeOf(sf, node.c, ctx) {
+        return whenTrue
+      }
+      return -1
+    }
+    if k == KindCallExpression {
+      let intrinsic = self.facts.intrinsicOf(sf, inner)
+      if intrinsic == I_SUCCEED || intrinsic == I_SCOPED || intrinsic == I_PROVIDE_SERVICE
+        || intrinsic == I_PROVIDE || intrinsic == I_RUN || intrinsic == I_TAP
+        || intrinsic == I_ACQUIRE_RELEASE {
+        if node.list.count >= 1 {
+          return self.shapeOf(sf, sf.arena.listAt(node.list, 0), ctx)
         }
+        return -1
+      }
+      if (intrinsic == I_GEN || intrinsic == I_SYNC) && node.list.count >= 1 {
+        let lambda = unwrapParens(sf, sf.arena.listAt(node.list, 0))
+        if isLambda(sf, lambda) && sf.arena.get(sf.arena.get(lambda).c).kind != KindBlock {
+          return self.shapeOf(sf, sf.arena.get(lambda).c, ctx)
+        }
+        return -1
+      }
+      if intrinsic == I_NONE && sf.arena.get(node.a).kind == KindIdentifier {
+        let name = sf.nodeText(node.a)
+        if ctx.find(name) < 0 {
+          let fi = self.facts.findFunc(name)
+          if fi >= 0 {
+            return List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(fi)].retShape
+          }
+        }
+        return self.closureResultShape(sf, node.a, ctx)
       }
     }
     return -1
@@ -889,6 +934,10 @@ impl AotCompiler {
       if g >= 0 {
         return List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].ty
       }
+      let svc = self.facts.findService(name)
+      if svc >= 0 {
+        return List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].ty
+      }
       if name == "NaN" || name == "Infinity" {
         return TY_F64
       }
@@ -943,19 +992,24 @@ impl AotCompiler {
       if intrinsic == I_GEN || intrinsic == I_SYNC {
         let lambda = unwrapParens(sf, arg0)
         if isLambda(sf, lambda) {
-          return run self.lambdaResultTy(sf, lambda, ctx, TY_I64)
+          return run self.lambdaResultTy(sf, lambda, ctx, TY_I64, -1)
         }
         return run self.typeOf(sf, arg0, ctx)
       }
       if intrinsic == I_CATCH_ALL || intrinsic == I_CATCH_TAG {
         let handler = if intrinsic == I_CATCH_ALL { arg1 } else { arg2 }
+        let mut payloadShape: i32 = -1
+        if intrinsic == I_CATCH_TAG && isStringLiteralKind(sf, arg1) {
+          payloadShape = self.facts.tagShape(self.facts.findTag(stringLiteralText(sf, arg1)))
+        }
         let operandTy = run self.typeOf(sf, arg0, ctx)
-        let handlerTy = run self.applyResultTy(sf, handler, ctx, TY_I64, false)
+        let handlerTy = run self.applyResultTy(sf, handler, ctx, TY_I64, payloadShape, false)
         return joinTy(operandTy, handlerTy)
       }
       if intrinsic == I_MAP {
         let argTy = run self.typeOf(sf, arg0, ctx)
-        return run self.applyResultTy(sf, arg1, ctx, argTy, true)
+        let argShape = self.shapeOf(sf, arg0, ctx)
+        return run self.applyResultTy(sf, arg1, ctx, argTy, argShape, true)
       }
       if intrinsic != I_NONE {
         return TY_I64
@@ -965,6 +1019,9 @@ impl AotCompiler {
         let method = sf.nodeText(callee.b)
         if method == "sqrt" {
           return TY_F64
+        }
+        if method == "floor" || method == "ceil" || method == "trunc" || method == "round" {
+          return TY_I64
         }
         let mut ty: ValTy = TY_I64
         let mut a: u32 = 0
@@ -1022,7 +1079,11 @@ impl AotCompiler {
         if ty != TY_F64 && decl.c.isSome() {
           ty = run self.typeOf(sf, decl.c, ctx)
         }
-        run List<TypeHint>.append(&mut self.hints, TypeHint { nameNode: decl.a, ty: ty })
+        let mut shape = self.facts.annotationShape(sf, decl.b)
+        if shape == -1 {
+          shape = self.shapeOf(sf, decl.c, ctx)
+        }
+        run List<TypeHint>.append(&mut self.hints, TypeHint { nameNode: decl.a, ty: ty, shape: shape })
         d = d + 1
       }
       return TY_I64
@@ -1041,8 +1102,9 @@ impl AotCompiler {
     return TY_I64
   }
 
-  /// Result type of lambda `lambdaId` when inlined with a first argument of type `argTy`.
-  effect fn lambdaResultTy(self: &mut Self, sf: &SourceFile<'_>, lambdaId: NodeId, ctx: &FnCtx, argTy: ValTy) -> ValTy
+  /// Result type of lambda `lambdaId` when inlined with a first argument of type `argTy` and layout
+  /// `argShape`.
+  effect fn lambdaResultTy(self: &mut Self, sf: &SourceFile<'_>, lambdaId: NodeId, ctx: &FnCtx, argTy: ValTy, argShape: i32) -> ValTy
     ! OutOfMemoryError
     ? &mut Allocator {
     let mark = List<TypeHint>.length(&self.hints)
@@ -1052,6 +1114,7 @@ impl AotCompiler {
       run List<TypeHint>.append(&mut self.hints, TypeHint {
         nameNode: lambdaParamName(sf, lambdaId, p),
         ty: if p == 0 { argTy } else { TY_I64 },
+        shape: if p == 0 { argShape } else { -1 },
       })
       p = p + 1
     }
@@ -1067,7 +1130,7 @@ impl AotCompiler {
   }
 
   /// Result type of applying handler / mapper `fnId` to an argument of type `argTy` (see `emitApply`).
-  effect fn applyResultTy(self: &mut Self, sf: &SourceFile<'_>, fnId: NodeId, ctx: &FnCtx, argTy: ValTy, mustCall: bool) -> ValTy
+  effect fn applyResultTy(self: &mut Self, sf: &SourceFile<'_>, fnId: NodeId, ctx: &FnCtx, argTy: ValTy, argShape: i32, mustCall: bool) -> ValTy
     ! OutOfMemoryError
     ? &mut Allocator {
     let inner = unwrapParens(sf, fnId)
@@ -1075,7 +1138,7 @@ impl AotCompiler {
       return TY_I64
     }
     if isLambda(sf, inner) {
-      return run self.lambdaResultTy(sf, inner, ctx, argTy)
+      return run self.lambdaResultTy(sf, inner, ctx, argTy, argShape)
     }
     if sf.arena.get(inner).kind == KindIdentifier && ctx.find(sf.nodeText(inner)) < 0 {
       let fi = self.facts.findFunc(sf.nodeText(inner))
@@ -1191,7 +1254,7 @@ impl AotCompiler {
           if fi >= 0 && List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(fi)].usesScope {
             return true
           }
-          if !shadowed && (fi >= 0 || name == "Number" || name == "BigInt" || self.facts.findTag(name) != 0) {
+          if !shadowed && (fi >= 0 || name == "Number" || name == "BigInt") {
             closureCall = false
           }
         } else if callee.kind == KindPropertyAccessExpression && sf.arena.get(callee.a).kind == KindIdentifier
@@ -1282,7 +1345,7 @@ impl AotCompiler {
     let op = node.operatorKind
     if isTagAccess(sf, node.a) && isStringLiteralKind(sf, node.b) {
       let v = run self.emitExpr(sf, node.a, &mut ctx, false)
-      run ctx.coerce(v.ty, TY_I64)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
       run ctx.i64c(u32.toI64(self.facts.findTag(stringLiteralText(sf, node.b))))
       run ctx.op(compareOpcode(op, TY_I64))
       return ()
@@ -1290,16 +1353,44 @@ impl AotCompiler {
     if isTagAccess(sf, node.b) && isStringLiteralKind(sf, node.a) {
       run ctx.i64c(u32.toI64(self.facts.findTag(stringLiteralText(sf, node.a))))
       let v = run self.emitExpr(sf, node.b, &mut ctx, false)
-      run ctx.coerce(v.ty, TY_I64)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
       run ctx.op(compareOpcode(op, TY_I64))
       return ()
     }
     let ty = joinTy((run self.typeOf(sf, node.a, &ctx)), (run self.typeOf(sf, node.b, &ctx)))
     let left = run self.emitExpr(sf, node.a, &mut ctx, false)
-    run ctx.coerce(left.ty, ty)
+    run self.convert(sf, &mut ctx, left.ty, ty)
     let right = run self.emitExpr(sf, node.b, &mut ctx, false)
-    run ctx.coerce(right.ty, ty)
+    run self.convert(sf, &mut ctx, right.ty, ty)
+    let equality = op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken
+      || op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken
+    if !equality && (left.shape == SHAPE_STRING || right.shape == SHAPE_STRING) {
+      run self.facts.diag(sf, id, "string operands are not supported; strings only compare with === and !==")
+    }
     run ctx.op(compareOpcode(op, ty))
+  }
+
+  /// Converts the value on the stack from `from` to `to`. Widening `i64 -> f64` is implicit.
+  /// Narrowing `f64 -> i64` is never implicit, because it would silently drop the fraction: it is
+  /// reported. `Math.trunc`, `Math.floor`, `Math.ceil`, and `Math.round` are the explicit conversions.
+  effect fn convert(self: &mut Self, sf: &SourceFile<'_>, ctx: &mut FnCtx, from: ValTy, to: ValTy) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if from == TY_F64 && to == TY_I64 {
+      let site = ctx.site
+      run self.facts.diag(sf, site, "f64 value where an integer is expected; use Math.trunc(...) or declare the target f64")
+    }
+    run ctx.coerce(from, to)
+  }
+
+  /// Reports a value whose known struct layout differs from the interface it is declared as.
+  /// Layouts are fixed per interface, so one cannot stand in for another.
+  effect fn checkLayout(self: &mut Self, sf: &SourceFile<'_>, at: NodeId, actual: i32, declared: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if actual >= 0 && declared >= 0 && actual != declared {
+      run self.facts.diag(sf, at, "value has a different struct layout than its declared interface; structural subtyping is not supported")
+    }
   }
 
   /// Reports an unsupported construct and emits a trap in its place.
@@ -1322,6 +1413,7 @@ impl AotCompiler {
     }
     let node = sf.arena.get(id)
     let k = node.kind
+    ctx.site = id
 
     // Constant folding and propagation of `const` bindings.
     let folded = self.facts.constEval(sf, id, &ctx.vars)
@@ -1345,7 +1437,7 @@ impl AotCompiler {
     if isStringLiteralKind(sf, id) {
       let ptr = run self.facts.internString(stringLiteralText(sf, id))
       run ctx.i64c(u32.toI64(ptr))
-      return Val { ty: TY_I64, shape: -1 }
+      return Val { ty: TY_I64, shape: SHAPE_STRING }
     }
     if k == KindIdentifier {
       return run self.emitIdentifier(sf, id, &mut ctx)
@@ -1369,13 +1461,13 @@ impl AotCompiler {
       if op == KindMinusToken {
         if (run self.typeOf(sf, node.a, &ctx)) == TY_F64 {
           let v = run self.emitExpr(sf, node.a, &mut ctx, false)
-          run ctx.coerce(v.ty, TY_F64)
+          run self.convert(sf, &mut ctx, v.ty, TY_F64)
           run ctx.op(OP_F64_NEG)
           return Val { ty: TY_F64, shape: -1 }
         }
         run ctx.i64c(0)
         let v = run self.emitExpr(sf, node.a, &mut ctx, false)
-        run ctx.coerce(v.ty, TY_I64)
+        run self.convert(sf, &mut ctx, v.ty, TY_I64)
         run ctx.op(OP_I64_SUB)
         return Val { ty: TY_I64, shape: -1 }
       }
@@ -1387,7 +1479,7 @@ impl AotCompiler {
       }
       if op == KindTildeToken {
         let v = run self.emitExpr(sf, node.a, &mut ctx, false)
-        run ctx.coerce(v.ty, TY_I64)
+        run self.convert(sf, &mut ctx, v.ty, TY_I64)
         run ctx.i64c(-1)
         run ctx.op(OP_I64_XOR)
         return Val { ty: TY_I64, shape: -1 }
@@ -1416,27 +1508,27 @@ impl AotCompiler {
         let ty = (run self.typeOf(sf, id, &ctx))
         let tmp = run ctx.newLocal(wasmTy(ty))
         let left = run self.emitExpr(sf, node.a, &mut ctx, false)
-        run ctx.coerce(left.ty, ty)
+        run self.convert(sf, &mut ctx, left.ty, ty)
         run ctx.op1(OP_LOCAL_TEE, tmp)
         run ctx.truthy(ty)
         run ctx.openIf(wasmTy(ty))
         if op == KindAmpersandAmpersandToken {
           let right = run self.emitExpr(sf, node.b, &mut ctx, false)
-          run ctx.coerce(right.ty, ty)
+          run self.convert(sf, &mut ctx, right.ty, ty)
           run ctx.elseArm()
           run ctx.op1(OP_LOCAL_GET, tmp)
         } else {
           run ctx.op1(OP_LOCAL_GET, tmp)
           run ctx.elseArm()
           let right = run self.emitExpr(sf, node.b, &mut ctx, false)
-          run ctx.coerce(right.ty, ty)
+          run self.convert(sf, &mut ctx, right.ty, ty)
         }
         run ctx.end()
         return Val { ty: ty, shape: -1 }
       }
       if op == KindQuestionQuestionToken {
-        // No `null` / `undefined` values exist at run time, so the left operand always wins.
-        return run self.emitExpr(sf, node.a, &mut ctx, false)
+        // `null` and `undefined` are 0 at run time, indistinguishable from the number 0.
+        return run self.unsupported(sf, id, &mut ctx, "?? is not supported: null and undefined are 0 at run time")
       }
       let ty = if isBitwiseKind(op) || op == KindPercentToken {
         TY_I64
@@ -1448,9 +1540,12 @@ impl AotCompiler {
         return run self.unsupported(sf, id, &mut ctx, "unsupported binary operator")
       }
       let left = run self.emitExpr(sf, node.a, &mut ctx, false)
-      run ctx.coerce(left.ty, ty)
+      run self.convert(sf, &mut ctx, left.ty, ty)
       let right = run self.emitExpr(sf, node.b, &mut ctx, false)
-      run ctx.coerce(right.ty, ty)
+      run self.convert(sf, &mut ctx, right.ty, ty)
+      if left.shape == SHAPE_STRING || right.shape == SHAPE_STRING {
+        run self.facts.diag(sf, id, "string operands are not supported; strings only compare with === and !==")
+      }
       run ctx.op(opcode)
       return Val { ty: ty, shape: -1 }
     }
@@ -1466,15 +1561,16 @@ impl AotCompiler {
         return run self.emitExpr(sf, node.c, &mut ctx, tail)
       }
       let ty = joinTy((run self.typeOf(sf, node.b, &ctx)), (run self.typeOf(sf, node.c, &ctx)))
-      let shape = self.shapeOf(sf, node.b, &ctx)
       run self.emitCond(sf, node.a, &mut ctx)
       run ctx.openIf(wasmTy(ty))
       let whenTrue = run self.emitExpr(sf, node.b, &mut ctx, tail)
-      run ctx.coerce(whenTrue.ty, ty)
+      run self.convert(sf, &mut ctx, whenTrue.ty, ty)
       run ctx.elseArm()
       let whenFalse = run self.emitExpr(sf, node.c, &mut ctx, tail)
-      run ctx.coerce(whenFalse.ty, ty)
+      run self.convert(sf, &mut ctx, whenFalse.ty, ty)
       run ctx.end()
+      // The layout is known only when both arms agree.
+      let shape = if whenTrue.shape == whenFalse.shape { whenTrue.shape } else { -1 }
       return Val { ty: ty, shape: shape }
     }
 
@@ -1506,8 +1602,9 @@ impl AotCompiler {
     if svc >= 0 {
       // `yield* Service` -> one fixed `$AppEnv` global load.
       let shape = List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].shape
+      let slotTy = List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].ty
       run ctx.op1(OP_GLOBAL_GET, self.serviceGlobal(i32.toU32(svc)))
-      return Val { ty: TY_I64, shape: shape }
+      return Val { ty: slotTy, shape: shape }
     }
     let fi = self.facts.findFunc(name)
     if fi >= 0 {
@@ -1547,16 +1644,21 @@ impl AotCompiler {
     let prop = sf.arena.get(propId)
     if prop.kind == KindShorthandPropertyAssignment {
       let v = run self.emitExpr(sf, prop.a, &mut ctx, false)
-      run ctx.coerce(v.ty, fieldTy)
+      run self.convert(sf, &mut ctx, v.ty, fieldTy)
       return ()
     }
-    if sf.nodeText(prop.a) == "_tag" && isStringLiteralKind(sf, prop.b) {
+    if sf.nodeText(prop.a) == "_tag" {
       // `_tag` holds the integer tag id, so tag tests are integer comparisons.
+      if !isStringLiteralKind(sf, prop.b) {
+        run self.facts.diag(sf, propId, "_tag must be a string literal")
+        run ctx.op(OP_UNREACHABLE)
+        return ()
+      }
       run ctx.i64c(u32.toI64(self.facts.findTag(stringLiteralText(sf, prop.b))))
       return ()
     }
     let v = run self.emitExprAs(sf, prop.b, &mut ctx, fieldShape)
-    run ctx.coerce(v.ty, fieldTy)
+    run self.convert(sf, &mut ctx, v.ty, fieldTy)
   }
 
   /// Lowers `id`. An object literal whose properties fit `expectShape` (from an annotation, a
@@ -1652,7 +1754,7 @@ impl AotCompiler {
       run ctx.op(OP_DROP)
       return run self.unsupported(sf, id, &mut ctx, "field offset is ambiguous or unknown; annotate the value with an interface")
     }
-    run ctx.coerce(baseVal.ty, TY_I64)
+    run self.convert(sf, &mut ctx, baseVal.ty, TY_I64)
     run ctx.op(OP_I32_WRAP_I64)
     run ctx.loadField(field.ty, field.index)
     return Val { ty: field.ty, shape: field.shape }
@@ -1732,7 +1834,7 @@ impl AotCompiler {
       }
       let ptr = run ctx.newLocal(WASM_I32)
       let tmp = run ctx.newLocal(wasmTy(field.ty))
-      run ctx.coerce(baseVal.ty, TY_I64)
+      run self.convert(sf, &mut ctx, baseVal.ty, TY_I64)
       run ctx.op(OP_I32_WRAP_I64)
       run ctx.op1(OP_LOCAL_TEE, ptr)
       if compound {
@@ -1762,7 +1864,7 @@ impl AotCompiler {
       }
     } else {
       let v = run self.emitExpr(sf, valueId, &mut ctx, false)
-      run ctx.coerce(v.ty, ty)
+      run self.convert(sf, &mut ctx, v.ty, ty)
     }
     if op != KindEqualsToken {
       let opcode = arithOpcode(op, ty)
@@ -1810,20 +1912,34 @@ impl AotCompiler {
     }
     let closure = run ctx.newLocal(WASM_I64)
     let calleeVal = run self.emitExpr(sf, calleeId, &mut ctx, false)
-    run ctx.coerce(calleeVal.ty, TY_I64)
+    run self.convert(sf, &mut ctx, calleeVal.ty, TY_I64)
     run ctx.op1(OP_LOCAL_TEE, closure)
     let mut a: u32 = 0
     while a < node.list.count {
       let argId = sf.arena.listAt(node.list, a)
       let v = run self.emitExpr(sf, argId, &mut ctx, false)
-      if v.ty == TY_F64 {
-        run self.facts.diag(sf, argId, "f64 argument to a closure call; closure parameters are i64")
-      }
-      run ctx.coerce(v.ty, TY_I64)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
       a = a + 1
     }
     run self.emitClosureInvoke(&mut ctx, closure, node.list.count, tail)
-    return Val { ty: TY_I64, shape: -1 }
+    return Val { ty: TY_I64, shape: self.closureResultShape(sf, calleeId, &ctx) }
+  }
+
+  /// Layout of the struct returned by calling the closure named by `calleeId`, or `-1`.
+  fn closureResultShape(self: &Self, sf: &SourceFile<'_>, calleeId: NodeId, ctx: &FnCtx) -> i32 {
+    if calleeId.isNone() || sf.arena.get(calleeId).kind != KindIdentifier {
+      return -1
+    }
+    let name = sf.nodeText(calleeId)
+    let vi = ctx.find(name)
+    if vi >= 0 {
+      return ctx.info(vi).retShape
+    }
+    let g = self.facts.findGlobal(name)
+    if g >= 0 {
+      return List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].retShape
+    }
+    return -1
   }
 
   /// With the closure pointer and `argCount` `i64` arguments on the stack, pads the arguments to
@@ -1870,12 +1986,27 @@ impl AotCompiler {
       let paramShape = self.facts.annotationShape(sf, paramType)
       if argLocal >= 0 && p == 0 {
         run ctx.op1(OP_LOCAL_GET, i32.toU32(argLocal))
-        run ctx.coerce(argTy, paramTy)
+        run self.convert(sf, &mut ctx, argTy, paramTy)
       } else if p < argList.count {
         let v = run self.emitExprAs(sf, sf.arena.listAt(argList, p), &mut ctx, paramShape)
-        run ctx.coerce(v.ty, paramTy)
+        run self.checkLayout(sf, sf.arena.listAt(argList, p), v.shape, paramShape)
+        run self.convert(sf, &mut ctx, v.ty, paramTy)
       } else {
-        run ctx.zero(paramTy)
+        // Missing argument: a constant default value, else 0.
+        let defaultId = sf.arena.get(sf.arena.listAt(fnNode.list, p)).c
+        if defaultId.isSome() {
+          let noLocals = List<LocalVar>.make()
+          let folded = self.facts.constEval(sf, defaultId, &noLocals)
+          if folded.known {
+            run ctx.constant(folded)
+            run self.convert(sf, &mut ctx, folded.ty, paramTy)
+          } else {
+            run self.facts.diag(sf, defaultId, "default parameter value is not a compile-time constant")
+            run ctx.op(OP_UNREACHABLE)
+          }
+        } else {
+          run ctx.zero(paramTy)
+        }
       }
       p = p + 1
     }
@@ -1897,6 +2028,8 @@ impl AotCompiler {
     return Val { ty: retTy, shape: retShape }
   }
 
+  /// `Math.*`. `floor`, `ceil`, `trunc`, and `round` are the explicit float-to-integer conversions:
+  /// their result is an `i64`.
   effect fn emitMath(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> Val
     ! OutOfMemoryError
     ? &mut Allocator {
@@ -1908,11 +2041,11 @@ impl AotCompiler {
     let arg0 = sf.arena.listAt(node.list, 0)
     if method == "sqrt" {
       let v = run self.emitExpr(sf, arg0, &mut ctx, false)
-      run ctx.coerce(v.ty, TY_F64)
+      run self.convert(sf, &mut ctx, v.ty, TY_F64)
       run ctx.op(OP_F64_SQRT)
       return Val { ty: TY_F64, shape: -1 }
     }
-    if method == "floor" || method == "ceil" || method == "trunc" || method == "round" || method == "abs" {
+    if method == "floor" || method == "ceil" || method == "trunc" || method == "round" {
       let v = run self.emitExpr(sf, arg0, &mut ctx, false)
       if v.ty == TY_F64 {
         if method == "floor" {
@@ -1921,51 +2054,79 @@ impl AotCompiler {
           run ctx.op(OP_F64_CEIL)
         } else if method == "trunc" {
           run ctx.op(OP_F64_TRUNC)
-        } else if method == "abs" {
-          run ctx.op(OP_F64_ABS)
         } else {
-          // JavaScript rounds half up: floor(x + 0.5).
-          run ctx.body.f64Const(0x3FE0000000000000)
-          run ctx.op(OP_F64_ADD)
+          // Round half up, exactly: r = floor(x); x - r >= 0.5 ? r + 1 : r.
+          let x = run ctx.newLocal(WASM_F64)
+          let r = run ctx.newLocal(WASM_F64)
+          run ctx.op1(OP_LOCAL_TEE, x)
           run ctx.op(OP_F64_FLOOR)
+          run ctx.op1(OP_LOCAL_SET, r)
+          run ctx.op1(OP_LOCAL_GET, r)
+          run ctx.body.f64Const(0x3FF0000000000000)
+          run ctx.op(OP_F64_ADD)
+          run ctx.op1(OP_LOCAL_GET, r)
+          run ctx.op1(OP_LOCAL_GET, x)
+          run ctx.op1(OP_LOCAL_GET, r)
+          run ctx.op(OP_F64_SUB)
+          run ctx.body.f64Const(0x3FE0000000000000)
+          run ctx.op(OP_F64_GE)
+          run ctx.op(OP_SELECT)
         }
-        return Val { ty: TY_F64, shape: -1 }
-      }
-      if method == "abs" {
-        let tmp = run ctx.newLocal(WASM_I64)
-        run ctx.op1(OP_LOCAL_TEE, tmp)
-        run ctx.i64c(0)
-        run ctx.op1(OP_LOCAL_GET, tmp)
-        run ctx.op(OP_I64_SUB)
-        run ctx.op1(OP_LOCAL_GET, tmp)
-        run ctx.i64c(0)
-        run ctx.op(OP_I64_GT_S)
-        run ctx.op(OP_SELECT)
+        run ctx.body.truncSatF64ToI64()
       }
       return Val { ty: TY_I64, shape: -1 }
     }
-    if (method == "min" || method == "max") && node.list.count >= 2 {
-      let arg1 = sf.arena.listAt(node.list, 1)
-      let ty = joinTy((run self.typeOf(sf, arg0, &ctx)), (run self.typeOf(sf, arg1, &ctx)))
-      let left = run self.emitExpr(sf, arg0, &mut ctx, false)
-      run ctx.coerce(left.ty, ty)
-      if ty == TY_F64 {
-        let right = run self.emitExpr(sf, arg1, &mut ctx, false)
-        run ctx.coerce(right.ty, ty)
-        run ctx.op(if method == "min" { OP_F64_MIN } else { OP_F64_MAX })
+    if method == "abs" {
+      let v = run self.emitExpr(sf, arg0, &mut ctx, false)
+      if v.ty == TY_F64 {
+        run ctx.op(OP_F64_ABS)
         return Val { ty: TY_F64, shape: -1 }
       }
-      let a = run ctx.newLocal(WASM_I64)
-      let b = run ctx.newLocal(WASM_I64)
-      run ctx.op1(OP_LOCAL_TEE, a)
-      let right = run self.emitExpr(sf, arg1, &mut ctx, false)
-      run ctx.coerce(right.ty, ty)
-      run ctx.op1(OP_LOCAL_TEE, b)
-      run ctx.op1(OP_LOCAL_GET, a)
-      run ctx.op1(OP_LOCAL_GET, b)
-      run ctx.op(if method == "min" { OP_I64_LT_S } else { OP_I64_GT_S })
+      let tmp = run ctx.newLocal(WASM_I64)
+      run ctx.op1(OP_LOCAL_TEE, tmp)
+      run ctx.i64c(0)
+      run ctx.op1(OP_LOCAL_GET, tmp)
+      run ctx.op(OP_I64_SUB)
+      run ctx.op1(OP_LOCAL_GET, tmp)
+      run ctx.i64c(0)
+      run ctx.op(OP_I64_GT_S)
       run ctx.op(OP_SELECT)
       return Val { ty: TY_I64, shape: -1 }
+    }
+    if method == "min" || method == "max" {
+      // Fold over every argument, left to right.
+      let mut ty: ValTy = TY_I64
+      let mut a: u32 = 0
+      while a < node.list.count {
+        let argTy = run self.typeOf(sf, sf.arena.listAt(node.list, a), &ctx)
+        ty = joinTy(ty, argTy)
+        a = a + 1
+      }
+      let first = run self.emitExpr(sf, arg0, &mut ctx, false)
+      run self.convert(sf, &mut ctx, first.ty, ty)
+      let acc = run ctx.newLocal(WASM_I64)
+      let next = run ctx.newLocal(WASM_I64)
+      a = 1
+      while a < node.list.count {
+        if ty == TY_F64 {
+          let v = run self.emitExpr(sf, sf.arena.listAt(node.list, a), &mut ctx, false)
+          run self.convert(sf, &mut ctx, v.ty, ty)
+          run ctx.op(if method == "min" { OP_F64_MIN } else { OP_F64_MAX })
+        } else {
+          run ctx.op1(OP_LOCAL_SET, acc)
+          let v = run self.emitExpr(sf, sf.arena.listAt(node.list, a), &mut ctx, false)
+          run self.convert(sf, &mut ctx, v.ty, ty)
+          run ctx.op1(OP_LOCAL_SET, next)
+          run ctx.op1(OP_LOCAL_GET, acc)
+          run ctx.op1(OP_LOCAL_GET, next)
+          run ctx.op1(OP_LOCAL_GET, acc)
+          run ctx.op1(OP_LOCAL_GET, next)
+          run ctx.op(if method == "min" { OP_I64_LT_S } else { OP_I64_GT_S })
+          run ctx.op(OP_SELECT)
+        }
+        a = a + 1
+      }
+      return Val { ty: ty, shape: -1 }
     }
     return run self.unsupported(sf, id, &mut ctx, "unsupported Math function")
   }
@@ -2020,7 +2181,7 @@ impl AotCompiler {
       // Acquire first. Only a successful acquire registers its finalizer.
       let resource = run ctx.newLocal(WASM_I64)
       let v = run self.emitExpr(sf, arg0, &mut ctx, false)
-      run ctx.coerce(v.ty, TY_I64)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
       run ctx.op1(OP_LOCAL_SET, resource)
       run self.emitClosureValue(sf, arg1, &mut ctx)
       run ctx.op1(OP_LOCAL_GET, resource)
@@ -2039,7 +2200,7 @@ impl AotCompiler {
       let argTy = run self.typeOf(sf, arg0, &ctx)
       let value = run ctx.newLocal(wasmTy(argTy))
       let v = run self.emitExpr(sf, arg0, &mut ctx, false)
-      run ctx.coerce(v.ty, argTy)
+      run self.convert(sf, &mut ctx, v.ty, argTy)
       run ctx.op1(OP_LOCAL_SET, value)
       let mapped = run self.emitApply(sf, arg1, u32.wrappingToI32(value), argTy, v.shape, -1, true, &mut ctx)
       if intrinsic == I_TAP {
@@ -2078,15 +2239,12 @@ impl AotCompiler {
     if inner.isSome() && (mustCall || self.isKnownClosure(sf, inner, &ctx)) {
       let closure = run ctx.newLocal(WASM_I64)
       let callee = run self.emitExpr(sf, fnId, &mut ctx, false)
-      run ctx.coerce(callee.ty, TY_I64)
+      run self.convert(sf, &mut ctx, callee.ty, TY_I64)
       run ctx.op1(OP_LOCAL_TEE, closure)
       let mut argCount: u32 = 0
       if argLocal >= 0 {
-        if argTy == TY_F64 {
-          run self.facts.diag(sf, fnId, "f64 argument to a closure call; closure parameters are i64")
-        }
         run ctx.op1(OP_LOCAL_GET, i32.toU32(argLocal))
-        run ctx.coerce(argTy, TY_I64)
+        run self.convert(sf, &mut ctx, argTy, TY_I64)
         argCount = 1
       }
       run self.emitClosureInvoke(&mut ctx, closure, argCount, false)
@@ -2181,17 +2339,37 @@ impl AotCompiler {
         return ()
       }
     }
-    let site = self.facts.classifyFail(sf, exprId)
+    let mut site = self.facts.classifyFail(sf, exprId)
+    if site.kind == 1 && sf.arena.get(inner).kind == KindCallExpression
+      && ctx.find(sf.nodeText(site.nameNode)) >= 0 {
+      // `fail(name(x))` where `name` is a local closure: an untagged failure of its result.
+      site = FailSite { kind: 0, nameNode: NodeId.none(), payload: inner }
+    }
     let tagId = self.facts.findTag(self.facts.failTagName(sf, site))
+    let mut payloadShape: i32 = -1
     if site.payload.isSome() {
       let v = run self.emitExpr(sf, site.payload, &mut ctx, false)
-      run ctx.coerce(v.ty, TY_I64)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
+      payloadShape = v.shape
     } else {
       run ctx.i64c(0)
     }
-    run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_VAL)
-    run ctx.u32c(tagId)
-    run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    let tagField = self.facts.fieldOf(payloadShape, "_tag")
+    if site.kind == 0 && tagField.found {
+      // An untagged failure of a struct that carries `_tag`: the field holds the tag id.
+      let payload = run ctx.newLocal(WASM_I64)
+      run ctx.op1(OP_LOCAL_TEE, payload)
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_VAL)
+      run ctx.op1(OP_LOCAL_GET, payload)
+      run ctx.op(OP_I32_WRAP_I64)
+      run ctx.loadField(TY_I64, tagField.index)
+      run ctx.op(OP_I32_WRAP_I64)
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    } else {
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_VAL)
+      run ctx.u32c(tagId)
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    }
     run ctx.jumpFail()
   }
 
@@ -2217,13 +2395,14 @@ impl AotCompiler {
         self.elidedChecks = self.elidedChecks + 1
       }
     }
+    let payloadShape = self.facts.tagShape(tagId)
     let operandTy = run self.typeOf(sf, operandId, &ctx)
-    let handlerTy = run self.applyResultTy(sf, handlerId, &ctx, TY_I64, false)
+    let handlerTy = run self.applyResultTy(sf, handlerId, &ctx, TY_I64, payloadShape, false)
     let ty = joinTy(operandTy, handlerTy)
     let result = run ctx.newLocal(wasmTy(ty))
     run ctx.openFailBlock()
     let v = run self.emitExpr(sf, operandId, &mut ctx, true)
-    run ctx.coerce(v.ty, ty)
+    run self.convert(sf, &mut ctx, v.ty, ty)
     run ctx.op1(OP_LOCAL_SET, result)
     run ctx.closeFailBlock()
 
@@ -2253,9 +2432,8 @@ impl AotCompiler {
     }
     run ctx.i32c(0)
     run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
-    let payloadShape = self.facts.tagShape(tagId)
     let handled = run self.emitApply(sf, handlerId, payload, TY_I64, payloadShape, tagLocal, false, &mut ctx)
-    run ctx.coerce(handled.ty, ty)
+    run self.convert(sf, &mut ctx, handled.ty, ty)
     run ctx.op1(OP_LOCAL_SET, result)
     run ctx.end()
     if othersCanEscape && !tail {
@@ -2263,7 +2441,7 @@ impl AotCompiler {
       run ctx.failCheck()
     }
     run ctx.op1(OP_LOCAL_GET, result)
-    return Val { ty: ty, shape: v.shape }
+    return Val { ty: ty, shape: if handled.shape == v.shape { v.shape } else { -1 } }
   }
 
   /// `Effect.provideService(eff, Service, value)`: save the `$AppEnv` slot, set it, run `eff`, and
@@ -2294,17 +2472,18 @@ impl AotCompiler {
       }
     }
     let globalIdx = self.serviceGlobal(slot)
+    let slotTy = List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].ty
     let ty = (run self.typeOf(sf, operandId, &ctx))
-    let saved = run ctx.newLocal(WASM_I64)
+    let saved = run ctx.newLocal(wasmTy(slotTy))
     let result = run ctx.newLocal(wasmTy(ty))
     let value = run self.emitExpr(sf, valueId, &mut ctx, false)
-    run ctx.coerce(value.ty, TY_I64)
+    run self.convert(sf, &mut ctx, value.ty, slotTy)
     run ctx.op1(OP_GLOBAL_GET, globalIdx)
     run ctx.op1(OP_LOCAL_SET, saved)
     run ctx.op1(OP_GLOBAL_SET, globalIdx)
     run ctx.openFailBlock()
     let v = run self.emitExpr(sf, operandId, &mut ctx, true)
-    run ctx.coerce(v.ty, ty)
+    run self.convert(sf, &mut ctx, v.ty, ty)
     run ctx.op1(OP_LOCAL_SET, result)
     run ctx.closeFailBlock()
     run ctx.op1(OP_LOCAL_GET, saved)
@@ -2333,7 +2512,7 @@ impl AotCompiler {
     run ctx.op1(OP_LOCAL_SET, mark)
     run ctx.openFailBlock()
     let v = run self.emitExpr(sf, operandId, &mut ctx, true)
-    run ctx.coerce(v.ty, ty)
+    run self.convert(sf, &mut ctx, v.ty, ty)
     run ctx.op1(OP_LOCAL_SET, result)
     run ctx.closeFailBlock()
     run ctx.op1(OP_LOCAL_GET, mark)
@@ -2376,10 +2555,21 @@ impl AotCompiler {
     if fnNode.list.count > CLOSURE_ARGS {
       run self.facts.diag(sf, fnNode.a, "function with more than 4 parameters used as a closure")
     }
+    if retTy == TY_F64 {
+      run self.facts.diag(sf, fnNode.a, "function returning f64 used as a closure; closure results are i64")
+    }
     let mut body = ByteBuf.make()
     let mut p: u32 = 0
     while p < fnNode.list.count {
-      let paramTy = self.facts.annotationTy(sf, sf.arena.get(sf.arena.listAt(fnNode.list, p)).b)
+      let paramNode = sf.arena.get(sf.arena.listAt(fnNode.list, p))
+      let paramTy = self.facts.annotationTy(sf, paramNode.b)
+      if paramTy == TY_F64 {
+        run self.facts.diag(sf, fnNode.a, "function with an f64 parameter used as a closure; closure parameters are i64")
+      }
+      if paramNode.c.isSome() {
+        // A closure call pads missing arguments with 0, which would bypass the default.
+        run self.facts.diag(sf, fnNode.a, "function with a default parameter used as a closure")
+      }
       if p < CLOSURE_ARGS {
         run body.op1(OP_LOCAL_GET, p + 1)
         if paramTy == TY_F64 {
@@ -2448,7 +2638,6 @@ impl AotCompiler {
       run self.facts.diag(sf, lambdaId, "closure with more than 4 parameters")
     }
     let mut sub = run FnCtx.make(TY_I64, lambda.c)
-    sub.isClosure = true
     drop run sub.declare("$env", TY_I64, -1)
     let mut p: u32 = 0
     while p < CLOSURE_ARGS {
@@ -2483,6 +2672,7 @@ impl AotCompiler {
             constant: info.constant,
             errTagLocal: -1,
             closure: false,
+            retShape: -1,
           })
         } else if info.scalarObject {
           run self.facts.diag(sf, List<NodeId>.get(&uses, u), "closure captures a scalar-replaced object")
@@ -2511,7 +2701,7 @@ impl AotCompiler {
           }
           run sub.bind(name, local, info.ty, info.shape, tagLocal)
           if info.closure {
-            sub.markClosure()
+            sub.markClosure(info.retShape)
           }
         }
       }
@@ -2525,10 +2715,7 @@ impl AotCompiler {
       }
     } else {
       let v = run self.emitExpr(sf, lambda.c, &mut sub, true)
-      if v.ty == TY_F64 {
-        run self.facts.diag(sf, lambda.c, "closure returns f64; closure results are i64")
-      }
-      run sub.coerce(v.ty, TY_I64)
+      run self.convert(sf, &mut sub, v.ty, TY_I64)
     }
     let funcIdx = run self.addCompiledFunc("lambda", &sub, false)
     self.liftedClosures = self.liftedClosures + 1
@@ -2604,7 +2791,7 @@ impl AotCompiler {
       }
     }
     let v = run self.emitExpr(sf, id, &mut ctx, false)
-    run ctx.coerce(v.ty, TY_I64)
+    run self.convert(sf, &mut ctx, v.ty, TY_I64)
   }
 
   // ---- Statements ----
@@ -2707,23 +2894,19 @@ impl AotCompiler {
         run self.emitExpr(sf, node.a, &mut ctx, fnTail)
       }
       if target.isFunction {
-        if ctx.isClosure && v.ty == TY_F64 {
-          run self.facts.diag(sf, node.a, "closure returns f64; closure results are i64")
-        }
-        run ctx.coerceToResult(v.ty)
+        run self.checkLayout(sf, node.a, v.shape, resultShape)
+        let resultTy = ctx.resultTy
+        run self.convert(sf, &mut ctx, v.ty, resultTy)
         run ctx.op(OP_RETURN)
         return true
       }
       // `return` inside an inlined body: store the result and branch to the end of that body.
-      if v.ty == TY_F64 && target.resTy == TY_I64 {
-        run self.facts.diag(sf, node.a, "could not infer the f64 result of an inlined body; annotate the binding as f64")
-      }
       if target.resShape < 0 && v.shape >= 0 {
         let mut resolved = target
         resolved.resShape = v.shape
         ctx.setRetTop(resolved)
       }
-      run ctx.coerce(v.ty, target.resTy)
+      run self.convert(sf, &mut ctx, v.ty, target.resTy)
       run ctx.op1(OP_LOCAL_SET, i32.toU32(target.resLocal))
       run ctx.br(target.depth)
       return true
@@ -2872,6 +3055,7 @@ impl AotCompiler {
             constant: ConstVal.unknown(),
             errTagLocal: -1,
             closure: false,
+            retShape: -1,
           })
           self.scalarReplaced = self.scalarReplaced + 1
           d = d + 1
@@ -2894,20 +3078,22 @@ impl AotCompiler {
           && ctx.find(sf.nodeText(init)) < 0 && self.facts.findFunc(sf.nodeText(init)) >= 0)
       if decl.c.isSome() {
         let v = run self.emitExprAs(sf, decl.c, &mut ctx, declaredShape)
+        run self.checkLayout(sf, decl.c, v.shape, declaredShape)
         if !(annotated && annotatedTy == TY_F64) {
           ty = v.ty
         }
-        if shape < 0 {
+        if shape == -1 {
           shape = v.shape
         }
-        run ctx.coerce(v.ty, ty)
+        run self.convert(sf, &mut ctx, v.ty, ty)
       } else {
         run ctx.zero(ty)
       }
       let local = run ctx.declare(name, ty, shape)
       run ctx.op1(OP_LOCAL_SET, local)
       if holdsClosure {
-        ctx.markClosure()
+        let retShape = self.facts.lambdaStructResult(sf, init)
+        ctx.markClosure(retShape)
       }
       if folded.known && folded.ty == ty {
         // Constant propagation: later reads of this `const` fold to the immediate.
@@ -3173,6 +3359,52 @@ impl AotCompiler {
     drop run self.module.addFuncTyped(name, &params, WASM_I32, &locals, &b, true)
   }
 
+  /// Reports top-level statements that would not run: only declarations are compiled. VibeLang's
+  /// `error Name { ... }` and the `effect` word before a function are declaration syntax.
+  effect fn checkTopLevel(self: &mut Self, sf: &SourceFile<'_>) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let root = sf.arena.get(sf.root)
+    let mut i: u32 = 0
+    while i < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, i)
+      let stmt = sf.arena.get(stmtId)
+      let k = stmt.kind
+      let mut ok = k == KindFunctionDeclaration || k == KindVariableStatement || k == KindInterfaceDeclaration
+        || k == KindTypeAliasDeclaration || k == KindImportDeclaration || k == KindEmptyStatement
+      if k == KindExpressionStatement && sf.arena.get(stmt.a).kind == KindIdentifier {
+        let word = sf.nodeText(stmt.a)
+        if word == "effect" && i + 1 < root.list.count
+          && sf.arena.get(sf.arena.listAt(root.list, i + 1)).kind == KindFunctionDeclaration {
+          ok = true
+        }
+        if word == "error" && i + 1 < root.list.count {
+          // `error Name` and its optional `{ fields }` block.
+          ok = true
+          i = i + 1
+          if i + 1 < root.list.count && sf.arena.get(sf.arena.listAt(root.list, i + 1)).kind == KindBlock {
+            i = i + 1
+          }
+        }
+      }
+      if !ok {
+        run self.facts.diag(sf, stmtId, "top-level statement is not executed; only declarations are compiled")
+      }
+      i = i + 1
+    }
+  }
+
+  /// Whether user function `fnIdx` can be exported under its own name. Reserved names and a second
+  /// function of the same name would make the export section invalid.
+  fn exportNameAllowed(self: &Self, sf: &SourceFile<'_>, fnIdx: usize) -> bool {
+    let fnNode = sf.arena.get(List<FnSummary>.asSlice(&self.facts.functions)[fnIdx].nodeId)
+    let name = sf.nodeText(fnNode.a)
+    if name == "memory" || String.startsWith(name, "__ts_silk_") {
+      return false
+    }
+    return self.facts.findFunc(name) == usize.toI32(fnIdx)
+  }
+
   /// Compiles a parsed TypeScript / Effect.ts / VibeLang `SourceFile` to standalone `.wasm` bytecode.
   pub effect fn compileToWasm<'src>(sf: &SourceFile<'src>) -> AotOutput
     ! OutOfMemoryError
@@ -3184,6 +3416,7 @@ impl AotCompiler {
     // Stage 1 + 2: Scan, then Link to a fixed point.
     run c.facts.scan(sf)
     c.facts.link()
+    run c.checkTopLevel(sf)
 
     // Stage 3: Plan globals, runtime function indices, and user function signatures.
     drop run c.module.addGlobal(WASM_I32, true, 0) // GLOBAL_ERR_TAG
@@ -3194,7 +3427,11 @@ impl AotCompiler {
     let mut si: usize = 0
     while si < serviceCount {
       let value = List<ServiceSlot>.asSlice(&c.facts.services)[si].defaultValue
-      drop run c.module.addGlobal(WASM_I64, true, value)
+      if List<ServiceSlot>.asSlice(&c.facts.services)[si].ty == TY_F64 {
+        drop run c.module.addGlobalF64(true, i64.wrappingToU64(value))
+      } else {
+        drop run c.module.addGlobal(WASM_I64, true, value)
+      }
       si = si + 1
     }
     let globalCount = List<ModuleGlobal>.length(&c.facts.globals)
@@ -3223,7 +3460,13 @@ impl AotCompiler {
     let mut fi: usize = 0
     while fi < fnCount {
       let fnNodeId = List<FnSummary>.asSlice(&c.facts.functions)[fi].nodeId
-      let exported = List<FnSummary>.asSlice(&c.facts.functions)[fi].exported
+      let mut exported = List<FnSummary>.asSlice(&c.facts.functions)[fi].exported
+      if exported && !c.exportNameAllowed(sf, fi) {
+        run c.facts.diag(sf, sf.arena.get(fnNodeId).a, "export name is reserved or already exported")
+        exported = false
+        let fns = List<FnSummary>.asMutSlice(&mut c.facts.functions)
+        fns[fi].exported = false
+      }
       let usesScope = List<FnSummary>.asSlice(&c.facts.functions)[fi].usesScope
       let retTy = List<FnSummary>.asSlice(&c.facts.functions)[fi].retTy
       if List<FnSummary>.asSlice(&c.facts.functions)[fi].tier == TierPure {
@@ -3567,4 +3810,51 @@ test effect fn handlerEliminationNeedsPureArguments() -> ()
   let failingArg = "function identity(x: number): number { return x; }\nexport function f(a: number): number { return Effect.catchTag(identity(Effect.fail(\"E\")), \"E\", () => 42); }\n"
   let outFailing = run compileSource(failingArg) |> Effect.provideMut<Allocator>(&mut allocator)
   run Testing.expect(outFailing.deadBranches == 0, "handler kept: the argument can fail")
+}
+
+effect fn diagnosticCount(src: string) -> usize
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let out = run compileSource(src)
+  return List<String>.length(&out.diagnostics)
+}
+
+test effect fn narrowingF64IsNeverImplicit() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let implicit = run diagnosticCount("export function f(x: number): number { return x * 0.5; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(implicit == 1, "returning f64 from a number function is reported")
+  let explicit = run diagnosticCount("export function f(x: number): number { return Math.trunc(x * 0.5); }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(explicit == 0, "Math.trunc is the explicit conversion")
+  let widening = run diagnosticCount("type f64 = number;\nexport function f(x: number): f64 { const y: f64 = x; return y + 1; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(widening == 0, "i64 widens to f64 implicitly")
+  let assigned = run diagnosticCount("type f64 = number;\nexport function f(): f64 { let x = 0; x = x + 0.5; return x; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(assigned == 1, "assigning f64 to an integer binding is reported")
+}
+
+test effect fn refusesWhatItCannotLowerFaithfully() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let topLevel = run diagnosticCount("let x = 0;\nx = 5;\nexport function f(): number { return x; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(topLevel == 1, "top-level statement")
+  let nullish = run diagnosticCount("export function f(a: number): number { return a ?? 7; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(nullish == 1, "?? operator")
+  let concat = run diagnosticCount("export function f(): string { return \"a\" + \"b\"; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(concat == 1, "string concatenation")
+  let layout = run diagnosticCount("interface Named { name: number; }\ninterface User { id: number; name: number; }\nfunction getName(n: Named): number { return n.name; }\nexport function f(): number { const u: User = { id: 7, name: 42 }; return getName(u); }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(layout == 1, "structural subtyping between fixed layouts")
+  let reserved = run diagnosticCount("export function memory(): number { return 1; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(reserved == 1, "reserved export name")
+  let vibeDecls = run diagnosticCount("error Negative\nerror TooLarge { limit: number }\nexport effect function f(n: number): number { if (n < 0) throw Negative(n)\n return n }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(vibeDecls == 0, "VibeLang error and effect declarations are not stray statements")
 }

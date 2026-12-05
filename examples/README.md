@@ -12,7 +12,8 @@ silk build --release && bun examples/run-examples.mjs
 | `effect-pricing/pricing.ts` | `Effect.gen`, services, `catchAll`, `catchTag`, `provideService`, structs, `acquireRelease` + `scoped`, closures, `f64`, strings, benchmarks B1b, B1c, B2, B3, B4 |
 | `vibelang-fib/fib.vibe` | `error` declarations, `effect function`, `throw`, `try`/`catch`, rethrow, `provideService`, `scoped`, `while`/`break`/`continue`, recursion |
 | `effect-edge-cases/edge.ts` | failing handlers and finalizers, scopes in loops and across recursion, traps, module closures |
-| `effect-edge-cases/review.ts`, `closure-param.ts` | Regression cases from review: shadowed names, failing call arguments, callbacks held in variables, struct layout selection, `f64` result typing |
+| `effect-edge-cases/review.ts`, `closure-param.ts` | Regression cases from the first review: shadowed names, failing call arguments, callbacks held in variables, struct layout selection, `f64` result typing |
+| `effect-edge-cases/review-cases.mjs` | Regression cases from the second review, one program each: 14 that must return exact values and 16 that the compiler must refuse with a diagnostic |
 
 `run-examples.mjs` asserts every result, the pending error tag, and the finalizer-stack depth. Each
 benchmark checksum must equal a plain-JavaScript reference.
@@ -54,13 +55,17 @@ closure in the program can fail.
 Values are `i64` (integers, booleans, pointers) or `f64`. A value is `f64` when it is annotated
 `f64`, comes from a float literal, or is arithmetic on one. Integer `/` truncates and traps on zero.
 
+An `i64` widens to `f64` implicitly. An `f64` never narrows to `i64` implicitly: assigning,
+returning, or passing an `f64` where an integer is declared is a compile diagnostic. `Math.trunc`,
+`Math.floor`, `Math.ceil`, and `Math.round` are the explicit conversions and return an `i64`.
+
 | Global | Type | Meaning |
 | --- | --- | --- |
 | `$err_tag` | `i32` | `0`, or the tag id `1..N` of the pending typed failure |
 | `$err_val` | `i64` | Failure payload; defined only while `$err_tag != 0` |
 | `$heap_ptr` | `i32` | Bump allocator cursor |
 | `$scope_sp` | `i32` | Top of the finalizer stack |
-| one per service | `i64` | Promoted `Layer.succeed` value (`$AppEnv`) |
+| one per service | `i64` or `f64` | Promoted `Layer.succeed` value (`$AppEnv`); `f64` when the value is a float constant |
 | one per module `let` / `const` | `i64` or `f64` | Module state |
 
 Linear memory:
@@ -115,7 +120,8 @@ the `ts-silk.diagnostics` custom section. `run-examples.mjs` fails when that sec
 | `(x) => ...` | Lifted function + closure record; captures are copied by value |
 
 Fail sites pick the tag: `new Tag(payload)`, `Tag(payload)` for a declared `error Tag`,
-`{ _tag: "Tag", ... }`, or `"Tag"`. Any other operand uses the `Error` tag with the value as payload.
+`{ _tag: "Tag", ... }`, or `"Tag"`. A struct value whose layout has a `_tag` field raises the tag
+stored in that field. Any other operand uses the `Error` tag with the value as payload.
 
 ## Limits
 
@@ -134,6 +140,19 @@ Fail sites pick the tag: `new Tag(payload)`, `Tag(payload)` for a declared `erro
   both readings.
 - A struct field is `f64` only when an interface declares it `f64` or a literal initializes it with
   a float constant.
+- Struct layouts are fixed per interface. A value of one layout cannot stand in for another, so
+  structural subtyping between interfaces is a compile diagnostic when both layouts are known.
+- `null` and `undefined` are 0. `??` is a compile diagnostic.
+- Strings are interned literals: `===` and `!==` compare them. Concatenation and ordering are
+  compile diagnostics.
+- Bitwise operators work on 64 bits: `x | 0` and `x >>> 0` do not wrap to 32 bits.
+- `i64.MIN / -1` traps.
+- A default parameter value must be a compile-time constant.
+- Only top-level declarations are compiled. Any other top-level statement is a compile diagnostic.
+- An unqualified intrinsic (`succeed(x)`, `scoped(e)`) is recognized only when the file declares no
+  binding with one of those names. `Effect.succeed(x)` always is.
+- A finalizer reads services as they are when its scope closes, not as they were when it was
+  registered.
 - A field access on a value of unknown layout compiles only when every layout that has the field
   agrees on its offset and type.
 - A failure raised by a finalizer is discarded.

@@ -231,9 +231,10 @@ export function hypot(a: number, b: number): f64 {
   return Math.sqrt(a * a + b * b);
 }
 
+// f64 arithmetic never narrows to an integer implicitly: Math.trunc is the explicit conversion.
 export function discounted(price: number): number {
   const rate = 0.5;
-  return price * rate + 0.25;
+  return Math.trunc(price * rate + 0.25);
 }
 
 export function greeting(): string {
