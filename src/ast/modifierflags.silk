@@ -1,0 +1,79 @@
+//! Port of `typescript-go/internal/ast/modifierflags.go` (Phase 1 verbatim Go-style port).
+
+pub type ModifierFlags = u32
+
+pub const ModifierFlagsNone: ModifierFlags = 0
+pub const ModifierFlagsPublic: ModifierFlags = 0x00000001
+pub const ModifierFlagsPrivate: ModifierFlags = 0x00000002
+pub const ModifierFlagsProtected: ModifierFlags = 0x00000004
+pub const ModifierFlagsReadonly: ModifierFlags = 0x00000008
+pub const ModifierFlagsOverride: ModifierFlags = 0x00000010
+pub const ModifierFlagsExport: ModifierFlags = 0x00000020
+pub const ModifierFlagsAbstract: ModifierFlags = 0x00000040
+pub const ModifierFlagsAmbient: ModifierFlags = 0x00000080
+pub const ModifierFlagsStatic: ModifierFlags = 0x00000100
+pub const ModifierFlagsAccessor: ModifierFlags = 0x00000200
+pub const ModifierFlagsAsync: ModifierFlags = 0x00000400
+pub const ModifierFlagsDefault: ModifierFlags = 0x00000800
+pub const ModifierFlagsConst: ModifierFlags = 0x00001000
+pub const ModifierFlagsIn: ModifierFlags = 0x00002000
+pub const ModifierFlagsOut: ModifierFlags = 0x00004000
+pub const ModifierFlagsDecorator: ModifierFlags = 0x00008000
+pub const ModifierFlagsDeprecated: ModifierFlags = 0x00010000
+pub const ModifierFlagsJSDocPublic: ModifierFlags = 0x00800000
+pub const ModifierFlagsJSDocPrivate: ModifierFlags = 0x01000000
+pub const ModifierFlagsJSDocProtected: ModifierFlags = 0x02000000
+pub const ModifierFlagsJSDocReadonly: ModifierFlags = 0x04000000
+pub const ModifierFlagsJSDocOverride: ModifierFlags = 0x08000000
+pub const ModifierFlagsHasComputedJSDocModifiers: ModifierFlags = 0x10000000
+pub const ModifierFlagsHasComputedFlags: ModifierFlags = 0x20000000
+
+pub const ModifierFlagsSyntacticOrJSDocModifiers: ModifierFlags =
+  ModifierFlagsPublic
+    | ModifierFlagsPrivate
+    | ModifierFlagsProtected
+    | ModifierFlagsReadonly
+    | ModifierFlagsOverride
+pub const ModifierFlagsSyntacticOnlyModifiers: ModifierFlags =
+  ModifierFlagsExport
+    | ModifierFlagsAmbient
+    | ModifierFlagsAbstract
+    | ModifierFlagsStatic
+    | ModifierFlagsAccessor
+    | ModifierFlagsAsync
+    | ModifierFlagsDefault
+    | ModifierFlagsConst
+    | ModifierFlagsIn
+    | ModifierFlagsOut
+    | ModifierFlagsDecorator
+pub const ModifierFlagsSyntacticModifiers: ModifierFlags =
+  ModifierFlagsSyntacticOrJSDocModifiers | ModifierFlagsSyntacticOnlyModifiers
+pub const ModifierFlagsAccessibilityModifier: ModifierFlags =
+  ModifierFlagsPublic | ModifierFlagsPrivate | ModifierFlagsProtected
+pub const ModifierFlagsParameterPropertyModifier: ModifierFlags =
+  ModifierFlagsAccessibilityModifier | ModifierFlagsReadonly | ModifierFlagsOverride
+pub const ModifierFlagsExportDefault: ModifierFlags = ModifierFlagsExport | ModifierFlagsDefault
+pub const ModifierFlagsAll: ModifierFlags =
+  ModifierFlagsExport
+    | ModifierFlagsAmbient
+    | ModifierFlagsPublic
+    | ModifierFlagsPrivate
+    | ModifierFlagsProtected
+    | ModifierFlagsStatic
+    | ModifierFlagsReadonly
+    | ModifierFlagsAbstract
+    | ModifierFlagsAccessor
+    | ModifierFlagsAsync
+    | ModifierFlagsDefault
+    | ModifierFlagsConst
+    | ModifierFlagsDeprecated
+    | ModifierFlagsOverride
+    | ModifierFlagsIn
+    | ModifierFlagsOut
+    | ModifierFlagsDecorator
+pub const ModifierFlagsJavaScript: ModifierFlags =
+  ModifierFlagsExport
+    | ModifierFlagsStatic
+    | ModifierFlagsAccessor
+    | ModifierFlagsAsync
+    | ModifierFlagsDefault

@@ -1,0 +1,151 @@
+//! Port of `typescript-go/internal/ast/ast.go` (Phase 1 verbatim Go-style AST arena).
+
+import ast.kind { Kind, KindUnknown }
+import ast.nodeflags { NodeFlags, NodeFlagsNone }
+import ast.modifierflags { ModifierFlags, ModifierFlagsNone }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+/// Sentinel representing a nil `*ast.Node` pointer from Go.
+pub const NO_NODE: u32 = u32.MAX
+
+/// Compact index handle into `NodeArena.nodes`, standing in for `*ast.Node` in Phase 1.
+pub struct NodeId {
+  pub index: u32,
+}
+
+impl Copy for NodeId {}
+
+impl NodeId {
+  pub fn none() -> NodeId {
+    return NodeId { index: NO_NODE }
+  }
+
+  pub fn isNone(self: Self) -> bool {
+    return self.index == NO_NODE
+  }
+
+  pub fn isSome(self: Self) -> bool {
+    return self.index != NO_NODE
+  }
+}
+
+/// Contiguous slice of child `NodeId` indices stored in `NodeArena.children`.
+pub struct NodeList {
+  pub start: u32,
+  pub count: u32,
+}
+
+impl Copy for NodeList {}
+
+impl NodeList {
+  pub fn empty() -> NodeList {
+    return NodeList { start: 0, count: 0 }
+  }
+}
+
+/// Unified Phase 1 AST Node mirroring `typescript-go`'s `ast.Node` + common payload slots.
+pub struct Node {
+  pub kind: Kind,
+  pub flags: NodeFlags,
+  pub modifiers: ModifierFlags,
+  pub pos: usize,
+  pub end: usize,
+  pub textStart: usize,
+  pub textEnd: usize,
+  /// Secondary operator/token kind (e.g. BinaryExpression operator, PrefixUnary operator, VariableDeclarationList flags).
+  pub operatorKind: Kind,
+  /// Primary child slots (e.g. left/right, expression/name, type/initializer, condition/then/else).
+  pub a: NodeId,
+  pub b: NodeId,
+  pub c: NodeId,
+  /// Primary child list (e.g. statements, parameters, arguments, declarations, typeArguments).
+  pub list: NodeList,
+  /// Secondary child list (e.g. typeArguments on CallExpression, properties, members).
+  pub list2: NodeList,
+}
+
+impl Copy for Node {}
+
+impl Node {
+  pub fn make(kind: Kind, pos: usize, end: usize) -> Node {
+    return Node {
+      kind: kind,
+      flags: NodeFlagsNone,
+      modifiers: ModifierFlagsNone,
+      pos: pos,
+      end: end,
+      textStart: pos,
+      textEnd: end,
+      operatorKind: KindUnknown,
+      a: NodeId.none(),
+      b: NodeId.none(),
+      c: NodeId.none(),
+      list: NodeList.empty(),
+      list2: NodeList.empty(),
+    }
+  }
+}
+
+/// Flat arena owning all AST nodes and child lists for one `SourceFile`.
+pub struct NodeArena {
+  pub nodes: List<Node>,
+  pub children: List<NodeId>,
+}
+
+impl NodeArena {
+  pub fn make() -> NodeArena {
+    return NodeArena {
+      nodes: List<Node>.make(),
+      children: List<NodeId>.make(),
+    }
+  }
+
+  pub effect fn alloc(self: &mut Self, node: Node) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<Node>.length(&self.nodes))
+    run List<Node>.append(&mut self.nodes, node)
+    return NodeId { index: idx }
+  }
+
+  pub fn get(self: &Self, id: NodeId) -> Node {
+    return List<Node>.get(&self.nodes, u32.toUsize(id.index))
+  }
+
+  pub fn nodeCount(self: &Self) -> usize {
+    return List<Node>.length(&self.nodes)
+  }
+
+  pub effect fn allocList(self: &mut Self, items: &List<NodeId>) -> NodeList
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = usize.toU32(List<NodeId>.length(&self.children))
+    let slice = List<NodeId>.asSlice(items)
+    let mut i: usize = 0
+    while i < slice.length {
+      run List<NodeId>.append(&mut self.children, slice[i])
+      i = i + 1
+    }
+    return NodeList {
+      start: start,
+      count: usize.toU32(slice.length),
+    }
+  }
+
+  pub fn listAt(self: &Self, list: NodeList, index: u32) -> NodeId {
+    return List<NodeId>.get(&self.children, u32.toUsize(list.start + index))
+  }
+}
+
+/// Parsed TypeScript SourceFile holding its source text, root node id, arena, and error count.
+pub struct SourceFile<'src> {
+  pub fileName: string<'src>,
+  pub text: string<'src>,
+  pub root: NodeId,
+  pub arena: NodeArena,
+  pub errorCount: u32,
+}

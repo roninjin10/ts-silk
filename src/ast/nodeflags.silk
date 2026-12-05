@@ -1,0 +1,61 @@
+//! Port of `typescript-go/internal/ast/nodeflags.go` (Phase 1 verbatim Go-style port).
+
+pub type NodeFlags = u32
+
+pub const NodeFlagsNone: NodeFlags = 0
+pub const NodeFlagsLet: NodeFlags = 0x00000001
+pub const NodeFlagsConst: NodeFlags = 0x00000002
+pub const NodeFlagsUsing: NodeFlags = 0x00000004
+pub const NodeFlagsReparsed: NodeFlags = 0x00000008
+pub const NodeFlagsSynthesized: NodeFlags = 0x00000010
+pub const NodeFlagsOptionalChain: NodeFlags = 0x00000020
+pub const NodeFlagsExportContext: NodeFlags = 0x00000040
+pub const NodeFlagsContainsThis: NodeFlags = 0x00000080
+pub const NodeFlagsHasImplicitReturn: NodeFlags = 0x00000100
+pub const NodeFlagsHasExplicitReturn: NodeFlags = 0x00000200
+pub const NodeFlagsDisallowInContext: NodeFlags = 0x00000400
+pub const NodeFlagsYieldContext: NodeFlags = 0x00000800
+pub const NodeFlagsDecoratorContext: NodeFlags = 0x00001000
+pub const NodeFlagsAwaitContext: NodeFlags = 0x00002000
+pub const NodeFlagsDisallowConditionalTypesContext: NodeFlags = 0x00004000
+pub const NodeFlagsThisNodeHasError: NodeFlags = 0x00008000
+pub const NodeFlagsJavaScriptFile: NodeFlags = 0x00010000
+pub const NodeFlagsThisNodeOrAnySubNodesHasError: NodeFlags = 0x00020000
+pub const NodeFlagsHasAsyncFunctions: NodeFlags = 0x00040000
+pub const NodeFlagsPossiblyContainsDynamicImport: NodeFlags = 0x00080000
+pub const NodeFlagsPossiblyContainsImportMeta: NodeFlags = 0x00100000
+pub const NodeFlagsHasJSDoc: NodeFlags = 0x00200000
+pub const NodeFlagsJSDoc: NodeFlags = 0x00400000
+pub const NodeFlagsAmbient: NodeFlags = 0x00800000
+pub const NodeFlagsInWithStatement: NodeFlags = 0x01000000
+pub const NodeFlagsJsonFile: NodeFlags = 0x02000000
+pub const NodeFlagsPossiblyContainsDeprecatedTag: NodeFlags = 0x04000000
+pub const NodeFlagsUnreachable: NodeFlags = 0x08000000
+pub const NodeFlagsReparserTransformedLiteral: NodeFlags = 0x10000000
+
+pub const NodeFlagsBlockScoped: NodeFlags = NodeFlagsLet | NodeFlagsConst | NodeFlagsUsing
+pub const NodeFlagsConstant: NodeFlags = NodeFlagsConst | NodeFlagsUsing
+pub const NodeFlagsAwaitUsing: NodeFlags = NodeFlagsConst | NodeFlagsUsing
+
+pub const NodeFlagsReachabilityCheckFlags: NodeFlags =
+  NodeFlagsHasImplicitReturn | NodeFlagsHasExplicitReturn
+pub const NodeFlagsReachabilityAndEmitFlags: NodeFlags =
+  NodeFlagsReachabilityCheckFlags | NodeFlagsHasAsyncFunctions
+
+pub const NodeFlagsContextFlags: NodeFlags =
+  NodeFlagsDisallowInContext
+    | NodeFlagsDisallowConditionalTypesContext
+    | NodeFlagsYieldContext
+    | NodeFlagsDecoratorContext
+    | NodeFlagsAwaitContext
+    | NodeFlagsJavaScriptFile
+    | NodeFlagsInWithStatement
+    | NodeFlagsAmbient
+
+pub const NodeFlagsTypeExcludesFlags: NodeFlags = NodeFlagsYieldContext | NodeFlagsAwaitContext
+pub const NodeFlagsPermanentlySetIncrementalFlags: NodeFlags =
+  NodeFlagsPossiblyContainsDynamicImport | NodeFlagsPossiblyContainsImportMeta
+
+pub const NodeFlagsIdentifierHasExtendedUnicodeEscape: NodeFlags = NodeFlagsContainsThis
+pub const NodeFlagsIdentifierIsInJSDocNamespace: NodeFlags = NodeFlagsHasAsyncFunctions
+pub const NodeFlagsNestedNamespace: NodeFlags = NodeFlagsOptionalChain

@@ -1,0 +1,55 @@
+//! Port of `typescript-go/internal/ast/tokenflags.go` (Phase 1 verbatim Go-style port).
+
+pub type TokenFlags = i32
+
+pub const TokenFlagsNone: TokenFlags = 0
+pub const TokenFlagsPrecedingLineBreak: TokenFlags = 0x00000001
+pub const TokenFlagsPrecedingJSDocComment: TokenFlags = 0x00000002
+pub const TokenFlagsUnterminated: TokenFlags = 0x00000004
+pub const TokenFlagsExtendedUnicodeEscape: TokenFlags = 0x00000008
+pub const TokenFlagsScientific: TokenFlags = 0x00000010
+pub const TokenFlagsOctal: TokenFlags = 0x00000020
+pub const TokenFlagsHexSpecifier: TokenFlags = 0x00000040
+pub const TokenFlagsBinarySpecifier: TokenFlags = 0x00000080
+pub const TokenFlagsOctalSpecifier: TokenFlags = 0x00000100
+pub const TokenFlagsContainsSeparator: TokenFlags = 0x00000200
+pub const TokenFlagsUnicodeEscape: TokenFlags = 0x00000400
+pub const TokenFlagsContainsInvalidEscape: TokenFlags = 0x00000800
+pub const TokenFlagsHexEscape: TokenFlags = 0x00001000
+pub const TokenFlagsContainsLeadingZero: TokenFlags = 0x00002000
+pub const TokenFlagsContainsInvalidSeparator: TokenFlags = 0x00004000
+pub const TokenFlagsPrecedingJSDocLeadingAsterisks: TokenFlags = 0x00008000
+pub const TokenFlagsSingleQuote: TokenFlags = 0x00010000
+pub const TokenFlagsPrecedingJSDocWithDeprecated: TokenFlags = 0x00020000
+pub const TokenFlagsPrecedingJSDocWithSeeOrLink: TokenFlags = 0x00040000
+
+pub const TokenFlagsBinaryOrOctalSpecifier: TokenFlags =
+  TokenFlagsBinarySpecifier | TokenFlagsOctalSpecifier
+pub const TokenFlagsWithSpecifier: TokenFlags =
+  TokenFlagsHexSpecifier | TokenFlagsBinaryOrOctalSpecifier
+pub const TokenFlagsStringLiteralFlags: TokenFlags =
+  TokenFlagsUnterminated
+    | TokenFlagsHexEscape
+    | TokenFlagsUnicodeEscape
+    | TokenFlagsExtendedUnicodeEscape
+    | TokenFlagsContainsInvalidEscape
+    | TokenFlagsSingleQuote
+pub const TokenFlagsNumericLiteralFlags: TokenFlags =
+  TokenFlagsScientific
+    | TokenFlagsOctal
+    | TokenFlagsContainsLeadingZero
+    | TokenFlagsWithSpecifier
+    | TokenFlagsContainsSeparator
+    | TokenFlagsContainsInvalidSeparator
+pub const TokenFlagsTemplateLiteralLikeFlags: TokenFlags =
+  TokenFlagsUnterminated
+    | TokenFlagsHexEscape
+    | TokenFlagsUnicodeEscape
+    | TokenFlagsExtendedUnicodeEscape
+    | TokenFlagsContainsInvalidEscape
+pub const TokenFlagsRegularExpressionLiteralFlags: TokenFlags = TokenFlagsUnterminated
+pub const TokenFlagsIsInvalid: TokenFlags =
+  TokenFlagsOctal
+    | TokenFlagsContainsLeadingZero
+    | TokenFlagsContainsInvalidSeparator
+    | TokenFlagsContainsInvalidEscape

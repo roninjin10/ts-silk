@@ -1,0 +1,775 @@
+//! Port of `typescript-go/internal/ast/kind_generated.go` (Phase 1 verbatim Go-style port).
+//! All Kind integer values match upstream `typescript-go` 1-to-1.
+
+pub type Kind = i16
+
+pub const KindUnknown: Kind = 0
+pub const KindEndOfFile: Kind = 1
+pub const KindSingleLineCommentTrivia: Kind = 2
+pub const KindMultiLineCommentTrivia: Kind = 3
+pub const KindNewLineTrivia: Kind = 4
+pub const KindWhitespaceTrivia: Kind = 5
+pub const KindConflictMarkerTrivia: Kind = 6
+pub const KindNonTextFileMarkerTrivia: Kind = 7
+pub const KindNumericLiteral: Kind = 8
+pub const KindBigIntLiteral: Kind = 9
+pub const KindStringLiteral: Kind = 10
+pub const KindJsxText: Kind = 11
+pub const KindJsxTextAllWhiteSpaces: Kind = 12
+pub const KindRegularExpressionLiteral: Kind = 13
+pub const KindNoSubstitutionTemplateLiteral: Kind = 14
+pub const KindTemplateHead: Kind = 15
+pub const KindTemplateMiddle: Kind = 16
+pub const KindTemplateTail: Kind = 17
+pub const KindOpenBraceToken: Kind = 18
+pub const KindCloseBraceToken: Kind = 19
+pub const KindOpenParenToken: Kind = 20
+pub const KindCloseParenToken: Kind = 21
+pub const KindOpenBracketToken: Kind = 22
+pub const KindCloseBracketToken: Kind = 23
+pub const KindDotToken: Kind = 24
+pub const KindDotDotDotToken: Kind = 25
+pub const KindSemicolonToken: Kind = 26
+pub const KindCommaToken: Kind = 27
+pub const KindQuestionDotToken: Kind = 28
+pub const KindLessThanToken: Kind = 29
+pub const KindLessThanSlashToken: Kind = 30
+pub const KindGreaterThanToken: Kind = 31
+pub const KindLessThanEqualsToken: Kind = 32
+pub const KindGreaterThanEqualsToken: Kind = 33
+pub const KindEqualsEqualsToken: Kind = 34
+pub const KindExclamationEqualsToken: Kind = 35
+pub const KindEqualsEqualsEqualsToken: Kind = 36
+pub const KindExclamationEqualsEqualsToken: Kind = 37
+pub const KindEqualsGreaterThanToken: Kind = 38
+pub const KindPlusToken: Kind = 39
+pub const KindMinusToken: Kind = 40
+pub const KindAsteriskToken: Kind = 41
+pub const KindAsteriskAsteriskToken: Kind = 42
+pub const KindSlashToken: Kind = 43
+pub const KindPercentToken: Kind = 44
+pub const KindPlusPlusToken: Kind = 45
+pub const KindMinusMinusToken: Kind = 46
+pub const KindLessThanLessThanToken: Kind = 47
+pub const KindGreaterThanGreaterThanToken: Kind = 48
+pub const KindGreaterThanGreaterThanGreaterThanToken: Kind = 49
+pub const KindAmpersandToken: Kind = 50
+pub const KindBarToken: Kind = 51
+pub const KindCaretToken: Kind = 52
+pub const KindExclamationToken: Kind = 53
+pub const KindTildeToken: Kind = 54
+pub const KindAmpersandAmpersandToken: Kind = 55
+pub const KindBarBarToken: Kind = 56
+pub const KindQuestionToken: Kind = 57
+pub const KindColonToken: Kind = 58
+pub const KindAtToken: Kind = 59
+pub const KindQuestionQuestionToken: Kind = 60
+pub const KindBacktickToken: Kind = 61
+pub const KindHashToken: Kind = 62
+pub const KindEqualsToken: Kind = 63
+pub const KindPlusEqualsToken: Kind = 64
+pub const KindMinusEqualsToken: Kind = 65
+pub const KindAsteriskEqualsToken: Kind = 66
+pub const KindAsteriskAsteriskEqualsToken: Kind = 67
+pub const KindSlashEqualsToken: Kind = 68
+pub const KindPercentEqualsToken: Kind = 69
+pub const KindLessThanLessThanEqualsToken: Kind = 70
+pub const KindGreaterThanGreaterThanEqualsToken: Kind = 71
+pub const KindGreaterThanGreaterThanGreaterThanEqualsToken: Kind = 72
+pub const KindAmpersandEqualsToken: Kind = 73
+pub const KindBarEqualsToken: Kind = 74
+pub const KindBarBarEqualsToken: Kind = 75
+pub const KindAmpersandAmpersandEqualsToken: Kind = 76
+pub const KindQuestionQuestionEqualsToken: Kind = 77
+pub const KindCaretEqualsToken: Kind = 78
+pub const KindIdentifier: Kind = 79
+pub const KindPrivateIdentifier: Kind = 80
+pub const KindJSDocCommentTextToken: Kind = 81
+pub const KindBreakKeyword: Kind = 82
+pub const KindCaseKeyword: Kind = 83
+pub const KindCatchKeyword: Kind = 84
+pub const KindClassKeyword: Kind = 85
+pub const KindConstKeyword: Kind = 86
+pub const KindContinueKeyword: Kind = 87
+pub const KindDebuggerKeyword: Kind = 88
+pub const KindDefaultKeyword: Kind = 89
+pub const KindDeleteKeyword: Kind = 90
+pub const KindDoKeyword: Kind = 91
+pub const KindElseKeyword: Kind = 92
+pub const KindEnumKeyword: Kind = 93
+pub const KindExportKeyword: Kind = 94
+pub const KindExtendsKeyword: Kind = 95
+pub const KindFalseKeyword: Kind = 96
+pub const KindFinallyKeyword: Kind = 97
+pub const KindForKeyword: Kind = 98
+pub const KindFunctionKeyword: Kind = 99
+pub const KindIfKeyword: Kind = 100
+pub const KindImportKeyword: Kind = 101
+pub const KindInKeyword: Kind = 102
+pub const KindInstanceOfKeyword: Kind = 103
+pub const KindNewKeyword: Kind = 104
+pub const KindNullKeyword: Kind = 105
+pub const KindReturnKeyword: Kind = 106
+pub const KindSuperKeyword: Kind = 107
+pub const KindSwitchKeyword: Kind = 108
+pub const KindThisKeyword: Kind = 109
+pub const KindThrowKeyword: Kind = 110
+pub const KindTrueKeyword: Kind = 111
+pub const KindTryKeyword: Kind = 112
+pub const KindTypeOfKeyword: Kind = 113
+pub const KindVarKeyword: Kind = 114
+pub const KindVoidKeyword: Kind = 115
+pub const KindWhileKeyword: Kind = 116
+pub const KindWithKeyword: Kind = 117
+pub const KindImplementsKeyword: Kind = 118
+pub const KindInterfaceKeyword: Kind = 119
+pub const KindLetKeyword: Kind = 120
+pub const KindPackageKeyword: Kind = 121
+pub const KindPrivateKeyword: Kind = 122
+pub const KindProtectedKeyword: Kind = 123
+pub const KindPublicKeyword: Kind = 124
+pub const KindStaticKeyword: Kind = 125
+pub const KindYieldKeyword: Kind = 126
+pub const KindAbstractKeyword: Kind = 127
+pub const KindAccessorKeyword: Kind = 128
+pub const KindAsKeyword: Kind = 129
+pub const KindAssertsKeyword: Kind = 130
+pub const KindAssertKeyword: Kind = 131
+pub const KindAnyKeyword: Kind = 132
+pub const KindAsyncKeyword: Kind = 133
+pub const KindAwaitKeyword: Kind = 134
+pub const KindBooleanKeyword: Kind = 135
+pub const KindConstructorKeyword: Kind = 136
+pub const KindDeclareKeyword: Kind = 137
+pub const KindGetKeyword: Kind = 138
+pub const KindImmediateKeyword: Kind = 139
+pub const KindInferKeyword: Kind = 140
+pub const KindIntrinsicKeyword: Kind = 141
+pub const KindIsKeyword: Kind = 142
+pub const KindKeyOfKeyword: Kind = 143
+pub const KindModuleKeyword: Kind = 144
+pub const KindNamespaceKeyword: Kind = 145
+pub const KindNeverKeyword: Kind = 146
+pub const KindOutKeyword: Kind = 147
+pub const KindReadonlyKeyword: Kind = 148
+pub const KindRequireKeyword: Kind = 149
+pub const KindNumberKeyword: Kind = 150
+pub const KindObjectKeyword: Kind = 151
+pub const KindSatisfiesKeyword: Kind = 152
+pub const KindSetKeyword: Kind = 153
+pub const KindStringKeyword: Kind = 154
+pub const KindSymbolKeyword: Kind = 155
+pub const KindTypeKeyword: Kind = 156
+pub const KindUndefinedKeyword: Kind = 157
+pub const KindUniqueKeyword: Kind = 158
+pub const KindUnknownKeyword: Kind = 159
+pub const KindUsingKeyword: Kind = 160
+pub const KindFromKeyword: Kind = 161
+pub const KindGlobalKeyword: Kind = 162
+pub const KindBigIntKeyword: Kind = 163
+pub const KindOverrideKeyword: Kind = 164
+pub const KindOfKeyword: Kind = 165
+pub const KindDeferKeyword: Kind = 166
+pub const KindQualifiedName: Kind = 167
+pub const KindComputedPropertyName: Kind = 168
+pub const KindTypeParameter: Kind = 169
+pub const KindParameter: Kind = 170
+pub const KindDecorator: Kind = 171
+pub const KindPropertySignature: Kind = 172
+pub const KindPropertyDeclaration: Kind = 173
+pub const KindMethodSignature: Kind = 174
+pub const KindMethodDeclaration: Kind = 175
+pub const KindClassStaticBlockDeclaration: Kind = 176
+pub const KindConstructor: Kind = 177
+pub const KindGetAccessor: Kind = 178
+pub const KindSetAccessor: Kind = 179
+pub const KindCallSignature: Kind = 180
+pub const KindConstructSignature: Kind = 181
+pub const KindIndexSignature: Kind = 182
+pub const KindTypePredicate: Kind = 183
+pub const KindTypeReference: Kind = 184
+pub const KindFunctionType: Kind = 185
+pub const KindConstructorType: Kind = 186
+pub const KindTypeQuery: Kind = 187
+pub const KindTypeLiteral: Kind = 188
+pub const KindArrayType: Kind = 189
+pub const KindTupleType: Kind = 190
+pub const KindOptionalType: Kind = 191
+pub const KindRestType: Kind = 192
+pub const KindUnionType: Kind = 193
+pub const KindIntersectionType: Kind = 194
+pub const KindConditionalType: Kind = 195
+pub const KindInferType: Kind = 196
+pub const KindParenthesizedType: Kind = 197
+pub const KindThisType: Kind = 198
+pub const KindTypeOperator: Kind = 199
+pub const KindIndexedAccessType: Kind = 200
+pub const KindMappedType: Kind = 201
+pub const KindLiteralType: Kind = 202
+pub const KindNamedTupleMember: Kind = 203
+pub const KindTemplateLiteralType: Kind = 204
+pub const KindTemplateLiteralTypeSpan: Kind = 205
+pub const KindImportType: Kind = 206
+pub const KindObjectBindingPattern: Kind = 207
+pub const KindArrayBindingPattern: Kind = 208
+pub const KindBindingElement: Kind = 209
+pub const KindArrayLiteralExpression: Kind = 210
+pub const KindObjectLiteralExpression: Kind = 211
+pub const KindPropertyAccessExpression: Kind = 212
+pub const KindElementAccessExpression: Kind = 213
+pub const KindCallExpression: Kind = 214
+pub const KindNewExpression: Kind = 215
+pub const KindTaggedTemplateExpression: Kind = 216
+pub const KindTypeAssertionExpression: Kind = 217
+pub const KindParenthesizedExpression: Kind = 218
+pub const KindFunctionExpression: Kind = 219
+pub const KindArrowFunction: Kind = 220
+pub const KindDeleteExpression: Kind = 221
+pub const KindTypeOfExpression: Kind = 222
+pub const KindVoidExpression: Kind = 223
+pub const KindAwaitExpression: Kind = 224
+pub const KindPrefixUnaryExpression: Kind = 225
+pub const KindPostfixUnaryExpression: Kind = 226
+pub const KindBinaryExpression: Kind = 227
+pub const KindConditionalExpression: Kind = 228
+pub const KindTemplateExpression: Kind = 229
+pub const KindYieldExpression: Kind = 230
+pub const KindSpreadElement: Kind = 231
+pub const KindClassExpression: Kind = 232
+pub const KindOmittedExpression: Kind = 233
+pub const KindExpressionWithTypeArguments: Kind = 234
+pub const KindAsExpression: Kind = 235
+pub const KindNonNullExpression: Kind = 236
+pub const KindMetaProperty: Kind = 237
+pub const KindSyntheticExpression: Kind = 238
+pub const KindSatisfiesExpression: Kind = 239
+pub const KindTemplateSpan: Kind = 240
+pub const KindSemicolonClassElement: Kind = 241
+pub const KindBlock: Kind = 242
+pub const KindEmptyStatement: Kind = 243
+pub const KindVariableStatement: Kind = 244
+pub const KindExpressionStatement: Kind = 245
+pub const KindIfStatement: Kind = 246
+pub const KindDoStatement: Kind = 247
+pub const KindWhileStatement: Kind = 248
+pub const KindForStatement: Kind = 249
+pub const KindForInStatement: Kind = 250
+pub const KindForOfStatement: Kind = 251
+pub const KindContinueStatement: Kind = 252
+pub const KindBreakStatement: Kind = 253
+pub const KindReturnStatement: Kind = 254
+pub const KindWithStatement: Kind = 255
+pub const KindSwitchStatement: Kind = 256
+pub const KindLabeledStatement: Kind = 257
+pub const KindThrowStatement: Kind = 258
+pub const KindTryStatement: Kind = 259
+pub const KindDebuggerStatement: Kind = 260
+pub const KindVariableDeclaration: Kind = 261
+pub const KindVariableDeclarationList: Kind = 262
+pub const KindFunctionDeclaration: Kind = 263
+pub const KindClassDeclaration: Kind = 264
+pub const KindInterfaceDeclaration: Kind = 265
+pub const KindTypeAliasDeclaration: Kind = 266
+pub const KindEnumDeclaration: Kind = 267
+pub const KindModuleDeclaration: Kind = 268
+pub const KindModuleBlock: Kind = 269
+pub const KindCaseBlock: Kind = 270
+pub const KindNamespaceExportDeclaration: Kind = 271
+pub const KindImportEqualsDeclaration: Kind = 272
+pub const KindImportDeclaration: Kind = 273
+pub const KindImportClause: Kind = 274
+pub const KindNamespaceImport: Kind = 275
+pub const KindNamedImports: Kind = 276
+pub const KindImportSpecifier: Kind = 277
+pub const KindExportAssignment: Kind = 278
+pub const KindExportDeclaration: Kind = 279
+pub const KindNamedExports: Kind = 280
+pub const KindNamespaceExport: Kind = 281
+pub const KindExportSpecifier: Kind = 282
+pub const KindMissingDeclaration: Kind = 283
+pub const KindExternalModuleReference: Kind = 284
+pub const KindJsxElement: Kind = 285
+pub const KindJsxSelfClosingElement: Kind = 286
+pub const KindJsxOpeningElement: Kind = 287
+pub const KindJsxClosingElement: Kind = 288
+pub const KindJsxFragment: Kind = 289
+pub const KindJsxOpeningFragment: Kind = 290
+pub const KindJsxClosingFragment: Kind = 291
+pub const KindJsxAttribute: Kind = 292
+pub const KindJsxAttributes: Kind = 293
+pub const KindJsxSpreadAttribute: Kind = 294
+pub const KindJsxExpression: Kind = 295
+pub const KindJsxNamespacedName: Kind = 296
+pub const KindCaseClause: Kind = 297
+pub const KindDefaultClause: Kind = 298
+pub const KindHeritageClause: Kind = 299
+pub const KindCatchClause: Kind = 300
+pub const KindImportAttributes: Kind = 301
+pub const KindImportAttribute: Kind = 302
+pub const KindPropertyAssignment: Kind = 303
+pub const KindShorthandPropertyAssignment: Kind = 304
+pub const KindSpreadAssignment: Kind = 305
+pub const KindEnumMember: Kind = 306
+pub const KindSourceFile: Kind = 307
+pub const KindJSDocTypeExpression: Kind = 308
+pub const KindJSDocNameReference: Kind = 309
+pub const KindJSDocAllType: Kind = 310
+pub const KindJSDocNullableType: Kind = 311
+pub const KindJSDocNonNullableType: Kind = 312
+pub const KindJSDocOptionalType: Kind = 313
+pub const KindJSDocVariadicType: Kind = 314
+pub const KindJSDoc: Kind = 315
+pub const KindJSDocText: Kind = 316
+pub const KindJSDocTypeLiteral: Kind = 317
+pub const KindJSDocSignature: Kind = 318
+pub const KindJSDocLink: Kind = 319
+pub const KindJSDocLinkCode: Kind = 320
+pub const KindJSDocLinkPlain: Kind = 321
+pub const KindJSDocUnknownTag: Kind = 322
+pub const KindJSDocAugmentsTag: Kind = 323
+pub const KindJSDocImplementsTag: Kind = 324
+pub const KindJSDocDeprecatedTag: Kind = 325
+pub const KindJSDocPublicTag: Kind = 326
+pub const KindJSDocPrivateTag: Kind = 327
+pub const KindJSDocProtectedTag: Kind = 328
+pub const KindJSDocReadonlyTag: Kind = 329
+pub const KindJSDocOverrideTag: Kind = 330
+pub const KindJSDocCallbackTag: Kind = 331
+pub const KindJSDocOverloadTag: Kind = 332
+pub const KindJSDocParameterTag: Kind = 333
+pub const KindJSDocReturnTag: Kind = 334
+pub const KindJSDocThisTag: Kind = 335
+pub const KindJSDocTypeTag: Kind = 336
+pub const KindJSDocTemplateTag: Kind = 337
+pub const KindJSDocTypedefTag: Kind = 338
+pub const KindJSDocSeeTag: Kind = 339
+pub const KindJSDocPropertyTag: Kind = 340
+pub const KindJSDocThrowsTag: Kind = 341
+pub const KindJSDocSatisfiesTag: Kind = 342
+pub const KindJSDocImportTag: Kind = 343
+pub const KindSyntaxList: Kind = 344
+pub const KindJSTypeAliasDeclaration: Kind = 345
+pub const KindJSImportDeclaration: Kind = 346
+pub const KindNotEmittedStatement: Kind = 347
+pub const KindPartiallyEmittedExpression: Kind = 348
+pub const KindSyntheticReferenceExpression: Kind = 349
+pub const KindNotEmittedTypeElement: Kind = 350
+pub const KindCount: Kind = 351
+pub const KindFirstAssignment: Kind = KindEqualsToken
+pub const KindLastAssignment: Kind = KindCaretEqualsToken
+pub const KindFirstCompoundAssignment: Kind = KindPlusEqualsToken
+pub const KindLastCompoundAssignment: Kind = KindCaretEqualsToken
+pub const KindFirstReservedWord: Kind = KindBreakKeyword
+pub const KindLastReservedWord: Kind = KindWithKeyword
+pub const KindFirstKeyword: Kind = KindBreakKeyword
+pub const KindLastKeyword: Kind = KindDeferKeyword
+pub const KindFirstFutureReservedWord: Kind = KindImplementsKeyword
+pub const KindLastFutureReservedWord: Kind = KindYieldKeyword
+pub const KindFirstTypeNode: Kind = KindTypePredicate
+pub const KindLastTypeNode: Kind = KindImportType
+pub const KindFirstPunctuation: Kind = KindOpenBraceToken
+pub const KindLastPunctuation: Kind = KindCaretEqualsToken
+pub const KindFirstToken: Kind = KindUnknown
+pub const KindLastToken: Kind = KindLastKeyword
+pub const KindFirstLiteralToken: Kind = KindNumericLiteral
+pub const KindLastLiteralToken: Kind = KindNoSubstitutionTemplateLiteral
+pub const KindFirstTemplateToken: Kind = KindNoSubstitutionTemplateLiteral
+pub const KindLastTemplateToken: Kind = KindTemplateTail
+pub const KindFirstBinaryOperator: Kind = KindLessThanToken
+pub const KindLastBinaryOperator: Kind = KindCaretEqualsToken
+pub const KindFirstStatement: Kind = KindVariableStatement
+pub const KindLastStatement: Kind = KindDebuggerStatement
+pub const KindFirstNode: Kind = KindQualifiedName
+pub const KindFirstJSDocNode: Kind = KindJSDocTypeExpression
+pub const KindLastJSDocNode: Kind = KindJSDocImportTag
+pub const KindFirstJSDocTagNode: Kind = KindJSDocUnknownTag
+pub const KindLastJSDocTagNode: Kind = KindJSDocImportTag
+pub const KindFirstContextualKeyword: Kind = KindAbstractKeyword
+pub const KindLastContextualKeyword: Kind = KindDeferKeyword
+pub const KindLastUnaryOperator: Kind = KindTildeToken
+pub const KindFirstTriviaToken: Kind = KindSingleLineCommentTrivia
+pub const KindLastTriviaToken: Kind = KindConflictMarkerTrivia
+
+pub fn isTriviaKind(kind: Kind) -> bool {
+  return kind >= KindFirstTriviaToken && kind <= KindLastTriviaToken
+}
+
+pub fn isLiteralKind(kind: Kind) -> bool {
+  return kind >= KindFirstLiteralToken && kind <= KindLastLiteralToken
+}
+
+pub fn isPunctuationKind(kind: Kind) -> bool {
+  return kind >= KindFirstPunctuation && kind <= KindLastPunctuation
+}
+
+pub fn isKeywordKind(kind: Kind) -> bool {
+  return kind >= KindFirstKeyword && kind <= KindLastKeyword
+}
+
+pub fn isReservedWordKind(kind: Kind) -> bool {
+  return kind >= KindFirstReservedWord && kind <= KindLastReservedWord
+}
+
+pub fn isFutureReservedWordKind(kind: Kind) -> bool {
+  return kind >= KindFirstFutureReservedWord && kind <= KindLastFutureReservedWord
+}
+
+pub fn isContextualKeywordKind(kind: Kind) -> bool {
+  return kind >= KindFirstContextualKeyword && kind <= KindLastContextualKeyword
+}
+
+pub fn kindToString(kind: Kind) -> string<'static> {
+  if kind == KindUnknown { return "KindUnknown" }
+  if kind == KindEndOfFile { return "KindEndOfFile" }
+  if kind == KindSingleLineCommentTrivia { return "KindSingleLineCommentTrivia" }
+  if kind == KindMultiLineCommentTrivia { return "KindMultiLineCommentTrivia" }
+  if kind == KindNewLineTrivia { return "KindNewLineTrivia" }
+  if kind == KindWhitespaceTrivia { return "KindWhitespaceTrivia" }
+  if kind == KindConflictMarkerTrivia { return "KindConflictMarkerTrivia" }
+  if kind == KindNonTextFileMarkerTrivia { return "KindNonTextFileMarkerTrivia" }
+  if kind == KindNumericLiteral { return "KindNumericLiteral" }
+  if kind == KindBigIntLiteral { return "KindBigIntLiteral" }
+  if kind == KindStringLiteral { return "KindStringLiteral" }
+  if kind == KindJsxText { return "KindJsxText" }
+  if kind == KindJsxTextAllWhiteSpaces { return "KindJsxTextAllWhiteSpaces" }
+  if kind == KindRegularExpressionLiteral { return "KindRegularExpressionLiteral" }
+  if kind == KindNoSubstitutionTemplateLiteral { return "KindNoSubstitutionTemplateLiteral" }
+  if kind == KindTemplateHead { return "KindTemplateHead" }
+  if kind == KindTemplateMiddle { return "KindTemplateMiddle" }
+  if kind == KindTemplateTail { return "KindTemplateTail" }
+  if kind == KindOpenBraceToken { return "KindOpenBraceToken" }
+  if kind == KindCloseBraceToken { return "KindCloseBraceToken" }
+  if kind == KindOpenParenToken { return "KindOpenParenToken" }
+  if kind == KindCloseParenToken { return "KindCloseParenToken" }
+  if kind == KindOpenBracketToken { return "KindOpenBracketToken" }
+  if kind == KindCloseBracketToken { return "KindCloseBracketToken" }
+  if kind == KindDotToken { return "KindDotToken" }
+  if kind == KindDotDotDotToken { return "KindDotDotDotToken" }
+  if kind == KindSemicolonToken { return "KindSemicolonToken" }
+  if kind == KindCommaToken { return "KindCommaToken" }
+  if kind == KindQuestionDotToken { return "KindQuestionDotToken" }
+  if kind == KindLessThanToken { return "KindLessThanToken" }
+  if kind == KindLessThanSlashToken { return "KindLessThanSlashToken" }
+  if kind == KindGreaterThanToken { return "KindGreaterThanToken" }
+  if kind == KindLessThanEqualsToken { return "KindLessThanEqualsToken" }
+  if kind == KindGreaterThanEqualsToken { return "KindGreaterThanEqualsToken" }
+  if kind == KindEqualsEqualsToken { return "KindEqualsEqualsToken" }
+  if kind == KindExclamationEqualsToken { return "KindExclamationEqualsToken" }
+  if kind == KindEqualsEqualsEqualsToken { return "KindEqualsEqualsEqualsToken" }
+  if kind == KindExclamationEqualsEqualsToken { return "KindExclamationEqualsEqualsToken" }
+  if kind == KindEqualsGreaterThanToken { return "KindEqualsGreaterThanToken" }
+  if kind == KindPlusToken { return "KindPlusToken" }
+  if kind == KindMinusToken { return "KindMinusToken" }
+  if kind == KindAsteriskToken { return "KindAsteriskToken" }
+  if kind == KindAsteriskAsteriskToken { return "KindAsteriskAsteriskToken" }
+  if kind == KindSlashToken { return "KindSlashToken" }
+  if kind == KindPercentToken { return "KindPercentToken" }
+  if kind == KindPlusPlusToken { return "KindPlusPlusToken" }
+  if kind == KindMinusMinusToken { return "KindMinusMinusToken" }
+  if kind == KindLessThanLessThanToken { return "KindLessThanLessThanToken" }
+  if kind == KindGreaterThanGreaterThanToken { return "KindGreaterThanGreaterThanToken" }
+  if kind == KindGreaterThanGreaterThanGreaterThanToken { return "KindGreaterThanGreaterThanGreaterThanToken" }
+  if kind == KindAmpersandToken { return "KindAmpersandToken" }
+  if kind == KindBarToken { return "KindBarToken" }
+  if kind == KindCaretToken { return "KindCaretToken" }
+  if kind == KindExclamationToken { return "KindExclamationToken" }
+  if kind == KindTildeToken { return "KindTildeToken" }
+  if kind == KindAmpersandAmpersandToken { return "KindAmpersandAmpersandToken" }
+  if kind == KindBarBarToken { return "KindBarBarToken" }
+  if kind == KindQuestionToken { return "KindQuestionToken" }
+  if kind == KindColonToken { return "KindColonToken" }
+  if kind == KindAtToken { return "KindAtToken" }
+  if kind == KindQuestionQuestionToken { return "KindQuestionQuestionToken" }
+  if kind == KindBacktickToken { return "KindBacktickToken" }
+  if kind == KindHashToken { return "KindHashToken" }
+  if kind == KindEqualsToken { return "KindEqualsToken" }
+  if kind == KindPlusEqualsToken { return "KindPlusEqualsToken" }
+  if kind == KindMinusEqualsToken { return "KindMinusEqualsToken" }
+  if kind == KindAsteriskEqualsToken { return "KindAsteriskEqualsToken" }
+  if kind == KindAsteriskAsteriskEqualsToken { return "KindAsteriskAsteriskEqualsToken" }
+  if kind == KindSlashEqualsToken { return "KindSlashEqualsToken" }
+  if kind == KindPercentEqualsToken { return "KindPercentEqualsToken" }
+  if kind == KindLessThanLessThanEqualsToken { return "KindLessThanLessThanEqualsToken" }
+  if kind == KindGreaterThanGreaterThanEqualsToken { return "KindGreaterThanGreaterThanEqualsToken" }
+  if kind == KindGreaterThanGreaterThanGreaterThanEqualsToken { return "KindGreaterThanGreaterThanGreaterThanEqualsToken" }
+  if kind == KindAmpersandEqualsToken { return "KindAmpersandEqualsToken" }
+  if kind == KindBarEqualsToken { return "KindBarEqualsToken" }
+  if kind == KindBarBarEqualsToken { return "KindBarBarEqualsToken" }
+  if kind == KindAmpersandAmpersandEqualsToken { return "KindAmpersandAmpersandEqualsToken" }
+  if kind == KindQuestionQuestionEqualsToken { return "KindQuestionQuestionEqualsToken" }
+  if kind == KindCaretEqualsToken { return "KindCaretEqualsToken" }
+  if kind == KindIdentifier { return "KindIdentifier" }
+  if kind == KindPrivateIdentifier { return "KindPrivateIdentifier" }
+  if kind == KindJSDocCommentTextToken { return "KindJSDocCommentTextToken" }
+  if kind == KindBreakKeyword { return "KindBreakKeyword" }
+  if kind == KindCaseKeyword { return "KindCaseKeyword" }
+  if kind == KindCatchKeyword { return "KindCatchKeyword" }
+  if kind == KindClassKeyword { return "KindClassKeyword" }
+  if kind == KindConstKeyword { return "KindConstKeyword" }
+  if kind == KindContinueKeyword { return "KindContinueKeyword" }
+  if kind == KindDebuggerKeyword { return "KindDebuggerKeyword" }
+  if kind == KindDefaultKeyword { return "KindDefaultKeyword" }
+  if kind == KindDeleteKeyword { return "KindDeleteKeyword" }
+  if kind == KindDoKeyword { return "KindDoKeyword" }
+  if kind == KindElseKeyword { return "KindElseKeyword" }
+  if kind == KindEnumKeyword { return "KindEnumKeyword" }
+  if kind == KindExportKeyword { return "KindExportKeyword" }
+  if kind == KindExtendsKeyword { return "KindExtendsKeyword" }
+  if kind == KindFalseKeyword { return "KindFalseKeyword" }
+  if kind == KindFinallyKeyword { return "KindFinallyKeyword" }
+  if kind == KindForKeyword { return "KindForKeyword" }
+  if kind == KindFunctionKeyword { return "KindFunctionKeyword" }
+  if kind == KindIfKeyword { return "KindIfKeyword" }
+  if kind == KindImportKeyword { return "KindImportKeyword" }
+  if kind == KindInKeyword { return "KindInKeyword" }
+  if kind == KindInstanceOfKeyword { return "KindInstanceOfKeyword" }
+  if kind == KindNewKeyword { return "KindNewKeyword" }
+  if kind == KindNullKeyword { return "KindNullKeyword" }
+  if kind == KindReturnKeyword { return "KindReturnKeyword" }
+  if kind == KindSuperKeyword { return "KindSuperKeyword" }
+  if kind == KindSwitchKeyword { return "KindSwitchKeyword" }
+  if kind == KindThisKeyword { return "KindThisKeyword" }
+  if kind == KindThrowKeyword { return "KindThrowKeyword" }
+  if kind == KindTrueKeyword { return "KindTrueKeyword" }
+  if kind == KindTryKeyword { return "KindTryKeyword" }
+  if kind == KindTypeOfKeyword { return "KindTypeOfKeyword" }
+  if kind == KindVarKeyword { return "KindVarKeyword" }
+  if kind == KindVoidKeyword { return "KindVoidKeyword" }
+  if kind == KindWhileKeyword { return "KindWhileKeyword" }
+  if kind == KindWithKeyword { return "KindWithKeyword" }
+  if kind == KindImplementsKeyword { return "KindImplementsKeyword" }
+  if kind == KindInterfaceKeyword { return "KindInterfaceKeyword" }
+  if kind == KindLetKeyword { return "KindLetKeyword" }
+  if kind == KindPackageKeyword { return "KindPackageKeyword" }
+  if kind == KindPrivateKeyword { return "KindPrivateKeyword" }
+  if kind == KindProtectedKeyword { return "KindProtectedKeyword" }
+  if kind == KindPublicKeyword { return "KindPublicKeyword" }
+  if kind == KindStaticKeyword { return "KindStaticKeyword" }
+  if kind == KindYieldKeyword { return "KindYieldKeyword" }
+  if kind == KindAbstractKeyword { return "KindAbstractKeyword" }
+  if kind == KindAccessorKeyword { return "KindAccessorKeyword" }
+  if kind == KindAsKeyword { return "KindAsKeyword" }
+  if kind == KindAssertsKeyword { return "KindAssertsKeyword" }
+  if kind == KindAssertKeyword { return "KindAssertKeyword" }
+  if kind == KindAnyKeyword { return "KindAnyKeyword" }
+  if kind == KindAsyncKeyword { return "KindAsyncKeyword" }
+  if kind == KindAwaitKeyword { return "KindAwaitKeyword" }
+  if kind == KindBooleanKeyword { return "KindBooleanKeyword" }
+  if kind == KindConstructorKeyword { return "KindConstructorKeyword" }
+  if kind == KindDeclareKeyword { return "KindDeclareKeyword" }
+  if kind == KindGetKeyword { return "KindGetKeyword" }
+  if kind == KindImmediateKeyword { return "KindImmediateKeyword" }
+  if kind == KindInferKeyword { return "KindInferKeyword" }
+  if kind == KindIntrinsicKeyword { return "KindIntrinsicKeyword" }
+  if kind == KindIsKeyword { return "KindIsKeyword" }
+  if kind == KindKeyOfKeyword { return "KindKeyOfKeyword" }
+  if kind == KindModuleKeyword { return "KindModuleKeyword" }
+  if kind == KindNamespaceKeyword { return "KindNamespaceKeyword" }
+  if kind == KindNeverKeyword { return "KindNeverKeyword" }
+  if kind == KindOutKeyword { return "KindOutKeyword" }
+  if kind == KindReadonlyKeyword { return "KindReadonlyKeyword" }
+  if kind == KindRequireKeyword { return "KindRequireKeyword" }
+  if kind == KindNumberKeyword { return "KindNumberKeyword" }
+  if kind == KindObjectKeyword { return "KindObjectKeyword" }
+  if kind == KindSatisfiesKeyword { return "KindSatisfiesKeyword" }
+  if kind == KindSetKeyword { return "KindSetKeyword" }
+  if kind == KindStringKeyword { return "KindStringKeyword" }
+  if kind == KindSymbolKeyword { return "KindSymbolKeyword" }
+  if kind == KindTypeKeyword { return "KindTypeKeyword" }
+  if kind == KindUndefinedKeyword { return "KindUndefinedKeyword" }
+  if kind == KindUniqueKeyword { return "KindUniqueKeyword" }
+  if kind == KindUnknownKeyword { return "KindUnknownKeyword" }
+  if kind == KindUsingKeyword { return "KindUsingKeyword" }
+  if kind == KindFromKeyword { return "KindFromKeyword" }
+  if kind == KindGlobalKeyword { return "KindGlobalKeyword" }
+  if kind == KindBigIntKeyword { return "KindBigIntKeyword" }
+  if kind == KindOverrideKeyword { return "KindOverrideKeyword" }
+  if kind == KindOfKeyword { return "KindOfKeyword" }
+  if kind == KindDeferKeyword { return "KindDeferKeyword" }
+  if kind == KindQualifiedName { return "KindQualifiedName" }
+  if kind == KindComputedPropertyName { return "KindComputedPropertyName" }
+  if kind == KindTypeParameter { return "KindTypeParameter" }
+  if kind == KindParameter { return "KindParameter" }
+  if kind == KindDecorator { return "KindDecorator" }
+  if kind == KindPropertySignature { return "KindPropertySignature" }
+  if kind == KindPropertyDeclaration { return "KindPropertyDeclaration" }
+  if kind == KindMethodSignature { return "KindMethodSignature" }
+  if kind == KindMethodDeclaration { return "KindMethodDeclaration" }
+  if kind == KindClassStaticBlockDeclaration { return "KindClassStaticBlockDeclaration" }
+  if kind == KindConstructor { return "KindConstructor" }
+  if kind == KindGetAccessor { return "KindGetAccessor" }
+  if kind == KindSetAccessor { return "KindSetAccessor" }
+  if kind == KindCallSignature { return "KindCallSignature" }
+  if kind == KindConstructSignature { return "KindConstructSignature" }
+  if kind == KindIndexSignature { return "KindIndexSignature" }
+  if kind == KindTypePredicate { return "KindTypePredicate" }
+  if kind == KindTypeReference { return "KindTypeReference" }
+  if kind == KindFunctionType { return "KindFunctionType" }
+  if kind == KindConstructorType { return "KindConstructorType" }
+  if kind == KindTypeQuery { return "KindTypeQuery" }
+  if kind == KindTypeLiteral { return "KindTypeLiteral" }
+  if kind == KindArrayType { return "KindArrayType" }
+  if kind == KindTupleType { return "KindTupleType" }
+  if kind == KindOptionalType { return "KindOptionalType" }
+  if kind == KindRestType { return "KindRestType" }
+  if kind == KindUnionType { return "KindUnionType" }
+  if kind == KindIntersectionType { return "KindIntersectionType" }
+  if kind == KindConditionalType { return "KindConditionalType" }
+  if kind == KindInferType { return "KindInferType" }
+  if kind == KindParenthesizedType { return "KindParenthesizedType" }
+  if kind == KindThisType { return "KindThisType" }
+  if kind == KindTypeOperator { return "KindTypeOperator" }
+  if kind == KindIndexedAccessType { return "KindIndexedAccessType" }
+  if kind == KindMappedType { return "KindMappedType" }
+  if kind == KindLiteralType { return "KindLiteralType" }
+  if kind == KindNamedTupleMember { return "KindNamedTupleMember" }
+  if kind == KindTemplateLiteralType { return "KindTemplateLiteralType" }
+  if kind == KindTemplateLiteralTypeSpan { return "KindTemplateLiteralTypeSpan" }
+  if kind == KindImportType { return "KindImportType" }
+  if kind == KindObjectBindingPattern { return "KindObjectBindingPattern" }
+  if kind == KindArrayBindingPattern { return "KindArrayBindingPattern" }
+  if kind == KindBindingElement { return "KindBindingElement" }
+  if kind == KindArrayLiteralExpression { return "KindArrayLiteralExpression" }
+  if kind == KindObjectLiteralExpression { return "KindObjectLiteralExpression" }
+  if kind == KindPropertyAccessExpression { return "KindPropertyAccessExpression" }
+  if kind == KindElementAccessExpression { return "KindElementAccessExpression" }
+  if kind == KindCallExpression { return "KindCallExpression" }
+  if kind == KindNewExpression { return "KindNewExpression" }
+  if kind == KindTaggedTemplateExpression { return "KindTaggedTemplateExpression" }
+  if kind == KindTypeAssertionExpression { return "KindTypeAssertionExpression" }
+  if kind == KindParenthesizedExpression { return "KindParenthesizedExpression" }
+  if kind == KindFunctionExpression { return "KindFunctionExpression" }
+  if kind == KindArrowFunction { return "KindArrowFunction" }
+  if kind == KindDeleteExpression { return "KindDeleteExpression" }
+  if kind == KindTypeOfExpression { return "KindTypeOfExpression" }
+  if kind == KindVoidExpression { return "KindVoidExpression" }
+  if kind == KindAwaitExpression { return "KindAwaitExpression" }
+  if kind == KindPrefixUnaryExpression { return "KindPrefixUnaryExpression" }
+  if kind == KindPostfixUnaryExpression { return "KindPostfixUnaryExpression" }
+  if kind == KindBinaryExpression { return "KindBinaryExpression" }
+  if kind == KindConditionalExpression { return "KindConditionalExpression" }
+  if kind == KindTemplateExpression { return "KindTemplateExpression" }
+  if kind == KindYieldExpression { return "KindYieldExpression" }
+  if kind == KindSpreadElement { return "KindSpreadElement" }
+  if kind == KindClassExpression { return "KindClassExpression" }
+  if kind == KindOmittedExpression { return "KindOmittedExpression" }
+  if kind == KindExpressionWithTypeArguments { return "KindExpressionWithTypeArguments" }
+  if kind == KindAsExpression { return "KindAsExpression" }
+  if kind == KindNonNullExpression { return "KindNonNullExpression" }
+  if kind == KindMetaProperty { return "KindMetaProperty" }
+  if kind == KindSyntheticExpression { return "KindSyntheticExpression" }
+  if kind == KindSatisfiesExpression { return "KindSatisfiesExpression" }
+  if kind == KindTemplateSpan { return "KindTemplateSpan" }
+  if kind == KindSemicolonClassElement { return "KindSemicolonClassElement" }
+  if kind == KindBlock { return "KindBlock" }
+  if kind == KindEmptyStatement { return "KindEmptyStatement" }
+  if kind == KindVariableStatement { return "KindVariableStatement" }
+  if kind == KindExpressionStatement { return "KindExpressionStatement" }
+  if kind == KindIfStatement { return "KindIfStatement" }
+  if kind == KindDoStatement { return "KindDoStatement" }
+  if kind == KindWhileStatement { return "KindWhileStatement" }
+  if kind == KindForStatement { return "KindForStatement" }
+  if kind == KindForInStatement { return "KindForInStatement" }
+  if kind == KindForOfStatement { return "KindForOfStatement" }
+  if kind == KindContinueStatement { return "KindContinueStatement" }
+  if kind == KindBreakStatement { return "KindBreakStatement" }
+  if kind == KindReturnStatement { return "KindReturnStatement" }
+  if kind == KindWithStatement { return "KindWithStatement" }
+  if kind == KindSwitchStatement { return "KindSwitchStatement" }
+  if kind == KindLabeledStatement { return "KindLabeledStatement" }
+  if kind == KindThrowStatement { return "KindThrowStatement" }
+  if kind == KindTryStatement { return "KindTryStatement" }
+  if kind == KindDebuggerStatement { return "KindDebuggerStatement" }
+  if kind == KindVariableDeclaration { return "KindVariableDeclaration" }
+  if kind == KindVariableDeclarationList { return "KindVariableDeclarationList" }
+  if kind == KindFunctionDeclaration { return "KindFunctionDeclaration" }
+  if kind == KindClassDeclaration { return "KindClassDeclaration" }
+  if kind == KindInterfaceDeclaration { return "KindInterfaceDeclaration" }
+  if kind == KindTypeAliasDeclaration { return "KindTypeAliasDeclaration" }
+  if kind == KindEnumDeclaration { return "KindEnumDeclaration" }
+  if kind == KindModuleDeclaration { return "KindModuleDeclaration" }
+  if kind == KindModuleBlock { return "KindModuleBlock" }
+  if kind == KindCaseBlock { return "KindCaseBlock" }
+  if kind == KindNamespaceExportDeclaration { return "KindNamespaceExportDeclaration" }
+  if kind == KindImportEqualsDeclaration { return "KindImportEqualsDeclaration" }
+  if kind == KindImportDeclaration { return "KindImportDeclaration" }
+  if kind == KindImportClause { return "KindImportClause" }
+  if kind == KindNamespaceImport { return "KindNamespaceImport" }
+  if kind == KindNamedImports { return "KindNamedImports" }
+  if kind == KindImportSpecifier { return "KindImportSpecifier" }
+  if kind == KindExportAssignment { return "KindExportAssignment" }
+  if kind == KindExportDeclaration { return "KindExportDeclaration" }
+  if kind == KindNamedExports { return "KindNamedExports" }
+  if kind == KindNamespaceExport { return "KindNamespaceExport" }
+  if kind == KindExportSpecifier { return "KindExportSpecifier" }
+  if kind == KindMissingDeclaration { return "KindMissingDeclaration" }
+  if kind == KindExternalModuleReference { return "KindExternalModuleReference" }
+  if kind == KindJsxElement { return "KindJsxElement" }
+  if kind == KindJsxSelfClosingElement { return "KindJsxSelfClosingElement" }
+  if kind == KindJsxOpeningElement { return "KindJsxOpeningElement" }
+  if kind == KindJsxClosingElement { return "KindJsxClosingElement" }
+  if kind == KindJsxFragment { return "KindJsxFragment" }
+  if kind == KindJsxOpeningFragment { return "KindJsxOpeningFragment" }
+  if kind == KindJsxClosingFragment { return "KindJsxClosingFragment" }
+  if kind == KindJsxAttribute { return "KindJsxAttribute" }
+  if kind == KindJsxAttributes { return "KindJsxAttributes" }
+  if kind == KindJsxSpreadAttribute { return "KindJsxSpreadAttribute" }
+  if kind == KindJsxExpression { return "KindJsxExpression" }
+  if kind == KindJsxNamespacedName { return "KindJsxNamespacedName" }
+  if kind == KindCaseClause { return "KindCaseClause" }
+  if kind == KindDefaultClause { return "KindDefaultClause" }
+  if kind == KindHeritageClause { return "KindHeritageClause" }
+  if kind == KindCatchClause { return "KindCatchClause" }
+  if kind == KindImportAttributes { return "KindImportAttributes" }
+  if kind == KindImportAttribute { return "KindImportAttribute" }
+  if kind == KindPropertyAssignment { return "KindPropertyAssignment" }
+  if kind == KindShorthandPropertyAssignment { return "KindShorthandPropertyAssignment" }
+  if kind == KindSpreadAssignment { return "KindSpreadAssignment" }
+  if kind == KindEnumMember { return "KindEnumMember" }
+  if kind == KindSourceFile { return "KindSourceFile" }
+  if kind == KindJSDocTypeExpression { return "KindJSDocTypeExpression" }
+  if kind == KindJSDocNameReference { return "KindJSDocNameReference" }
+  if kind == KindJSDocAllType { return "KindJSDocAllType" }
+  if kind == KindJSDocNullableType { return "KindJSDocNullableType" }
+  if kind == KindJSDocNonNullableType { return "KindJSDocNonNullableType" }
+  if kind == KindJSDocOptionalType { return "KindJSDocOptionalType" }
+  if kind == KindJSDocVariadicType { return "KindJSDocVariadicType" }
+  if kind == KindJSDoc { return "KindJSDoc" }
+  if kind == KindJSDocText { return "KindJSDocText" }
+  if kind == KindJSDocTypeLiteral { return "KindJSDocTypeLiteral" }
+  if kind == KindJSDocSignature { return "KindJSDocSignature" }
+  if kind == KindJSDocLink { return "KindJSDocLink" }
+  if kind == KindJSDocLinkCode { return "KindJSDocLinkCode" }
+  if kind == KindJSDocLinkPlain { return "KindJSDocLinkPlain" }
+  if kind == KindJSDocUnknownTag { return "KindJSDocUnknownTag" }
+  if kind == KindJSDocAugmentsTag { return "KindJSDocAugmentsTag" }
+  if kind == KindJSDocImplementsTag { return "KindJSDocImplementsTag" }
+  if kind == KindJSDocDeprecatedTag { return "KindJSDocDeprecatedTag" }
+  if kind == KindJSDocPublicTag { return "KindJSDocPublicTag" }
+  if kind == KindJSDocPrivateTag { return "KindJSDocPrivateTag" }
+  if kind == KindJSDocProtectedTag { return "KindJSDocProtectedTag" }
+  if kind == KindJSDocReadonlyTag { return "KindJSDocReadonlyTag" }
+  if kind == KindJSDocOverrideTag { return "KindJSDocOverrideTag" }
+  if kind == KindJSDocCallbackTag { return "KindJSDocCallbackTag" }
+  if kind == KindJSDocOverloadTag { return "KindJSDocOverloadTag" }
+  if kind == KindJSDocParameterTag { return "KindJSDocParameterTag" }
+  if kind == KindJSDocReturnTag { return "KindJSDocReturnTag" }
+  if kind == KindJSDocThisTag { return "KindJSDocThisTag" }
+  if kind == KindJSDocTypeTag { return "KindJSDocTypeTag" }
+  if kind == KindJSDocTemplateTag { return "KindJSDocTemplateTag" }
+  if kind == KindJSDocTypedefTag { return "KindJSDocTypedefTag" }
+  if kind == KindJSDocSeeTag { return "KindJSDocSeeTag" }
+  if kind == KindJSDocPropertyTag { return "KindJSDocPropertyTag" }
+  if kind == KindJSDocThrowsTag { return "KindJSDocThrowsTag" }
+  if kind == KindJSDocSatisfiesTag { return "KindJSDocSatisfiesTag" }
+  if kind == KindJSDocImportTag { return "KindJSDocImportTag" }
+  if kind == KindSyntaxList { return "KindSyntaxList" }
+  if kind == KindJSTypeAliasDeclaration { return "KindJSTypeAliasDeclaration" }
+  if kind == KindJSImportDeclaration { return "KindJSImportDeclaration" }
+  if kind == KindNotEmittedStatement { return "KindNotEmittedStatement" }
+  if kind == KindPartiallyEmittedExpression { return "KindPartiallyEmittedExpression" }
+  if kind == KindSyntheticReferenceExpression { return "KindSyntheticReferenceExpression" }
+  if kind == KindNotEmittedTypeElement { return "KindNotEmittedTypeElement" }
+  if kind == KindCount { return "KindCount" }
+  return "KindUnknown"
+}

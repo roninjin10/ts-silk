@@ -1,0 +1,90 @@
+//! Port of `typescript-go/internal/stringutil/util.go` (Phase 1 verbatim Go-style port).
+
+import silk.testing.testing { AssertionError, Testing }
+
+/// Returns true if `ch` is ECMAScript whitespace or line break.
+pub fn isWhiteSpaceLike(ch: u32) -> bool {
+  return isWhiteSpaceSingleLine(ch) || isLineBreak(ch)
+}
+
+/// Returns true if `ch` is ECMAScript single-line whitespace.
+pub fn isWhiteSpaceSingleLine(ch: u32) -> bool {
+  if ch == 0x20 || ch == 0x09 || ch == 0x0B || ch == 0x0C || ch == 0x0085 || ch == 0x00A0 {
+    return true
+  }
+  if ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200B) || ch == 0x202F || ch == 0x205F || ch == 0x3000 || ch == 0xFEFF {
+    return true
+  }
+  return false
+}
+
+/// Returns true if `ch` is an ECMAScript line terminator (LF, CR, LS, PS).
+pub fn isLineBreak(ch: u32) -> bool {
+  return ch == 0x0A || ch == 0x0D || ch == 0x2028 || ch == 0x2029
+}
+
+/// Returns true if `ch` is an ASCII decimal digit (`0`-`9`).
+pub fn isDigit(ch: u32) -> bool {
+  return ch >= 0x30 && ch <= 0x39
+}
+
+/// Returns true if `ch` is an ASCII octal digit (`0`-`7`).
+pub fn isOctalDigit(ch: u32) -> bool {
+  return ch >= 0x30 && ch <= 0x37
+}
+
+/// Returns true if `ch` is an ASCII hexadecimal digit (`0`-`9`, `A`-`F`, `a`-`f`).
+pub fn isHexDigit(ch: u32) -> bool {
+  return (ch >= 0x30 && ch <= 0x39)
+    || (ch >= 0x41 && ch <= 0x46)
+    || (ch >= 0x61 && ch <= 0x66)
+}
+
+/// Returns true if `ch` is an ASCII letter (`A`-`Z`, `a`-`z`).
+pub fn isASCIILetter(ch: u32) -> bool {
+  return (ch >= 0x41 && ch <= 0x5A) || (ch >= 0x61 && ch <= 0x7A)
+}
+
+/// Returns true if `ch` is a valid ASCII identifier start (`A`-`Z`, `a`-`z`, `_`, `$`).
+pub fn isASCIIIdentifierStart(ch: u32) -> bool {
+  return isASCIILetter(ch) || ch == 0x5F || ch == 0x24
+}
+
+/// Returns true if `ch` is a valid ASCII identifier part (`A`-`Z`, `a`-`z`, `0`-`9`, `_`, `$`).
+pub fn isASCIIIdentifierPart(ch: u32) -> bool {
+  return isASCIILetter(ch) || isDigit(ch) || ch == 0x5F || ch == 0x24
+}
+
+/// Returns true if `ch` is a valid identifier start (ASCII fast path + non-ASCII >= 0x80 placeholder for Unicode table).
+pub fn isIdentifierStart(ch: u32) -> bool {
+  if ch < 0x80 {
+    return isASCIIIdentifierStart(ch)
+  }
+  return !isWhiteSpaceLike(ch)
+}
+
+/// Returns true if `ch` is a valid identifier part (ASCII fast path + non-ASCII >= 0x80 placeholder for Unicode table).
+pub fn isIdentifierPart(ch: u32) -> bool {
+  if ch < 0x80 {
+    return isASCIIIdentifierPart(ch)
+  }
+  return ch == 0x200C || ch == 0x200D || !isWhiteSpaceLike(ch)
+}
+
+test effect fn whitespaceAndDigits() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(isWhiteSpaceSingleLine(0x20), "space is whitespace")
+  run Testing.expect(isWhiteSpaceSingleLine(0x09), "tab is whitespace")
+  run Testing.expect(isWhiteSpaceSingleLine(0xFEFF), "BOM is whitespace")
+  run Testing.expect(!isWhiteSpaceSingleLine(0x0A), "LF is not single-line whitespace")
+  run Testing.expect(isLineBreak(0x0A), "LF is line break")
+  run Testing.expect(isLineBreak(0x0D), "CR is line break")
+  run Testing.expect(isLineBreak(0x2028), "LS is line break")
+  run Testing.expect(isLineBreak(0x2029), "PS is line break")
+  run Testing.expect(isWhiteSpaceLike(0x0A), "LF is whitespace-like")
+  run Testing.expect(isDigit(0x30) && isDigit(0x39) && !isDigit(0x2F), "digit range")
+  run Testing.expect(isOctalDigit(0x37) && !isOctalDigit(0x38), "octal digit range")
+  run Testing.expect(isHexDigit(0x46) && isHexDigit(0x66) && !isHexDigit(0x47), "hex digit range")
+  run Testing.expect(isASCIIIdentifierStart(0x24) && isASCIIIdentifierStart(0x5F), "$ and _ start identifiers")
+  run Testing.expect(!isASCIIIdentifierStart(0x30) && isASCIIIdentifierPart(0x30), "digit is part not start")
+}

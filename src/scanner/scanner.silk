@@ -1,0 +1,1060 @@
+//! Port of `typescript-go/internal/scanner/scanner.go` (Phase 1 verbatim Go-style port).
+
+import ast.kind {
+  Kind,
+  KindUnknown,
+  KindEndOfFile,
+  KindSingleLineCommentTrivia,
+  KindMultiLineCommentTrivia,
+  KindNewLineTrivia,
+  KindWhitespaceTrivia,
+  KindNumericLiteral,
+  KindBigIntLiteral,
+  KindStringLiteral,
+  KindNoSubstitutionTemplateLiteral,
+  KindTemplateHead,
+  KindTemplateMiddle,
+  KindTemplateTail,
+  KindOpenBraceToken,
+  KindCloseBraceToken,
+  KindOpenParenToken,
+  KindCloseParenToken,
+  KindOpenBracketToken,
+  KindCloseBracketToken,
+  KindDotToken,
+  KindDotDotDotToken,
+  KindSemicolonToken,
+  KindCommaToken,
+  KindQuestionDotToken,
+  KindLessThanToken,
+  KindLessThanSlashToken,
+  KindGreaterThanToken,
+  KindLessThanEqualsToken,
+  KindGreaterThanEqualsToken,
+  KindEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindEqualsEqualsEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindEqualsGreaterThanToken,
+  KindPlusToken,
+  KindMinusToken,
+  KindAsteriskToken,
+  KindAsteriskAsteriskToken,
+  KindSlashToken,
+  KindPercentToken,
+  KindPlusPlusToken,
+  KindMinusMinusToken,
+  KindLessThanLessThanToken,
+  KindGreaterThanGreaterThanToken,
+  KindGreaterThanGreaterThanGreaterThanToken,
+  KindAmpersandToken,
+  KindBarToken,
+  KindCaretToken,
+  KindExclamationToken,
+  KindTildeToken,
+  KindAmpersandAmpersandToken,
+  KindBarBarToken,
+  KindQuestionToken,
+  KindColonToken,
+  KindAtToken,
+  KindQuestionQuestionToken,
+  KindEqualsToken,
+  KindPlusEqualsToken,
+  KindMinusEqualsToken,
+  KindAsteriskEqualsToken,
+  KindAsteriskAsteriskEqualsToken,
+  KindSlashEqualsToken,
+  KindPercentEqualsToken,
+  KindLessThanLessThanEqualsToken,
+  KindGreaterThanGreaterThanEqualsToken,
+  KindGreaterThanGreaterThanGreaterThanEqualsToken,
+  KindAmpersandEqualsToken,
+  KindBarEqualsToken,
+  KindBarBarEqualsToken,
+  KindAmpersandAmpersandEqualsToken,
+  KindQuestionQuestionEqualsToken,
+  KindCaretEqualsToken,
+  KindIdentifier,
+  KindPrivateIdentifier,
+  KindAbstractKeyword,
+  KindAccessorKeyword,
+  KindAnyKeyword,
+  KindAsKeyword,
+  KindAssertsKeyword,
+  KindAssertKeyword,
+  KindAsyncKeyword,
+  KindAwaitKeyword,
+  KindBigIntKeyword,
+  KindBooleanKeyword,
+  KindBreakKeyword,
+  KindCaseKeyword,
+  KindCatchKeyword,
+  KindClassKeyword,
+  KindConstKeyword,
+  KindConstructorKeyword,
+  KindContinueKeyword,
+  KindDebuggerKeyword,
+  KindDeclareKeyword,
+  KindDefaultKeyword,
+  KindDeferKeyword,
+  KindDeleteKeyword,
+  KindDoKeyword,
+  KindElseKeyword,
+  KindEnumKeyword,
+  KindExportKeyword,
+  KindExtendsKeyword,
+  KindFalseKeyword,
+  KindFinallyKeyword,
+  KindForKeyword,
+  KindFromKeyword,
+  KindFunctionKeyword,
+  KindGetKeyword,
+  KindGlobalKeyword,
+  KindIfKeyword,
+  KindImmediateKeyword,
+  KindImplementsKeyword,
+  KindImportKeyword,
+  KindInKeyword,
+  KindInferKeyword,
+  KindInstanceOfKeyword,
+  KindInterfaceKeyword,
+  KindIntrinsicKeyword,
+  KindIsKeyword,
+  KindKeyOfKeyword,
+  KindLetKeyword,
+  KindModuleKeyword,
+  KindNamespaceKeyword,
+  KindNeverKeyword,
+  KindNewKeyword,
+  KindNullKeyword,
+  KindNumberKeyword,
+  KindObjectKeyword,
+  KindOfKeyword,
+  KindOutKeyword,
+  KindOverrideKeyword,
+  KindPackageKeyword,
+  KindPrivateKeyword,
+  KindProtectedKeyword,
+  KindPublicKeyword,
+  KindReadonlyKeyword,
+  KindRequireKeyword,
+  KindReturnKeyword,
+  KindSatisfiesKeyword,
+  KindSetKeyword,
+  KindStaticKeyword,
+  KindStringKeyword,
+  KindSuperKeyword,
+  KindSwitchKeyword,
+  KindSymbolKeyword,
+  KindThisKeyword,
+  KindThrowKeyword,
+  KindTrueKeyword,
+  KindTryKeyword,
+  KindTypeKeyword,
+  KindTypeOfKeyword,
+  KindUndefinedKeyword,
+  KindUniqueKeyword,
+  KindUnknownKeyword,
+  KindUsingKeyword,
+  KindVarKeyword,
+  KindVoidKeyword,
+  KindWhileKeyword,
+  KindWithKeyword,
+  KindYieldKeyword,
+}
+import ast.tokenflags {
+  TokenFlags,
+  TokenFlagsNone,
+  TokenFlagsPrecedingLineBreak,
+  TokenFlagsUnterminated,
+  TokenFlagsScientific,
+  TokenFlagsHexSpecifier,
+  TokenFlagsBinarySpecifier,
+  TokenFlagsOctalSpecifier,
+  TokenFlagsContainsSeparator,
+  TokenFlagsSingleQuote,
+}
+import stringutil.util {
+  isDigit,
+  isHexDigit,
+  isOctalDigit,
+  isLineBreak,
+  isWhiteSpaceSingleLine,
+  isIdentifierStart,
+  isIdentifierPart,
+}
+import silk.num.u8
+import silk.text.string { String }
+import silk.testing.testing { AssertionError, Testing }
+
+/// Matches TypeScript's `textToKeyword` map verbatim.
+pub fn textToKeyword(text: string) -> Kind {
+  if text == "abstract" { return KindAbstractKeyword }
+  if text == "accessor" { return KindAccessorKeyword }
+  if text == "any" { return KindAnyKeyword }
+  if text == "as" { return KindAsKeyword }
+  if text == "asserts" { return KindAssertsKeyword }
+  if text == "assert" { return KindAssertKeyword }
+  if text == "async" { return KindAsyncKeyword }
+  if text == "await" { return KindAwaitKeyword }
+  if text == "bigint" { return KindBigIntKeyword }
+  if text == "boolean" { return KindBooleanKeyword }
+  if text == "break" { return KindBreakKeyword }
+  if text == "case" { return KindCaseKeyword }
+  if text == "catch" { return KindCatchKeyword }
+  if text == "class" { return KindClassKeyword }
+  if text == "const" { return KindConstKeyword }
+  if text == "constructor" { return KindConstructorKeyword }
+  if text == "continue" { return KindContinueKeyword }
+  if text == "debugger" { return KindDebuggerKeyword }
+  if text == "declare" { return KindDeclareKeyword }
+  if text == "default" { return KindDefaultKeyword }
+  if text == "defer" { return KindDeferKeyword }
+  if text == "delete" { return KindDeleteKeyword }
+  if text == "do" { return KindDoKeyword }
+  if text == "else" { return KindElseKeyword }
+  if text == "enum" { return KindEnumKeyword }
+  if text == "export" { return KindExportKeyword }
+  if text == "extends" { return KindExtendsKeyword }
+  if text == "false" { return KindFalseKeyword }
+  if text == "finally" { return KindFinallyKeyword }
+  if text == "for" { return KindForKeyword }
+  if text == "from" { return KindFromKeyword }
+  if text == "function" { return KindFunctionKeyword }
+  if text == "get" { return KindGetKeyword }
+  if text == "global" { return KindGlobalKeyword }
+  if text == "if" { return KindIfKeyword }
+  if text == "immediate" { return KindImmediateKeyword }
+  if text == "implements" { return KindImplementsKeyword }
+  if text == "import" { return KindImportKeyword }
+  if text == "in" { return KindInKeyword }
+  if text == "infer" { return KindInferKeyword }
+  if text == "instanceof" { return KindInstanceOfKeyword }
+  if text == "interface" { return KindInterfaceKeyword }
+  if text == "intrinsic" { return KindIntrinsicKeyword }
+  if text == "is" { return KindIsKeyword }
+  if text == "keyof" { return KindKeyOfKeyword }
+  if text == "let" { return KindLetKeyword }
+  if text == "module" { return KindModuleKeyword }
+  if text == "namespace" { return KindNamespaceKeyword }
+  if text == "never" { return KindNeverKeyword }
+  if text == "new" { return KindNewKeyword }
+  if text == "null" { return KindNullKeyword }
+  if text == "number" { return KindNumberKeyword }
+  if text == "object" { return KindObjectKeyword }
+  if text == "of" { return KindOfKeyword }
+  if text == "out" { return KindOutKeyword }
+  if text == "override" { return KindOverrideKeyword }
+  if text == "package" { return KindPackageKeyword }
+  if text == "private" { return KindPrivateKeyword }
+  if text == "protected" { return KindProtectedKeyword }
+  if text == "public" { return KindPublicKeyword }
+  if text == "readonly" { return KindReadonlyKeyword }
+  if text == "require" { return KindRequireKeyword }
+  if text == "return" { return KindReturnKeyword }
+  if text == "satisfies" { return KindSatisfiesKeyword }
+  if text == "set" { return KindSetKeyword }
+  if text == "static" { return KindStaticKeyword }
+  if text == "string" { return KindStringKeyword }
+  if text == "super" { return KindSuperKeyword }
+  if text == "switch" { return KindSwitchKeyword }
+  if text == "symbol" { return KindSymbolKeyword }
+  if text == "this" { return KindThisKeyword }
+  if text == "throw" { return KindThrowKeyword }
+  if text == "true" { return KindTrueKeyword }
+  if text == "try" { return KindTryKeyword }
+  if text == "type" { return KindTypeKeyword }
+  if text == "typeof" { return KindTypeOfKeyword }
+  if text == "undefined" { return KindUndefinedKeyword }
+  if text == "unique" { return KindUniqueKeyword }
+  if text == "unknown" { return KindUnknownKeyword }
+  if text == "using" { return KindUsingKeyword }
+  if text == "var" { return KindVarKeyword }
+  if text == "void" { return KindVoidKeyword }
+  if text == "while" { return KindWhileKeyword }
+  if text == "with" { return KindWithKeyword }
+  if text == "yield" { return KindYieldKeyword }
+  return KindIdentifier
+}
+
+/// TypeScript Scanner (verbatim Go-style state struct).
+pub struct Scanner<'src> {
+  pub text: string<'src>,
+  pub bytes: &'src [u8],
+  pub pos: usize,
+  pub end: usize,
+  pub fullStartPos: usize,
+  pub tokenStart: usize,
+  pub token: Kind,
+  pub tokenFlags: TokenFlags,
+  pub skipTrivia: bool,
+}
+
+impl<'src> Scanner<'src> {
+  pub fn make(text: string<'src>, skipTrivia: bool) -> Scanner<'src> {
+    let bytes = String.utf8Bytes(text)
+    return Scanner<'src> {
+      text: text,
+      bytes: bytes,
+      pos: 0,
+      end: bytes.length,
+      fullStartPos: 0,
+      tokenStart: 0,
+      token: KindUnknown,
+      tokenFlags: TokenFlagsNone,
+      skipTrivia: skipTrivia,
+    }
+  }
+
+  pub fn tokenText(self: &Self) -> string<'src> {
+    return String.slice(self.text, self.tokenStart, self.pos - self.tokenStart)
+  }
+
+  pub fn hasPrecedingLineBreak(self: &Self) -> bool {
+    return (self.tokenFlags & TokenFlagsPrecedingLineBreak) != 0
+  }
+
+  fn byteAt(self: &Self, index: usize) -> u32 {
+    if index >= self.end {
+      return 0
+    }
+    return u8.toU32(self.bytes[index])
+  }
+
+  fn scanNumber(self: &mut Self) -> Kind {
+    let start = self.pos
+    // Check 0x / 0b / 0o prefixes
+    if self.byteAt(self.pos) == 0x30 && self.pos + 1 < self.end {
+      let next = self.byteAt(self.pos + 1)
+      if next == 0x78 || next == 0x58 {
+        // 0x / 0X
+        self.pos = self.pos + 2
+        self.tokenFlags = self.tokenFlags | TokenFlagsHexSpecifier
+        while self.pos < self.end && (isHexDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
+          if self.byteAt(self.pos) == 0x5F {
+            self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
+          }
+          self.pos = self.pos + 1
+        }
+        if self.pos < self.end && self.byteAt(self.pos) == 0x6E {
+          self.pos = self.pos + 1
+          return KindBigIntLiteral
+        }
+        return KindNumericLiteral
+      }
+      if next == 0x62 || next == 0x42 {
+        // 0b / 0B
+        self.pos = self.pos + 2
+        self.tokenFlags = self.tokenFlags | TokenFlagsBinarySpecifier
+        while self.pos < self.end {
+          let b = self.byteAt(self.pos)
+          if b == 0x30 || b == 0x31 {
+            self.pos = self.pos + 1
+          } else if b == 0x5F {
+            self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
+            self.pos = self.pos + 1
+          } else {
+            break
+          }
+        }
+        if self.pos < self.end && self.byteAt(self.pos) == 0x6E {
+          self.pos = self.pos + 1
+          return KindBigIntLiteral
+        }
+        return KindNumericLiteral
+      }
+      if next == 0x6F || next == 0x4F {
+        // 0o / 0O
+        self.pos = self.pos + 2
+        self.tokenFlags = self.tokenFlags | TokenFlagsOctalSpecifier
+        while self.pos < self.end && (isOctalDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
+          if self.byteAt(self.pos) == 0x5F {
+            self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
+          }
+          self.pos = self.pos + 1
+        }
+        if self.pos < self.end && self.byteAt(self.pos) == 0x6E {
+          self.pos = self.pos + 1
+          return KindBigIntLiteral
+        }
+        return KindNumericLiteral
+      }
+    }
+
+    // Decimal integer part
+    while self.pos < self.end && (isDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
+      if self.byteAt(self.pos) == 0x5F {
+        self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
+      }
+      self.pos = self.pos + 1
+    }
+
+    // BigInt suffix on integer
+    if self.pos < self.end && self.byteAt(self.pos) == 0x6E && self.pos > start {
+      self.pos = self.pos + 1
+      return KindBigIntLiteral
+    }
+
+    // Fractional part
+    if self.pos < self.end && self.byteAt(self.pos) == 0x2E {
+      self.pos = self.pos + 1
+      while self.pos < self.end && (isDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
+        if self.byteAt(self.pos) == 0x5F {
+          self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
+        }
+        self.pos = self.pos + 1
+      }
+    }
+
+    // Exponent part
+    if self.pos < self.end && (self.byteAt(self.pos) == 0x65 || self.byteAt(self.pos) == 0x45) {
+      self.tokenFlags = self.tokenFlags | TokenFlagsScientific
+      self.pos = self.pos + 1
+      if self.pos < self.end && (self.byteAt(self.pos) == 0x2B || self.byteAt(self.pos) == 0x2D) {
+        self.pos = self.pos + 1
+      }
+      while self.pos < self.end && (isDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
+        self.pos = self.pos + 1
+      }
+    }
+
+    return KindNumericLiteral
+  }
+
+  fn scanString(self: &mut Self, quote: u32) -> Kind {
+    if quote == 0x27 {
+      self.tokenFlags = self.tokenFlags | TokenFlagsSingleQuote
+    }
+    self.pos = self.pos + 1
+    while self.pos < self.end {
+      let ch = self.byteAt(self.pos)
+      if ch == quote {
+        self.pos = self.pos + 1
+        return KindStringLiteral
+      }
+      if ch == 0x5C {
+        // Escape sequence
+        self.pos = self.pos + 1
+        if self.pos < self.end {
+          if self.byteAt(self.pos) == 0x0D && self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x0A {
+            self.pos = self.pos + 2
+          } else {
+            self.pos = self.pos + 1
+          }
+        }
+        continue
+      }
+      if isLineBreak(ch) {
+        self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+        return KindStringLiteral
+      }
+      self.pos = self.pos + 1
+    }
+    self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+    return KindStringLiteral
+  }
+
+  fn scanTemplate(self: &mut Self, isHead: bool) -> Kind {
+    self.pos = self.pos + 1
+    while self.pos < self.end {
+      let ch = self.byteAt(self.pos)
+      if ch == 0x60 {
+        self.pos = self.pos + 1
+        if isHead {
+          return KindNoSubstitutionTemplateLiteral
+        }
+        return KindTemplateTail
+      }
+      if ch == 0x24 && self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x7B {
+        self.pos = self.pos + 2
+        if isHead {
+          return KindTemplateHead
+        }
+        return KindTemplateMiddle
+      }
+      if ch == 0x5C {
+        self.pos = self.pos + 1
+        if self.pos < self.end {
+          self.pos = self.pos + 1
+        }
+        continue
+      }
+      self.pos = self.pos + 1
+    }
+    self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+    if isHead {
+      return KindNoSubstitutionTemplateLiteral
+    }
+    return KindTemplateTail
+  }
+
+  /// Scans the next token from the source text, mirroring `Scanner.Scan()` in `typescript-go`.
+  pub fn scan(self: &mut Self) -> Kind {
+    self.fullStartPos = self.pos
+    self.tokenFlags = TokenFlagsNone
+    while true {
+      self.tokenStart = self.pos
+      if self.pos >= self.end {
+        self.token = KindEndOfFile
+        return KindEndOfFile
+      }
+      let ch = self.byteAt(self.pos)
+
+      // Line breaks
+      if ch == 0x0A {
+        self.pos = self.pos + 1
+        self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
+        if self.skipTrivia {
+          continue
+        }
+        self.token = KindNewLineTrivia
+        return KindNewLineTrivia
+      }
+      if ch == 0x0D {
+        self.pos = self.pos + 1
+        if self.pos < self.end && self.byteAt(self.pos) == 0x0A {
+          self.pos = self.pos + 1
+        }
+        self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
+        if self.skipTrivia {
+          continue
+        }
+        self.token = KindNewLineTrivia
+        return KindNewLineTrivia
+      }
+
+      // Single-line whitespace
+      if isWhiteSpaceSingleLine(ch) {
+        self.pos = self.pos + 1
+        while self.pos < self.end && isWhiteSpaceSingleLine(self.byteAt(self.pos)) {
+          self.pos = self.pos + 1
+        }
+        if self.skipTrivia {
+          continue
+        }
+        self.token = KindWhitespaceTrivia
+        return KindWhitespaceTrivia
+      }
+
+      // Comments and slash operators
+      if ch == 0x2F {
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x2F {
+            // Single-line comment
+            self.pos = self.pos + 2
+            while self.pos < self.end && !isLineBreak(self.byteAt(self.pos)) {
+              self.pos = self.pos + 1
+            }
+            if self.skipTrivia {
+              continue
+            }
+            self.token = KindSingleLineCommentTrivia
+            return KindSingleLineCommentTrivia
+          }
+          if next == 0x2A {
+            // Multi-line comment
+            self.pos = self.pos + 2
+            let mut closed = false
+            while self.pos < self.end {
+              let c = self.byteAt(self.pos)
+              if c == 0x2A && self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x2F {
+                self.pos = self.pos + 2
+                closed = true
+                break
+              }
+              if isLineBreak(c) {
+                self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
+              }
+              self.pos = self.pos + 1
+            }
+            if !closed {
+              self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+            }
+            if self.skipTrivia {
+              continue
+            }
+            self.token = KindMultiLineCommentTrivia
+            return KindMultiLineCommentTrivia
+          }
+          if next == 0x3D {
+            self.pos = self.pos + 2
+            self.token = KindSlashEqualsToken
+            return KindSlashEqualsToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindSlashToken
+        return KindSlashToken
+      }
+
+      // String literals
+      if ch == 0x22 || ch == 0x27 {
+        let kind = self.scanString(ch)
+        self.token = kind
+        return kind
+      }
+
+      // Template literals
+      if ch == 0x60 {
+        let kind = self.scanTemplate(true)
+        self.token = kind
+        return kind
+      }
+
+      // Numbers
+      if isDigit(ch) {
+        let kind = self.scanNumber()
+        self.token = kind
+        return kind
+      }
+
+      // Dot, DotDotDot, or fractional number (.5)
+      if ch == 0x2E {
+        if self.pos + 1 < self.end && isDigit(self.byteAt(self.pos + 1)) {
+          let kind = self.scanNumber()
+          self.token = kind
+          return kind
+        }
+        if self.pos + 2 < self.end && self.byteAt(self.pos + 1) == 0x2E && self.byteAt(self.pos + 2) == 0x2E {
+          self.pos = self.pos + 3
+          self.token = KindDotDotDotToken
+          return KindDotDotDotToken
+        }
+        self.pos = self.pos + 1
+        self.token = KindDotToken
+        return KindDotToken
+      }
+
+      // Private identifier (#name)
+      if ch == 0x23 {
+        self.pos = self.pos + 1
+        while self.pos < self.end && isIdentifierPart(self.byteAt(self.pos)) {
+          self.pos = self.pos + 1
+        }
+        self.token = KindPrivateIdentifier
+        return KindPrivateIdentifier
+      }
+
+      // Identifiers and keywords
+      if isIdentifierStart(ch) {
+        self.pos = self.pos + 1
+        while self.pos < self.end && isIdentifierPart(self.byteAt(self.pos)) {
+          self.pos = self.pos + 1
+        }
+        let word = self.tokenText()
+        let kind = textToKeyword(word)
+        self.token = kind
+        return kind
+      }
+
+      // Single-char and multi-char punctuation
+      if ch == 0x7B {
+        self.pos = self.pos + 1
+        self.token = KindOpenBraceToken
+        return KindOpenBraceToken
+      }
+      if ch == 0x7D {
+        self.pos = self.pos + 1
+        self.token = KindCloseBraceToken
+        return KindCloseBraceToken
+      }
+      if ch == 0x28 {
+        self.pos = self.pos + 1
+        self.token = KindOpenParenToken
+        return KindOpenParenToken
+      }
+      if ch == 0x29 {
+        self.pos = self.pos + 1
+        self.token = KindCloseParenToken
+        return KindCloseParenToken
+      }
+      if ch == 0x5B {
+        self.pos = self.pos + 1
+        self.token = KindOpenBracketToken
+        return KindOpenBracketToken
+      }
+      if ch == 0x5D {
+        self.pos = self.pos + 1
+        self.token = KindCloseBracketToken
+        return KindCloseBracketToken
+      }
+      if ch == 0x3B {
+        self.pos = self.pos + 1
+        self.token = KindSemicolonToken
+        return KindSemicolonToken
+      }
+      if ch == 0x2C {
+        self.pos = self.pos + 1
+        self.token = KindCommaToken
+        return KindCommaToken
+      }
+      if ch == 0x3A {
+        self.pos = self.pos + 1
+        self.token = KindColonToken
+        return KindColonToken
+      }
+      if ch == 0x7E {
+        self.pos = self.pos + 1
+        self.token = KindTildeToken
+        return KindTildeToken
+      }
+      if ch == 0x40 {
+        self.pos = self.pos + 1
+        self.token = KindAtToken
+        return KindAtToken
+      }
+
+      if ch == 0x3F {
+        // ?, ?., ??, ??=
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x2E && !(self.pos + 2 < self.end && isDigit(self.byteAt(self.pos + 2))) {
+            self.pos = self.pos + 2
+            self.token = KindQuestionDotToken
+            return KindQuestionDotToken
+          }
+          if next == 0x3F {
+            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
+              self.pos = self.pos + 3
+              self.token = KindQuestionQuestionEqualsToken
+              return KindQuestionQuestionEqualsToken
+            }
+            self.pos = self.pos + 2
+            self.token = KindQuestionQuestionToken
+            return KindQuestionQuestionToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindQuestionToken
+        return KindQuestionToken
+      }
+
+      if ch == 0x3D {
+        // =, ==, ===, =>
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x3D {
+            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
+              self.pos = self.pos + 3
+              self.token = KindEqualsEqualsEqualsToken
+              return KindEqualsEqualsEqualsToken
+            }
+            self.pos = self.pos + 2
+            self.token = KindEqualsEqualsToken
+            return KindEqualsEqualsToken
+          }
+          if next == 0x3E {
+            self.pos = self.pos + 2
+            self.token = KindEqualsGreaterThanToken
+            return KindEqualsGreaterThanToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindEqualsToken
+        return KindEqualsToken
+      }
+
+      if ch == 0x21 {
+        // !, !=, !==
+        if self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x3D {
+          if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
+            self.pos = self.pos + 3
+            self.token = KindExclamationEqualsEqualsToken
+            return KindExclamationEqualsEqualsToken
+          }
+          self.pos = self.pos + 2
+          self.token = KindExclamationEqualsToken
+          return KindExclamationEqualsToken
+        }
+        self.pos = self.pos + 1
+        self.token = KindExclamationToken
+        return KindExclamationToken
+      }
+
+      if ch == 0x3C {
+        // <, <=, <<, <<=, </
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x3D {
+            self.pos = self.pos + 2
+            self.token = KindLessThanEqualsToken
+            return KindLessThanEqualsToken
+          }
+          if next == 0x3C {
+            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
+              self.pos = self.pos + 3
+              self.token = KindLessThanLessThanEqualsToken
+              return KindLessThanLessThanEqualsToken
+            }
+            self.pos = self.pos + 2
+            self.token = KindLessThanLessThanToken
+            return KindLessThanLessThanToken
+          }
+          if next == 0x2F {
+            self.pos = self.pos + 2
+            self.token = KindLessThanSlashToken
+            return KindLessThanSlashToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindLessThanToken
+        return KindLessThanToken
+      }
+
+      if ch == 0x3E {
+        // >, >=, >>, >>=, >>>, >>>=
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x3D {
+            self.pos = self.pos + 2
+            self.token = KindGreaterThanEqualsToken
+            return KindGreaterThanEqualsToken
+          }
+          if next == 0x3E {
+            if self.pos + 2 < self.end {
+              let next2 = self.byteAt(self.pos + 2)
+              if next2 == 0x3E {
+                if self.pos + 3 < self.end && self.byteAt(self.pos + 3) == 0x3D {
+                  self.pos = self.pos + 4
+                  self.token = KindGreaterThanGreaterThanGreaterThanEqualsToken
+                  return KindGreaterThanGreaterThanGreaterThanEqualsToken
+                }
+                self.pos = self.pos + 3
+                self.token = KindGreaterThanGreaterThanGreaterThanToken
+                return KindGreaterThanGreaterThanGreaterThanToken
+              }
+              if next2 == 0x3D {
+                self.pos = self.pos + 3
+                self.token = KindGreaterThanGreaterThanEqualsToken
+                return KindGreaterThanGreaterThanEqualsToken
+              }
+            }
+            self.pos = self.pos + 2
+            self.token = KindGreaterThanGreaterThanToken
+            return KindGreaterThanGreaterThanToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindGreaterThanToken
+        return KindGreaterThanToken
+      }
+
+      if ch == 0x2B {
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x2B {
+            self.pos = self.pos + 2
+            self.token = KindPlusPlusToken
+            return KindPlusPlusToken
+          }
+          if next == 0x3D {
+            self.pos = self.pos + 2
+            self.token = KindPlusEqualsToken
+            return KindPlusEqualsToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindPlusToken
+        return KindPlusToken
+      }
+
+      if ch == 0x2D {
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x2D {
+            self.pos = self.pos + 2
+            self.token = KindMinusMinusToken
+            return KindMinusMinusToken
+          }
+          if next == 0x3D {
+            self.pos = self.pos + 2
+            self.token = KindMinusEqualsToken
+            return KindMinusEqualsToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindMinusToken
+        return KindMinusToken
+      }
+
+      if ch == 0x2A {
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x2A {
+            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
+              self.pos = self.pos + 3
+              self.token = KindAsteriskAsteriskEqualsToken
+              return KindAsteriskAsteriskEqualsToken
+            }
+            self.pos = self.pos + 2
+            self.token = KindAsteriskAsteriskToken
+            return KindAsteriskAsteriskToken
+          }
+          if next == 0x3D {
+            self.pos = self.pos + 2
+            self.token = KindAsteriskEqualsToken
+            return KindAsteriskEqualsToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindAsteriskToken
+        return KindAsteriskToken
+      }
+
+      if ch == 0x25 {
+        if self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindPercentEqualsToken
+          return KindPercentEqualsToken
+        }
+        self.pos = self.pos + 1
+        self.token = KindPercentToken
+        return KindPercentToken
+      }
+
+      if ch == 0x26 {
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x26 {
+            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
+              self.pos = self.pos + 3
+              self.token = KindAmpersandAmpersandEqualsToken
+              return KindAmpersandAmpersandEqualsToken
+            }
+            self.pos = self.pos + 2
+            self.token = KindAmpersandAmpersandToken
+            return KindAmpersandAmpersandToken
+          }
+          if next == 0x3D {
+            self.pos = self.pos + 2
+            self.token = KindAmpersandEqualsToken
+            return KindAmpersandEqualsToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindAmpersandToken
+        return KindAmpersandToken
+      }
+
+      if ch == 0x7C {
+        if self.pos + 1 < self.end {
+          let next = self.byteAt(self.pos + 1)
+          if next == 0x7C {
+            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
+              self.pos = self.pos + 3
+              self.token = KindBarBarEqualsToken
+              return KindBarBarEqualsToken
+            }
+            self.pos = self.pos + 2
+            self.token = KindBarBarToken
+            return KindBarBarToken
+          }
+          if next == 0x3D {
+            self.pos = self.pos + 2
+            self.token = KindBarEqualsToken
+            return KindBarEqualsToken
+          }
+        }
+        self.pos = self.pos + 1
+        self.token = KindBarToken
+        return KindBarToken
+      }
+
+      if ch == 0x5E {
+        if self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindCaretEqualsToken
+          return KindCaretEqualsToken
+        }
+        self.pos = self.pos + 1
+        self.token = KindCaretToken
+        return KindCaretToken
+      }
+
+      // Unknown character
+      self.pos = self.pos + 1
+      self.token = KindUnknown
+      return KindUnknown
+    }
+  }
+
+  /// Re-scans `}` inside a template expression to produce `TemplateMiddle` or `TemplateTail`.
+  pub fn rescanTemplateToken(self: &mut Self) -> Kind {
+    self.pos = self.tokenStart
+    let kind = self.scanTemplate(false)
+    self.token = kind
+    return kind
+  }
+}
+
+test effect fn scanBasicTypeScript() -> ()
+  ! AssertionError<'static> {
+  let src = "export const add = (a: number, b: number): number => a + b;"
+  let mut s = Scanner.make(src, true)
+  run Testing.expect(s.scan() == KindExportKeyword, "export")
+  run Testing.expect(s.scan() == KindConstKeyword, "const")
+  run Testing.expect(s.scan() == KindIdentifier, "add")
+  run Testing.expect(s.tokenText() == "add", "token text is add")
+  run Testing.expect(s.scan() == KindEqualsToken, "=")
+  run Testing.expect(s.scan() == KindOpenParenToken, "(")
+  run Testing.expect(s.scan() == KindIdentifier, "a")
+  run Testing.expect(s.scan() == KindColonToken, ":")
+  run Testing.expect(s.scan() == KindNumberKeyword, "number")
+  run Testing.expect(s.scan() == KindCommaToken, ",")
+  run Testing.expect(s.scan() == KindIdentifier, "b")
+  run Testing.expect(s.scan() == KindColonToken, ":")
+  run Testing.expect(s.scan() == KindNumberKeyword, "number")
+  run Testing.expect(s.scan() == KindCloseParenToken, ")")
+  run Testing.expect(s.scan() == KindColonToken, ":")
+  run Testing.expect(s.scan() == KindNumberKeyword, "number")
+  run Testing.expect(s.scan() == KindEqualsGreaterThanToken, "=>")
+  run Testing.expect(s.scan() == KindIdentifier, "a")
+  run Testing.expect(s.scan() == KindPlusToken, "+")
+  run Testing.expect(s.scan() == KindIdentifier, "b")
+  run Testing.expect(s.scan() == KindSemicolonToken, ";")
+  run Testing.expect(s.scan() == KindEndOfFile, "eof")
+}
+
+test effect fn scanLiteralsCommentsAndEffectGen() -> ()
+  ! AssertionError<'static> {
+  let src = "// effect example\nconst x = 0xff_00n;\nconst msg = 'hi';\nEffect.gen(function* () { const y = yield* Users; return y?.id ?? 0; })"
+  let mut s = Scanner.make(src, true)
+  run Testing.expect(s.scan() == KindConstKeyword, "const after comment")
+  run Testing.expect(s.hasPrecedingLineBreak(), "preceding line break after comment")
+  run Testing.expect(s.scan() == KindIdentifier, "x")
+  run Testing.expect(s.scan() == KindEqualsToken, "=")
+  run Testing.expect(s.scan() == KindBigIntLiteral, "0xff_00n")
+  run Testing.expect(s.scan() == KindSemicolonToken, ";")
+  run Testing.expect(s.scan() == KindConstKeyword, "const")
+  run Testing.expect(s.scan() == KindIdentifier, "msg")
+  run Testing.expect(s.scan() == KindEqualsToken, "=")
+  run Testing.expect(s.scan() == KindStringLiteral, "'hi'")
+  run Testing.expect(s.scan() == KindSemicolonToken, ";")
+  run Testing.expect(s.scan() == KindIdentifier, "Effect")
+  run Testing.expect(s.scan() == KindDotToken, ".")
+  run Testing.expect(s.scan() == KindIdentifier, "gen")
+  run Testing.expect(s.scan() == KindOpenParenToken, "(")
+  run Testing.expect(s.scan() == KindFunctionKeyword, "function")
+  run Testing.expect(s.scan() == KindAsteriskToken, "*")
+  run Testing.expect(s.scan() == KindOpenParenToken, "(")
+  run Testing.expect(s.scan() == KindCloseParenToken, ")")
+  run Testing.expect(s.scan() == KindOpenBraceToken, "{")
+  run Testing.expect(s.scan() == KindConstKeyword, "const")
+  run Testing.expect(s.scan() == KindIdentifier, "y")
+  run Testing.expect(s.scan() == KindEqualsToken, "=")
+  run Testing.expect(s.scan() == KindYieldKeyword, "yield")
+  run Testing.expect(s.scan() == KindAsteriskToken, "*")
+  run Testing.expect(s.scan() == KindIdentifier, "Users")
+  run Testing.expect(s.scan() == KindSemicolonToken, ";")
+  run Testing.expect(s.scan() == KindReturnKeyword, "return")
+  run Testing.expect(s.scan() == KindIdentifier, "y")
+  run Testing.expect(s.scan() == KindQuestionDotToken, "?.")
+  run Testing.expect(s.scan() == KindIdentifier, "id")
+  run Testing.expect(s.scan() == KindQuestionQuestionToken, "??")
+  run Testing.expect(s.scan() == KindNumericLiteral, "0")
+  run Testing.expect(s.scan() == KindSemicolonToken, ";")
+  run Testing.expect(s.scan() == KindCloseBraceToken, "}")
+  run Testing.expect(s.scan() == KindCloseParenToken, ")")
+  run Testing.expect(s.scan() == KindEndOfFile, "eof")
+}

@@ -1,0 +1,4 @@
+[package]
+name = "ts-silk"
+version = "0.1.0"
+silk-version = "0.1.0-dev.119"

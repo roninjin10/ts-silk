@@ -1,0 +1,37 @@
+import ast.kind { KindEndOfFile, kindToString }
+import ast.modifierflags { ModifierFlagsNone }
+import ast.nodeflags { NodeFlagsNone }
+import ast.tokenflags { TokenFlagsNone }
+import parser.parser { Parser }
+import scanner.scanner { Scanner }
+import stringutil.util { isWhiteSpaceLike }
+import silk.concurrency.sync { Arc }
+import silk.core.effect { Effect }
+import silk.io.logger { Logger }
+import silk.io.logger_native { StdoutLogger }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub effect fn main() -> ()
+  ! OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let logger = run Arc<StdoutLogger>.make(StdoutLogger.make())
+    |> Effect.provideMut<Allocator>(&mut allocator)
+
+  let sample = "export function program(x: number): Effect<number, never, never> { return Effect.gen(function* () { const n = yield* Effect.succeed(x); return n + 1; }); }"
+  let sf = run Parser.parseSourceFile("sample.ts", sample)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let root = sf.arena.get(sf.root)
+  let nodeCount = sf.arena.nodeCount()
+  let stmtCount = root.list.count
+  let errors = sf.errorCount
+
+  drop ModifierFlagsNone
+  drop NodeFlagsNone
+  drop TokenFlagsNone
+  drop isWhiteSpaceLike(0x20)
+  drop kindToString(KindEndOfFile)
+  drop Scanner.make(sample, true)
+
+  run Effect.log("ts-silk parsed {stmtCount} statements, {nodeCount} AST nodes, {errors} errors\n", &.{ stmtCount, nodeCount, errors })
+    |> Effect.provideAmbient<Logger>(&logger)
+}

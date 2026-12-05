@@ -1,0 +1,954 @@
+//! Port of `typescript-go/internal/parser/parser.go` (Phase 1 verbatim Go-style recursive-descent parser).
+
+import ast.ast { Node, NodeArena, NodeId, NodeList, SourceFile }
+import ast.kind {
+  Kind,
+  KindEndOfFile,
+  KindNumericLiteral,
+  KindBigIntLiteral,
+  KindStringLiteral,
+  KindNoSubstitutionTemplateLiteral,
+  KindOpenBraceToken,
+  KindCloseBraceToken,
+  KindOpenParenToken,
+  KindCloseParenToken,
+  KindOpenBracketToken,
+  KindCloseBracketToken,
+  KindDotToken,
+  KindDotDotDotToken,
+  KindSemicolonToken,
+  KindCommaToken,
+  KindQuestionDotToken,
+  KindLessThanToken,
+  KindGreaterThanToken,
+  KindLessThanEqualsToken,
+  KindGreaterThanEqualsToken,
+  KindEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindEqualsEqualsEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindEqualsGreaterThanToken,
+  KindPlusToken,
+  KindMinusToken,
+  KindAsteriskToken,
+  KindAsteriskAsteriskToken,
+  KindSlashToken,
+  KindPercentToken,
+  KindPlusPlusToken,
+  KindMinusMinusToken,
+  KindLessThanLessThanToken,
+  KindGreaterThanGreaterThanToken,
+  KindGreaterThanGreaterThanGreaterThanToken,
+  KindAmpersandToken,
+  KindBarToken,
+  KindCaretToken,
+  KindExclamationToken,
+  KindTildeToken,
+  KindAmpersandAmpersandToken,
+  KindBarBarToken,
+  KindQuestionToken,
+  KindColonToken,
+  KindQuestionQuestionToken,
+  KindEqualsToken,
+  KindPlusEqualsToken,
+  KindMinusEqualsToken,
+  KindAsteriskEqualsToken,
+  KindSlashEqualsToken,
+  KindIdentifier,
+  KindPrivateIdentifier,
+  KindAnyKeyword,
+  KindAsyncKeyword,
+  KindAwaitKeyword,
+  KindBigIntKeyword,
+  KindBooleanKeyword,
+  KindConstKeyword,
+  KindDefaultKeyword,
+  KindElseKeyword,
+  KindExportKeyword,
+  KindFalseKeyword,
+  KindFromKeyword,
+  KindFunctionKeyword,
+  KindIfKeyword,
+  KindImportKeyword,
+  KindInterfaceKeyword,
+  KindLetKeyword,
+  KindNeverKeyword,
+  KindNewKeyword,
+  KindNullKeyword,
+  KindNumberKeyword,
+  KindObjectKeyword,
+  KindReturnKeyword,
+  KindStringKeyword,
+  KindSymbolKeyword,
+  KindThisKeyword,
+  KindThrowKeyword,
+  KindTrueKeyword,
+  KindTypeKeyword,
+  KindTypeOfKeyword,
+  KindUndefinedKeyword,
+  KindUnknownKeyword,
+  KindVarKeyword,
+  KindVoidKeyword,
+  KindWhileKeyword,
+  KindYieldKeyword,
+  KindParameter,
+  KindTypeReference,
+  KindUnionType,
+  KindIntersectionType,
+  KindArrayType,
+  KindArrayLiteralExpression,
+  KindObjectLiteralExpression,
+  KindPropertyAccessExpression,
+  KindElementAccessExpression,
+  KindCallExpression,
+  KindNewExpression,
+  KindParenthesizedExpression,
+  KindFunctionExpression,
+  KindArrowFunction,
+  KindTypeOfExpression,
+  KindVoidExpression,
+  KindAwaitExpression,
+  KindPrefixUnaryExpression,
+  KindBinaryExpression,
+  KindConditionalExpression,
+  KindYieldExpression,
+  KindBlock,
+  KindEmptyStatement,
+  KindVariableStatement,
+  KindExpressionStatement,
+  KindIfStatement,
+  KindWhileStatement,
+  KindReturnStatement,
+  KindThrowStatement,
+  KindVariableDeclaration,
+  KindVariableDeclarationList,
+  KindFunctionDeclaration,
+  KindInterfaceDeclaration,
+  KindTypeAliasDeclaration,
+  KindImportDeclaration,
+  KindPropertyAssignment,
+  KindShorthandPropertyAssignment,
+  KindPropertySignature,
+  KindSourceFile,
+}
+import ast.modifierflags {
+  ModifierFlags,
+  ModifierFlagsNone,
+  ModifierFlagsExport,
+  ModifierFlagsDefault,
+  ModifierFlagsAsync,
+}
+import ast.nodeflags {
+  NodeFlags,
+  NodeFlagsNone,
+  NodeFlagsLet,
+  NodeFlagsConst,
+}
+import scanner.scanner { Scanner }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.testing.testing { AssertionError, Testing }
+
+fn binaryOperatorPrecedence(kind: Kind) -> i32 {
+  if kind == KindEqualsToken || kind == KindPlusEqualsToken || kind == KindMinusEqualsToken
+    || kind == KindAsteriskEqualsToken || kind == KindSlashEqualsToken {
+    return 2
+  }
+  if kind == KindQuestionQuestionToken { return 4 }
+  if kind == KindBarBarToken { return 5 }
+  if kind == KindAmpersandAmpersandToken { return 6 }
+  if kind == KindBarToken { return 7 }
+  if kind == KindCaretToken { return 8 }
+  if kind == KindAmpersandToken { return 9 }
+  if kind == KindEqualsEqualsToken || kind == KindExclamationEqualsToken
+    || kind == KindEqualsEqualsEqualsToken || kind == KindExclamationEqualsEqualsToken {
+    return 10
+  }
+  if kind == KindLessThanToken || kind == KindGreaterThanToken
+    || kind == KindLessThanEqualsToken || kind == KindGreaterThanEqualsToken {
+    return 11
+  }
+  if kind == KindLessThanLessThanToken || kind == KindGreaterThanGreaterThanToken
+    || kind == KindGreaterThanGreaterThanGreaterThanToken {
+    return 12
+  }
+  if kind == KindPlusToken || kind == KindMinusToken { return 13 }
+  if kind == KindAsteriskToken || kind == KindSlashToken || kind == KindPercentToken { return 14 }
+  if kind == KindAsteriskAsteriskToken { return 15 }
+  return -1
+}
+
+/// Phase 1 verbatim Go-style TypeScript Parser.
+pub struct Parser<'src> {
+  pub scanner: Scanner<'src>,
+  pub arena: NodeArena,
+  pub currentToken: Kind,
+  pub errorCount: u32,
+}
+
+impl<'src> Parser<'src> {
+  pub fn make(text: string<'src>) -> Parser<'src> {
+    let mut scanner = Scanner.make(text, true)
+    let first = scanner.scan()
+    return Parser<'src> {
+      scanner: move scanner,
+      arena: NodeArena.make(),
+      currentToken: first,
+      errorCount: 0,
+    }
+  }
+
+  fn token(self: &Self) -> Kind {
+    return self.currentToken
+  }
+
+  fn nextToken(self: &mut Self) -> Kind {
+    self.currentToken = self.scanner.scan()
+    return self.currentToken
+  }
+
+  fn parseExpected(self: &mut Self, kind: Kind) -> bool {
+    if self.currentToken == kind {
+      drop self.nextToken()
+      return true
+    }
+    self.errorCount = self.errorCount + 1
+    return false
+  }
+
+  fn parseOptional(self: &mut Self, kind: Kind) -> bool {
+    if self.currentToken == kind {
+      drop self.nextToken()
+      return true
+    }
+    return false
+  }
+
+  fn parseSemicolon(self: &mut Self) -> () {
+    if self.currentToken == KindSemicolonToken {
+      drop self.nextToken()
+    }
+  }
+
+  effect fn parseIdentifier(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let end = self.scanner.pos
+    if self.currentToken == KindIdentifier || self.currentToken == KindPrivateIdentifier {
+      let mut node = Node.make(self.currentToken, start, end)
+      node.textStart = start
+      node.textEnd = end
+      drop self.nextToken()
+      return run self.arena.alloc(node)
+    }
+    // Contextual keyword used as identifier
+    let mut node = Node.make(KindIdentifier, start, end)
+    node.textStart = start
+    node.textEnd = end
+    if self.currentToken != KindEndOfFile {
+      drop self.nextToken()
+    } else {
+      self.errorCount = self.errorCount + 1
+    }
+    return run self.arena.alloc(node)
+  }
+
+  // ---- Types ----
+
+  effect fn parsePrimaryType(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let k = self.currentToken
+    if k == KindNumberKeyword || k == KindStringKeyword || k == KindBooleanKeyword
+      || k == KindVoidKeyword || k == KindNeverKeyword || k == KindUnknownKeyword
+      || k == KindAnyKeyword || k == KindObjectKeyword || k == KindSymbolKeyword
+      || k == KindBigIntKeyword || k == KindUndefinedKeyword || k == KindNullKeyword {
+      let end = self.scanner.pos
+      drop self.nextToken()
+      return run self.arena.alloc(Node.make(k, start, end))
+    }
+    let name = run self.parseIdentifier()
+    let mut typeArgs = List<NodeId>.make()
+    if self.parseOptional(KindLessThanToken) {
+      while self.currentToken != KindGreaterThanToken && self.currentToken != KindEndOfFile {
+        let arg = run self.parseType()
+        run List<NodeId>.append(&mut typeArgs, arg)
+        if !self.parseOptional(KindCommaToken) {
+          break
+        }
+      }
+      drop self.parseExpected(KindGreaterThanToken)
+    }
+    let mut node = Node.make(KindTypeReference, start, self.scanner.pos)
+    node.a = name
+    node.list = run self.arena.allocList(&typeArgs)
+    return run self.arena.alloc(node)
+  }
+
+  effect fn parseArrayOrPostfixType(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let mut ty = run self.parsePrimaryType()
+    while self.currentToken == KindOpenBracketToken {
+      drop self.nextToken()
+      drop self.parseExpected(KindCloseBracketToken)
+      let mut arr = Node.make(KindArrayType, start, self.scanner.pos)
+      arr.a = ty
+      ty = run self.arena.alloc(arr)
+    }
+    return ty
+  }
+
+  effect fn parseIntersectionType(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let first = run self.parseArrayOrPostfixType()
+    if self.currentToken != KindAmpersandToken {
+      return first
+    }
+    let mut members = List<NodeId>.make()
+    run List<NodeId>.append(&mut members, first)
+    while self.parseOptional(KindAmpersandToken) {
+      run List<NodeId>.append(&mut members, run self.parseArrayOrPostfixType())
+    }
+    let mut node = Node.make(KindIntersectionType, start, self.scanner.pos)
+    node.list = run self.arena.allocList(&members)
+    return run self.arena.alloc(node)
+  }
+
+  pub effect fn parseType(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    drop self.parseOptional(KindBarToken)
+    let first = run self.parseIntersectionType()
+    if self.currentToken != KindBarToken {
+      return first
+    }
+    let mut members = List<NodeId>.make()
+    run List<NodeId>.append(&mut members, first)
+    while self.parseOptional(KindBarToken) {
+      run List<NodeId>.append(&mut members, run self.parseIntersectionType())
+    }
+    let mut node = Node.make(KindUnionType, start, self.scanner.pos)
+    node.list = run self.arena.allocList(&members)
+    return run self.arena.alloc(node)
+  }
+
+  // ---- Parameters & Blocks ----
+
+  effect fn parseParameterList(self: &mut Self) -> NodeList
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut params = List<NodeId>.make()
+    drop self.parseExpected(KindOpenParenToken)
+    while self.currentToken != KindCloseParenToken && self.currentToken != KindEndOfFile {
+      let pStart = self.scanner.tokenStart
+      drop self.parseOptional(KindDotDotDotToken)
+      let name = run self.parseIdentifier()
+      drop self.parseOptional(KindQuestionToken)
+      let mut ty = NodeId.none()
+      if self.parseOptional(KindColonToken) {
+        ty = run self.parseType()
+      }
+      let mut init = NodeId.none()
+      if self.parseOptional(KindEqualsToken) {
+        init = run self.parseExpression()
+      }
+      let mut paramNode = Node.make(KindParameter, pStart, self.scanner.pos)
+      paramNode.a = name
+      paramNode.b = ty
+      paramNode.c = init
+      run List<NodeId>.append(&mut params, run self.arena.alloc(paramNode))
+      if !self.parseOptional(KindCommaToken) {
+        break
+      }
+    }
+    drop self.parseExpected(KindCloseParenToken)
+    return run self.arena.allocList(&params)
+  }
+
+  effect fn parseBlock(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    drop self.parseExpected(KindOpenBraceToken)
+    let mut stmts = List<NodeId>.make()
+    while self.currentToken != KindCloseBraceToken && self.currentToken != KindEndOfFile {
+      run List<NodeId>.append(&mut stmts, run self.parseStatement())
+    }
+    drop self.parseExpected(KindCloseBraceToken)
+    let mut block = Node.make(KindBlock, start, self.scanner.pos)
+    block.list = run self.arena.allocList(&stmts)
+    return run self.arena.alloc(block)
+  }
+
+  // ---- Expressions ----
+
+  effect fn parsePrimaryExpression(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let k = self.currentToken
+
+    if k == KindNumericLiteral || k == KindBigIntLiteral || k == KindStringLiteral
+      || k == KindNoSubstitutionTemplateLiteral || k == KindTrueKeyword
+      || k == KindFalseKeyword || k == KindNullKeyword || k == KindThisKeyword {
+      let end = self.scanner.pos
+      let mut lit = Node.make(k, start, end)
+      lit.textStart = start
+      lit.textEnd = end
+      drop self.nextToken()
+      return run self.arena.alloc(lit)
+    }
+
+    if k == KindFunctionKeyword {
+      drop self.nextToken()
+      let isGen = self.parseOptional(KindAsteriskToken)
+      let mut name = NodeId.none()
+      if self.currentToken == KindIdentifier {
+        name = run self.parseIdentifier()
+      }
+      let params = run self.parseParameterList()
+      let mut retTy = NodeId.none()
+      if self.parseOptional(KindColonToken) {
+        retTy = run self.parseType()
+      }
+      let body = run self.parseBlock()
+      let mut fnExpr = Node.make(KindFunctionExpression, start, self.scanner.pos)
+      fnExpr.a = name
+      fnExpr.b = retTy
+      fnExpr.c = body
+      fnExpr.list = params
+      if isGen {
+        fnExpr.operatorKind = KindAsteriskToken
+      }
+      return run self.arena.alloc(fnExpr)
+    }
+
+    if k == KindOpenBracketToken {
+      drop self.nextToken()
+      let mut elems = List<NodeId>.make()
+      while self.currentToken != KindCloseBracketToken && self.currentToken != KindEndOfFile {
+        run List<NodeId>.append(&mut elems, run self.parseExpression())
+        if !self.parseOptional(KindCommaToken) {
+          break
+        }
+      }
+      drop self.parseExpected(KindCloseBracketToken)
+      let mut arr = Node.make(KindArrayLiteralExpression, start, self.scanner.pos)
+      arr.list = run self.arena.allocList(&elems)
+      return run self.arena.alloc(arr)
+    }
+
+    if k == KindOpenBraceToken {
+      drop self.nextToken()
+      let mut props = List<NodeId>.make()
+      while self.currentToken != KindCloseBraceToken && self.currentToken != KindEndOfFile {
+        let pStart = self.scanner.tokenStart
+        let key = run self.parseIdentifier()
+        if self.parseOptional(KindColonToken) {
+          let val = run self.parseExpression()
+          let mut prop = Node.make(KindPropertyAssignment, pStart, self.scanner.pos)
+          prop.a = key
+          prop.b = val
+          run List<NodeId>.append(&mut props, run self.arena.alloc(prop))
+        } else {
+          let mut short = Node.make(KindShorthandPropertyAssignment, pStart, self.scanner.pos)
+          short.a = key
+          run List<NodeId>.append(&mut props, run self.arena.alloc(short))
+        }
+        if !self.parseOptional(KindCommaToken) {
+          break
+        }
+      }
+      drop self.parseExpected(KindCloseBraceToken)
+      let mut obj = Node.make(KindObjectLiteralExpression, start, self.scanner.pos)
+      obj.list = run self.arena.allocList(&props)
+      return run self.arena.alloc(obj)
+    }
+
+    if k == KindOpenParenToken {
+      drop self.nextToken()
+      // Handle empty `() => ...` arrow function
+      if self.currentToken == KindCloseParenToken {
+        drop self.nextToken()
+        let mut retTy = NodeId.none()
+        if self.parseOptional(KindColonToken) {
+          retTy = run self.parseType()
+        }
+        drop self.parseExpected(KindEqualsGreaterThanToken)
+        let body = if self.currentToken == KindOpenBraceToken {
+          run self.parseBlock()
+        } else {
+          run self.parseExpression()
+        }
+        let mut arrow = Node.make(KindArrowFunction, start, self.scanner.pos)
+        arrow.b = retTy
+        arrow.c = body
+        return run self.arena.alloc(arrow)
+      }
+      let expr = run self.parseExpression()
+      drop self.parseExpected(KindCloseParenToken)
+      if self.currentToken == KindEqualsGreaterThanToken {
+        drop self.nextToken()
+        let body = if self.currentToken == KindOpenBraceToken {
+          run self.parseBlock()
+        } else {
+          run self.parseExpression()
+        }
+        let mut arrow = Node.make(KindArrowFunction, start, self.scanner.pos)
+        arrow.a = expr
+        arrow.c = body
+        return run self.arena.alloc(arrow)
+      }
+      let mut paren = Node.make(KindParenthesizedExpression, start, self.scanner.pos)
+      paren.a = expr
+      return run self.arena.alloc(paren)
+    }
+
+    if k == KindNewKeyword {
+      drop self.nextToken()
+      let target = run self.parseLeftHandSideExpression()
+      let mut n = Node.make(KindNewExpression, start, self.scanner.pos)
+      n.a = target
+      return run self.arena.alloc(n)
+    }
+
+    return run self.parseIdentifier()
+  }
+
+  effect fn parseLeftHandSideExpression(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let mut expr = run self.parsePrimaryExpression()
+    while true {
+      if self.currentToken == KindDotToken || self.currentToken == KindQuestionDotToken {
+        let op = self.currentToken
+        drop self.nextToken()
+        let name = run self.parseIdentifier()
+        let mut access = Node.make(KindPropertyAccessExpression, start, self.scanner.pos)
+        access.a = expr
+        access.b = name
+        access.operatorKind = op
+        expr = run self.arena.alloc(access)
+        continue
+      }
+      if self.currentToken == KindOpenBracketToken {
+        drop self.nextToken()
+        let idx = run self.parseExpression()
+        drop self.parseExpected(KindCloseBracketToken)
+        let mut elem = Node.make(KindElementAccessExpression, start, self.scanner.pos)
+        elem.a = expr
+        elem.b = idx
+        expr = run self.arena.alloc(elem)
+        continue
+      }
+      if self.currentToken == KindOpenParenToken {
+        drop self.nextToken()
+        let mut args = List<NodeId>.make()
+        while self.currentToken != KindCloseParenToken && self.currentToken != KindEndOfFile {
+          run List<NodeId>.append(&mut args, run self.parseExpression())
+          if !self.parseOptional(KindCommaToken) {
+            break
+          }
+        }
+        drop self.parseExpected(KindCloseParenToken)
+        let mut call = Node.make(KindCallExpression, start, self.scanner.pos)
+        call.a = expr
+        call.list = run self.arena.allocList(&args)
+        expr = run self.arena.alloc(call)
+        continue
+      }
+      break
+    }
+    return expr
+  }
+
+  effect fn parseUnaryExpression(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let k = self.currentToken
+    if k == KindYieldKeyword {
+      drop self.nextToken()
+      let isDelegate = self.parseOptional(KindAsteriskToken)
+      let operand = run self.parseExpression()
+      let mut y = Node.make(KindYieldExpression, start, self.scanner.pos)
+      y.a = operand
+      if isDelegate {
+        y.operatorKind = KindAsteriskToken
+      }
+      return run self.arena.alloc(y)
+    }
+    if k == KindAwaitKeyword {
+      drop self.nextToken()
+      let operand = run self.parseUnaryExpression()
+      let mut a = Node.make(KindAwaitExpression, start, self.scanner.pos)
+      a.a = operand
+      return run self.arena.alloc(a)
+    }
+    if k == KindTypeOfKeyword {
+      drop self.nextToken()
+      let operand = run self.parseUnaryExpression()
+      let mut t = Node.make(KindTypeOfExpression, start, self.scanner.pos)
+      t.a = operand
+      return run self.arena.alloc(t)
+    }
+    if k == KindVoidKeyword {
+      drop self.nextToken()
+      let operand = run self.parseUnaryExpression()
+      let mut v = Node.make(KindVoidExpression, start, self.scanner.pos)
+      v.a = operand
+      return run self.arena.alloc(v)
+    }
+    if k == KindExclamationToken || k == KindTildeToken || k == KindPlusToken
+      || k == KindMinusToken || k == KindPlusPlusToken || k == KindMinusMinusToken {
+      drop self.nextToken()
+      let operand = run self.parseUnaryExpression()
+      let mut u = Node.make(KindPrefixUnaryExpression, start, self.scanner.pos)
+      u.operatorKind = k
+      u.a = operand
+      return run self.arena.alloc(u)
+    }
+    return run self.parseLeftHandSideExpression()
+  }
+
+  effect fn parseBinaryExpressionOrHigher(self: &mut Self, minPrec: i32) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let mut left = run self.parseUnaryExpression()
+    while true {
+      let op = self.currentToken
+      let prec = binaryOperatorPrecedence(op)
+      if prec < minPrec {
+        break
+      }
+      drop self.nextToken()
+      let nextMin = if prec == 2 || prec == 15 { prec } else { prec + 1 }
+      let right = run self.parseBinaryExpressionOrHigher(nextMin)
+      let mut bin = Node.make(KindBinaryExpression, start, self.scanner.pos)
+      bin.operatorKind = op
+      bin.a = left
+      bin.b = right
+      left = run self.arena.alloc(bin)
+    }
+    return left
+  }
+
+  pub effect fn parseExpression(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let expr = run self.parseBinaryExpressionOrHigher(1)
+    if self.parseOptional(KindQuestionToken) {
+      let whenTrue = run self.parseExpression()
+      drop self.parseExpected(KindColonToken)
+      let whenFalse = run self.parseExpression()
+      let mut cond = Node.make(KindConditionalExpression, start, self.scanner.pos)
+      cond.a = expr
+      cond.b = whenTrue
+      cond.c = whenFalse
+      return run self.arena.alloc(cond)
+    }
+    return expr
+  }
+
+  // ---- Statements & Declarations ----
+
+  effect fn parseVariableStatement(self: &mut Self, modifiers: ModifierFlags) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let mut listFlags: NodeFlags = NodeFlagsNone
+    if self.currentToken == KindLetKeyword {
+      listFlags = NodeFlagsLet
+    } else if self.currentToken == KindConstKeyword {
+      listFlags = NodeFlagsConst
+    }
+    drop self.nextToken()
+    let mut decls = List<NodeId>.make()
+    while true {
+      let dStart = self.scanner.tokenStart
+      let name = run self.parseIdentifier()
+      let mut ty = NodeId.none()
+      if self.parseOptional(KindColonToken) {
+        ty = run self.parseType()
+      }
+      let mut init = NodeId.none()
+      if self.parseOptional(KindEqualsToken) {
+        init = run self.parseExpression()
+      }
+      let mut decl = Node.make(KindVariableDeclaration, dStart, self.scanner.pos)
+      decl.a = name
+      decl.b = ty
+      decl.c = init
+      run List<NodeId>.append(&mut decls, run self.arena.alloc(decl))
+      if !self.parseOptional(KindCommaToken) {
+        break
+      }
+    }
+    self.parseSemicolon()
+    let mut declList = Node.make(KindVariableDeclarationList, start, self.scanner.pos)
+    declList.flags = listFlags
+    declList.list = run self.arena.allocList(&decls)
+    let declListId = run self.arena.alloc(declList)
+
+    let mut stmt = Node.make(KindVariableStatement, start, self.scanner.pos)
+    stmt.modifiers = modifiers
+    stmt.a = declListId
+    return run self.arena.alloc(stmt)
+  }
+
+  effect fn parseFunctionDeclaration(self: &mut Self, modifiers: ModifierFlags) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    drop self.parseExpected(KindFunctionKeyword)
+    let isGen = self.parseOptional(KindAsteriskToken)
+    let name = run self.parseIdentifier()
+    let params = run self.parseParameterList()
+    let mut retTy = NodeId.none()
+    if self.parseOptional(KindColonToken) {
+      retTy = run self.parseType()
+    }
+    let body = run self.parseBlock()
+    let mut decl = Node.make(KindFunctionDeclaration, start, self.scanner.pos)
+    decl.modifiers = modifiers
+    decl.a = name
+    decl.b = retTy
+    decl.c = body
+    decl.list = params
+    if isGen {
+      decl.operatorKind = KindAsteriskToken
+    }
+    return run self.arena.alloc(decl)
+  }
+
+  effect fn parseTypeAliasDeclaration(self: &mut Self, modifiers: ModifierFlags) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    drop self.parseExpected(KindTypeKeyword)
+    let name = run self.parseIdentifier()
+    drop self.parseExpected(KindEqualsToken)
+    let ty = run self.parseType()
+    self.parseSemicolon()
+    let mut decl = Node.make(KindTypeAliasDeclaration, start, self.scanner.pos)
+    decl.modifiers = modifiers
+    decl.a = name
+    decl.b = ty
+    return run self.arena.alloc(decl)
+  }
+
+  effect fn parseInterfaceDeclaration(self: &mut Self, modifiers: ModifierFlags) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    drop self.parseExpected(KindInterfaceKeyword)
+    let name = run self.parseIdentifier()
+    drop self.parseExpected(KindOpenBraceToken)
+    let mut members = List<NodeId>.make()
+    while self.currentToken != KindCloseBraceToken && self.currentToken != KindEndOfFile {
+      let mStart = self.scanner.tokenStart
+      let propName = run self.parseIdentifier()
+      drop self.parseOptional(KindQuestionToken)
+      let mut propTy = NodeId.none()
+      if self.parseOptional(KindColonToken) {
+        propTy = run self.parseType()
+      }
+      self.parseSemicolon()
+      drop self.parseOptional(KindCommaToken)
+      let mut sig = Node.make(KindPropertySignature, mStart, self.scanner.pos)
+      sig.a = propName
+      sig.b = propTy
+      run List<NodeId>.append(&mut members, run self.arena.alloc(sig))
+    }
+    drop self.parseExpected(KindCloseBraceToken)
+    let mut decl = Node.make(KindInterfaceDeclaration, start, self.scanner.pos)
+    decl.modifiers = modifiers
+    decl.a = name
+    decl.list = run self.arena.allocList(&members)
+    return run self.arena.alloc(decl)
+  }
+
+  effect fn parseImportDeclaration(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    drop self.parseExpected(KindImportKeyword)
+    // Skip import clause tokens until `from` or string literal for Phase 1 bootstrap
+    while self.currentToken != KindFromKeyword && self.currentToken != KindStringLiteral
+      && self.currentToken != KindSemicolonToken && self.currentToken != KindEndOfFile {
+      drop self.nextToken()
+    }
+    drop self.parseOptional(KindFromKeyword)
+    let mut spec = NodeId.none()
+    if self.currentToken == KindStringLiteral {
+      spec = run self.parsePrimaryExpression()
+    }
+    self.parseSemicolon()
+    let mut decl = Node.make(KindImportDeclaration, start, self.scanner.pos)
+    decl.a = spec
+    return run self.arena.alloc(decl)
+  }
+
+  pub effect fn parseStatement(self: &mut Self) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = self.scanner.tokenStart
+    let mut modifiers: ModifierFlags = ModifierFlagsNone
+    while self.currentToken == KindExportKeyword || self.currentToken == KindDefaultKeyword
+      || self.currentToken == KindAsyncKeyword {
+      if self.currentToken == KindExportKeyword {
+        modifiers = modifiers | ModifierFlagsExport
+      } else if self.currentToken == KindDefaultKeyword {
+        modifiers = modifiers | ModifierFlagsDefault
+      } else if self.currentToken == KindAsyncKeyword {
+        modifiers = modifiers | ModifierFlagsAsync
+      }
+      drop self.nextToken()
+    }
+
+    let k = self.currentToken
+    if k == KindSemicolonToken {
+      drop self.nextToken()
+      return run self.arena.alloc(Node.make(KindEmptyStatement, start, self.scanner.pos))
+    }
+    if k == KindOpenBraceToken {
+      return run self.parseBlock()
+    }
+    if k == KindVarKeyword || k == KindLetKeyword || k == KindConstKeyword {
+      return run self.parseVariableStatement(modifiers)
+    }
+    if k == KindFunctionKeyword {
+      return run self.parseFunctionDeclaration(modifiers)
+    }
+    if k == KindTypeKeyword {
+      return run self.parseTypeAliasDeclaration(modifiers)
+    }
+    if k == KindInterfaceKeyword {
+      return run self.parseInterfaceDeclaration(modifiers)
+    }
+    if k == KindImportKeyword {
+      return run self.parseImportDeclaration()
+    }
+    if k == KindReturnKeyword {
+      drop self.nextToken()
+      let mut expr = NodeId.none()
+      if self.currentToken != KindSemicolonToken && self.currentToken != KindCloseBraceToken
+        && !self.scanner.hasPrecedingLineBreak() && self.currentToken != KindEndOfFile {
+        expr = run self.parseExpression()
+      }
+      self.parseSemicolon()
+      let mut ret = Node.make(KindReturnStatement, start, self.scanner.pos)
+      ret.a = expr
+      return run self.arena.alloc(ret)
+    }
+    if k == KindThrowKeyword {
+      drop self.nextToken()
+      let expr = run self.parseExpression()
+      self.parseSemicolon()
+      let mut t = Node.make(KindThrowStatement, start, self.scanner.pos)
+      t.a = expr
+      return run self.arena.alloc(t)
+    }
+    if k == KindIfKeyword {
+      drop self.nextToken()
+      drop self.parseExpected(KindOpenParenToken)
+      let cond = run self.parseExpression()
+      drop self.parseExpected(KindCloseParenToken)
+      let thenStmt = run self.parseStatement()
+      let mut elseStmt = NodeId.none()
+      if self.parseOptional(KindElseKeyword) {
+        elseStmt = run self.parseStatement()
+      }
+      let mut ifNode = Node.make(KindIfStatement, start, self.scanner.pos)
+      ifNode.a = cond
+      ifNode.b = thenStmt
+      ifNode.c = elseStmt
+      return run self.arena.alloc(ifNode)
+    }
+    if k == KindWhileKeyword {
+      drop self.nextToken()
+      drop self.parseExpected(KindOpenParenToken)
+      let cond = run self.parseExpression()
+      drop self.parseExpected(KindCloseParenToken)
+      let body = run self.parseStatement()
+      let mut w = Node.make(KindWhileStatement, start, self.scanner.pos)
+      w.a = cond
+      w.b = body
+      return run self.arena.alloc(w)
+    }
+
+    // Exported expression or bare expression statement
+    let expr = run self.parseExpression()
+    self.parseSemicolon()
+    let mut exprStmt = Node.make(KindExpressionStatement, start, self.scanner.pos)
+    exprStmt.modifiers = modifiers
+    exprStmt.a = expr
+    return run self.arena.alloc(exprStmt)
+  }
+
+  /// Parses an entire TypeScript source file into a `SourceFile`.
+  pub effect fn parseSourceFile(fileName: string<'src>, text: string<'src>) -> SourceFile<'src>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut parser = Parser.make(text)
+    let mut stmts = List<NodeId>.make()
+    while parser.token() != KindEndOfFile {
+      let beforePos = parser.scanner.pos
+      let stmt = run parser.parseStatement()
+      run List<NodeId>.append(&mut stmts, stmt)
+      if parser.scanner.pos == beforePos && parser.token() != KindEndOfFile {
+        // Error recovery: guarantee forward progress
+        parser.errorCount = parser.errorCount + 1
+        drop parser.nextToken()
+      }
+    }
+    let mut sfNode = Node.make(KindSourceFile, 0, parser.scanner.end)
+    sfNode.list = run parser.arena.allocList(&stmts)
+    let root = run parser.arena.alloc(sfNode)
+    return SourceFile<'src> {
+      fileName: fileName,
+      text: text,
+      root: root,
+      arena: move parser.arena,
+      errorCount: parser.errorCount,
+    }
+  }
+}
+
+test effect fn parseTypeScriptAndEffectGen() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "import { Effect } from 'effect';\ninterface User { id: number; name: string; }\ntype Result = User | null;\nexport function getUser(id: number): Effect<User, NotFound, Users> {\n  return Effect.gen(function* () {\n    const repo = yield* Users;\n    const user = repo.find(id);\n    return user;\n  });\n}\n"
+  let sf = run Parser.parseSourceFile("app.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+
+  run Testing.expect(sf.errorCount == 0, "zero parse errors")
+  let root = sf.arena.get(sf.root)
+  run Testing.expect(root.kind == KindSourceFile, "root is SourceFile")
+  run Testing.expect(root.list.count == 4, "4 top-level statements: import, interface, type, function")
+
+  let s0 = sf.arena.get(sf.arena.listAt(root.list, 0))
+  let s1 = sf.arena.get(sf.arena.listAt(root.list, 1))
+  let s2 = sf.arena.get(sf.arena.listAt(root.list, 2))
+  let s3 = sf.arena.get(sf.arena.listAt(root.list, 3))
+  run Testing.expect(s0.kind == KindImportDeclaration, "stmt 0 is ImportDeclaration")
+  run Testing.expect(s1.kind == KindInterfaceDeclaration, "stmt 1 is InterfaceDeclaration")
+  run Testing.expect(s1.list.count == 2, "User interface has 2 properties")
+  run Testing.expect(s2.kind == KindTypeAliasDeclaration, "stmt 2 is TypeAliasDeclaration")
+  run Testing.expect(sf.arena.get(s2.b).kind == KindUnionType, "Result is UnionType")
+  run Testing.expect(s3.kind == KindFunctionDeclaration, "stmt 3 is FunctionDeclaration")
+  run Testing.expect((s3.modifiers & ModifierFlagsExport) != 0, "getUser has export modifier")
+  run Testing.expect(sf.arena.get(s3.b).kind == KindTypeReference, "return type is Effect<User, NotFound, Users>")
+  run Testing.expect(sf.arena.get(s3.b).list.count == 3, "Effect has 3 type arguments (A, E, R)")
+}
