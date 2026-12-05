@@ -158,7 +158,8 @@ impl ConstVal {
 
   pub fn truthy(self: Self) -> bool {
     if self.ty == TY_F64 {
-      return self.f != 0.0
+      // NaN is falsy.
+      return self.f != 0.0 && self.f == self.f
     }
     return self.i != 0
   }
@@ -185,6 +186,8 @@ pub struct LocalVar {
   pub constant: ConstVal,
   /// For a caught-error binding: the Wasm local holding the error tag, or `-1`.
   pub errTagLocal: i32,
+  /// The binding is known to hold a closure (it was initialized from a lambda or a function).
+  pub closure: bool,
 }
 
 /// Stage 1 thin summary for one function declaration, completed by Stage 2.
@@ -233,6 +236,8 @@ pub struct ModuleGlobal {
   pub init: ConstVal,
   /// The binding is `const` with a folded initializer, so reads become immediates.
   pub isConst: bool,
+  /// The binding holds a closure record.
+  pub closure: bool,
 }
 
 /// Fixed struct layout: fields are 8-byte slots at `index * 8`.
@@ -285,6 +290,14 @@ pub struct ClosurePatch {
 }
 
 impl Copy for ClosurePatch {}
+
+/// The layout Scan assigned to one object-literal node.
+pub struct LiteralShape {
+  pub node: u32,
+  pub shape: i32,
+}
+
+impl Copy for LiteralShape {}
 
 /// A variable captured by value into a closure record.
 pub struct Capture {
@@ -740,6 +753,7 @@ pub struct ProgramFacts {
   pub shapes: List<Shape>,
   pub fields: List<ShapeField>,
   pub edges: List<CallEdge>,
+  pub literalShapes: List<LiteralShape>,
   pub strings: List<StaticString>,
   pub layers: List<String>,
   pub patches: List<ClosurePatch>,
@@ -764,6 +778,7 @@ impl ProgramFacts {
       shapes: List<Shape>.make(),
       fields: List<ShapeField>.make(),
       edges: List<CallEdge>.make(),
+      literalShapes: List<LiteralShape>.make(),
       strings: List<StaticString>.make(),
       layers: List<String>.make(),
       patches: List<ClosurePatch>.make(),
@@ -1115,8 +1130,43 @@ impl ProgramFacts {
     return typeId
   }
 
-  /// Finds the registered layout whose field names equal the literal's property names, in any order.
+  /// Whether object literal `id` has exactly the fields of `shape`, in any order.
+  pub fn literalFits(self: &Self, sf: &SourceFile<'_>, id: NodeId, shape: i32) -> bool {
+    if shape < 0 {
+      return false
+    }
+    let node = sf.arena.get(id)
+    if self.shapeFieldCount(shape) != node.list.count {
+      return false
+    }
+    let mut p: u32 = 0
+    while p < node.list.count {
+      let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+      if !self.fieldOf(shape, sf.nodeText(prop.a)).found {
+        return false
+      }
+      p = p + 1
+    }
+    return true
+  }
+
+  /// Layout Scan assigned to object literal `id`, or `-1` for a literal Scan never reached.
   pub fn shapeOfLiteral(self: &Self, sf: &SourceFile<'_>, id: NodeId) -> i32 {
+    drop sf
+    let assigned = List<LiteralShape>.asSlice(&self.literalShapes)
+    let mut i: usize = 0
+    while i < assigned.length {
+      if assigned[i].node == id.index {
+        return assigned[i].shape
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  /// Finds a registered layout for literal `id`: the same field names in any order, and for every
+  /// property that is itself a literal, the same nested layout (`nested[p]`).
+  fn matchLiteralShape(self: &Self, sf: &SourceFile<'_>, id: NodeId, nested: &List<i32>) -> i32 {
     let node = sf.arena.get(id)
     let shapes = List<Shape>.asSlice(&self.shapes)
     let mut s: usize = 0
@@ -1126,7 +1176,9 @@ impl ProgramFacts {
         let mut p: u32 = 0
         while p < node.list.count {
           let prop = sf.arena.get(sf.arena.listAt(node.list, p))
-          if !self.fieldOf(usize.toI32(s), sf.nodeText(prop.a)).found {
+          let info = self.fieldOf(usize.toI32(s), sf.nodeText(prop.a))
+          let inner = List<i32>.get(nested, u32.toUsize(p))
+          if !info.found || (inner >= 0 && info.shape != inner) {
             all = false
             break
           }
@@ -1141,13 +1193,18 @@ impl ProgramFacts {
     return -1
   }
 
-  /// Registers the layout of an object literal (and of nested literals). A literal whose property
-  /// names match an existing layout, such as an `interface`, reuses it.
+  /// Assigns object literal `id` (and its nested literals) a layout. A literal reuses an existing
+  /// layout, such as an `interface`, when the field names and nested layouts match; otherwise it
+  /// defines a new one. The assignment is recorded, so `shapeOfLiteral` is stable afterwards.
   pub effect fn registerLiteralShape(self: &mut Self, sf: &SourceFile<'_>, id: NodeId) -> i32
     ! OutOfMemoryError
     ? &mut Allocator {
+    let known = self.shapeOfLiteral(sf, id)
+    if known >= 0 {
+      return known
+    }
     let node = sf.arena.get(id)
-    // Nested literals first so their field layouts exist.
+    // Nested literals first so their layouts exist.
     let mut nested = List<i32>.make()
     let mut p: u32 = 0
     while p < node.list.count {
@@ -1162,27 +1219,34 @@ impl ProgramFacts {
       run List<i32>.append(&mut nested, sub)
       p = p + 1
     }
-    let existing = self.shapeOfLiteral(sf, id)
+    let existing = self.matchLiteralShape(sf, id, &nested)
     if existing >= 0 {
-      // An anonymous layout widens a field to f64 when any literal initializes it with a float
-      // constant. Interface layouts keep their declared field types.
       let shapeInfo = List<Shape>.asSlice(&self.shapes)
       let anonymous = String.byteLength(String.view(&shapeInfo[i32.toUsize(existing)].name)) == 0
       let start = shapeInfo[i32.toUsize(existing)].fieldStart
       p = 0
       while anonymous && p < node.list.count {
         let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+        let info = self.fieldOf(existing, sf.nodeText(prop.a))
         if prop.kind == KindPropertyAssignment {
+          // An anonymous layout widens a field to f64 when any literal initializes it with a float
+          // constant. Interface layouts keep their declared field types.
           let empty = List<LocalVar>.make()
           let folded = self.constEval(sf, prop.b, &empty)
-          let info = self.fieldOf(existing, sf.nodeText(prop.a))
-          if folded.known && folded.ty == TY_F64 && info.found {
+          if folded.known && folded.ty == TY_F64 {
             let fields = List<ShapeField>.asMutSlice(&mut self.fields)
             fields[u32.toUsize(start + info.index)].ty = TY_F64
           }
         }
+        // A field initialized from something other than a literal holds a value of unknown
+        // layout: an access through it must resolve by field name or be rejected.
+        if List<i32>.get(&nested, u32.toUsize(p)) < 0 && info.shape >= 0 {
+          let fields = List<ShapeField>.asMutSlice(&mut self.fields)
+          fields[u32.toUsize(start + info.index)].shape = -1
+        }
         p = p + 1
       }
+      run List<LiteralShape>.append(&mut self.literalShapes, LiteralShape { node: id.index, shape: existing })
       return existing
     }
     let fieldStart = usize.toU32(List<ShapeField>.length(&self.fields))
@@ -1211,6 +1275,7 @@ impl ProgramFacts {
       fieldStart: fieldStart,
       fieldCount: node.list.count,
     })
+    run List<LiteralShape>.append(&mut self.literalShapes, LiteralShape { node: id.index, shape: shapeIdx })
     return shapeIdx
   }
 
@@ -1371,7 +1436,8 @@ impl ProgramFacts {
       let op = node.operatorKind
       if op == KindMinusToken {
         if v.ty == TY_F64 {
-          return ConstVal.float(0.0 - v.f)
+          // `f64.negate` keeps the sign of zero; `0.0 - x` would not.
+          return ConstVal.float(f64.negate(v.f))
         }
         return ConstVal.int(i64.wrappingSubtract(0, v.i))
       }
@@ -1572,14 +1638,29 @@ impl ProgramFacts {
     errPass: u64,
     envPass: u64,
     inScoped: bool,
+    mustCall: bool,
   ) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
     let inner = unwrapParens(sf, argId)
+    if inner.isNone() {
+      return ()
+    }
     if isLambda(sf, inner) {
       run self.summarize(sf, sf.arena.get(inner).c, fnIdx, fnRoot, errPass, envPass, inScoped)
-    } else {
-      run self.summarize(sf, argId, fnIdx, fnRoot, errPass, envPass, inScoped)
+      return ()
+    }
+    run self.summarize(sf, argId, fnIdx, fnRoot, errPass, envPass, inScoped)
+    // A mapper is always called. A handler given by name is called when it holds a closure, which
+    // is not known here, so a named handler counts as a closure call.
+    if mustCall || sf.arena.get(inner).kind == KindIdentifier {
+      run List<CallEdge>.append(&mut self.edges, CallEdge {
+        caller: fnIdx,
+        callee: self.userFunctionCount,
+        errPass: errPass,
+        envPass: envPass,
+        inScoped: inScoped,
+      })
     }
   }
 
@@ -1784,7 +1865,7 @@ impl ProgramFacts {
             let mut shape: i32 = -1
             if sf.arena.get(valueId).kind == KindObjectLiteralExpression {
               shape = self.shapeOfLiteral(sf, valueId)
-              value = u32.toI64(run self.staticObject(sf, valueId))
+              value = u32.toI64(run self.staticObject(sf, valueId, -1))
             } else {
               value = run self.staticScalar(sf, valueId, TY_I64)
             }
@@ -1800,9 +1881,12 @@ impl ProgramFacts {
         let mut shape = self.annotationShape(sf, decl.b)
         let mut value = ConstVal.int(0)
         let mut constKnown = false
+        let isClosure = isLambda(sf, init)
         if init.isSome() && sf.arena.get(init).kind == KindObjectLiteralExpression {
-          shape = self.shapeOfLiteral(sf, init)
-          value = ConstVal.int(u32.toI64(run self.staticObject(sf, init)))
+          if !self.literalFits(sf, init, shape) {
+            shape = self.shapeOfLiteral(sf, init)
+          }
+          value = ConstVal.int(u32.toI64(run self.staticObject(sf, init, shape)))
         } else if isLambda(sf, init) {
           // Module-level closure: a static record whose table slot the walker fills in.
           let record = run self.staticAlloc(8)
@@ -1839,6 +1923,7 @@ impl ProgramFacts {
           shape: shape,
           init: value,
           isConst: constKnown,
+          closure: isClosure,
         })
       }
       d = d + 1
@@ -1868,11 +1953,11 @@ impl ProgramFacts {
   }
 
   /// Lays out a module-level object literal in static data. Returns its address.
-  effect fn staticObject(self: &mut Self, sf: &SourceFile<'_>, id: NodeId) -> u32
+  effect fn staticObject(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, expectShape: i32) -> u32
     ! OutOfMemoryError
     ? &mut Allocator {
     let node = sf.arena.get(id)
-    let shape = self.shapeOfLiteral(sf, id)
+    let shape = if self.literalFits(sf, id, expectShape) { expectShape } else { self.shapeOfLiteral(sf, id) }
     if shape < 0 {
       run self.diag(sf, id, "object literal has no registered layout")
       return 0
@@ -1891,7 +1976,7 @@ impl ProgramFacts {
         if isLambda(sf, value) {
           run List<ClosurePatch>.append(&mut self.patches, ClosurePatch { slotAddr: slotAddr, lambda: value, isRecord: false })
         } else if sf.arena.get(value).kind == KindObjectLiteralExpression {
-          let nested = run self.staticObject(sf, value)
+          let nested = run self.staticObject(sf, value, info.shape)
           self.staticWrite64(slotAddr, u32.toU64(nested))
         } else if sf.nodeText(prop.a) == "_tag" && isStringLiteralKind(sf, value) {
           let tagId = run self.registerTag(stringLiteralText(sf, value))
@@ -1973,31 +2058,31 @@ impl ProgramFacts {
 
     if k == KindIdentifier {
       let name = sf.nodeText(id)
-      if (run countDecls(sf, fnRoot, name)) == 0 {
-        let svc = self.findService(name)
-        if svc >= 0 {
-          self.addLocalEnv(fnIdx, slotBit(i32.toU32(svc)) & envPass)
-        }
-        // A function used as a value (`Effect.map(eff, f)`, a handler, a finalizer) may be called
-        // right here, so it is an edge like a direct call.
-        let referenced = self.findFunc(name)
-        if referenced >= 0 {
-          run List<CallEdge>.append(&mut self.edges, CallEdge {
-            caller: fnIdx,
-            callee: i32.toU32(referenced),
-            errPass: errPass,
-            envPass: envPass,
-            inScoped: inScoped,
-          })
-          // As a closure value it can also be called from anywhere.
-          run List<CallEdge>.append(&mut self.edges, CallEdge {
-            caller: self.userFunctionCount,
-            callee: i32.toU32(referenced),
-            errPass: MASK_ALL,
-            envPass: MASK_ALL,
-            inScoped: false,
-          })
-        }
+      // A local of the same name may shadow the service or function for part of the body. Scopes
+      // are not tracked here, so the global reading always counts: facts only over-approximate.
+      let svc = self.findService(name)
+      if svc >= 0 {
+        self.addLocalEnv(fnIdx, slotBit(i32.toU32(svc)) & envPass)
+      }
+      // A function used as a value (`Effect.map(eff, f)`, a handler, a finalizer) may be called
+      // right here, so it is an edge like a direct call.
+      let referenced = self.findFunc(name)
+      if referenced >= 0 {
+        run List<CallEdge>.append(&mut self.edges, CallEdge {
+          caller: fnIdx,
+          callee: i32.toU32(referenced),
+          errPass: errPass,
+          envPass: envPass,
+          inScoped: inScoped,
+        })
+        // As a closure value it can also be called from anywhere.
+        run List<CallEdge>.append(&mut self.edges, CallEdge {
+          caller: self.userFunctionCount,
+          callee: i32.toU32(referenced),
+          errPass: MASK_ALL,
+          envPass: MASK_ALL,
+          inScoped: false,
+        })
       }
       return ()
     }
@@ -2017,16 +2102,22 @@ impl ProgramFacts {
         }
         if intrinsic == I_CATCH_ALL {
           run self.summarize(sf, arg0, fnIdx, fnRoot, 0, envPass, inScoped)
-          run self.summarizeInlined(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped)
+          run self.summarizeInlined(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped, false)
           return ()
         }
         if intrinsic == I_GEN || intrinsic == I_SYNC {
-          run self.summarizeInlined(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          // A non-lambda argument is an effect value: the walker lowers it in place.
+          let body = unwrapParens(sf, arg0)
+          if isLambda(sf, body) {
+            run self.summarize(sf, sf.arena.get(body).c, fnIdx, fnRoot, errPass, envPass, inScoped)
+          } else {
+            run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          }
           return ()
         }
         if intrinsic == I_MAP || intrinsic == I_TAP {
           run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
-          run self.summarizeInlined(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped)
+          run self.summarizeInlined(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped, true)
           return ()
         }
         if intrinsic == I_CATCH_TAG {
@@ -2038,7 +2129,7 @@ impl ProgramFacts {
             }
           }
           run self.summarize(sf, arg0, fnIdx, fnRoot, inner, envPass, inScoped)
-          run self.summarizeInlined(sf, arg2, fnIdx, fnRoot, errPass, envPass, inScoped)
+          run self.summarizeInlined(sf, arg2, fnIdx, fnRoot, errPass, envPass, inScoped, false)
           return ()
         }
         if intrinsic == I_PROVIDE_SERVICE {
@@ -2061,12 +2152,13 @@ impl ProgramFacts {
             fns2[u32.toUsize(fnIdx)].usesScope = true
           }
           // The finalizer is a closure value: a lambda goes to the closure node, a function name
-          // becomes an edge. `$scope_close` discards a finalizer's own failure.
+          // becomes an edge. Any other expression is evaluated right here to produce the closure,
+          // so its failures escape like any other argument's.
           if intrinsic == I_ACQUIRE_RELEASE {
             run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
-            run self.summarize(sf, arg1, fnIdx, fnRoot, 0, envPass, inScoped)
+            run self.summarize(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped)
           } else {
-            run self.summarize(sf, arg0, fnIdx, fnRoot, 0, envPass, inScoped)
+            run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
           }
           return ()
         }
@@ -2083,20 +2175,22 @@ impl ProgramFacts {
         return ()
       }
 
-      let callee = sf.arena.get(node.a)
+      // Classify the callee the way the walker does. A name that is also declared somewhere in
+      // this function may be the global or the local depending on scope, so both readings count.
+      let calleeId = unwrapParens(sf, node.a)
+      let callee = sf.arena.get(calleeId)
       let mut direct: i32 = -1
-      let mut builtin = false
+      let mut closureCall = true
       if callee.kind == KindIdentifier {
-        let name = sf.nodeText(node.a)
-        if (run countDecls(sf, fnRoot, name)) == 0 {
-          direct = self.findFunc(name)
-          if direct < 0 && (name == "Number" || name == "BigInt" || self.findTag(name) != 0) {
-            builtin = true
-          }
+        let name = sf.nodeText(calleeId)
+        let shadowed = (run countDecls(sf, fnRoot, name)) > 0
+        direct = self.findFunc(name)
+        if !shadowed && (direct >= 0 || name == "Number" || name == "BigInt" || self.findTag(name) != 0) {
+          closureCall = false
         }
       } else if callee.kind == KindPropertyAccessExpression && sf.arena.get(callee.a).kind == KindIdentifier
-        && sf.nodeText(callee.a) == "Math" {
-        builtin = true
+        && sf.nodeText(callee.a) == "Math" && (run countDecls(sf, fnRoot, "Math")) == 0 {
+        closureCall = false
       }
       if direct >= 0 {
         run List<CallEdge>.append(&mut self.edges, CallEdge {
@@ -2106,7 +2200,8 @@ impl ProgramFacts {
           envPass: envPass,
           inScoped: inScoped,
         })
-      } else if !builtin {
+      }
+      if closureCall {
         // Closure call: the target is some lifted lambda or function value, so it is an edge to
         // the closure node.
         run List<CallEdge>.append(&mut self.edges, CallEdge {

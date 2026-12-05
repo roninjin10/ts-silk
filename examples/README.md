@@ -11,7 +11,8 @@ silk build --release && bun examples/run-examples.mjs
 | --- | --- |
 | `effect-pricing/pricing.ts` | `Effect.gen`, services, `catchAll`, `catchTag`, `provideService`, structs, `acquireRelease` + `scoped`, closures, `f64`, strings, benchmarks B1b, B1c, B2, B3, B4 |
 | `vibelang-fib/fib.vibe` | `error` declarations, `effect function`, `throw`, `try`/`catch`, rethrow, `provideService`, `scoped`, `while`/`break`/`continue`, recursion |
-| `effect-edge-cases/edge.ts` | failing handlers and finalizers, scopes in loops and across recursion, traps, Link soundness regressions |
+| `effect-edge-cases/edge.ts` | failing handlers and finalizers, scopes in loops and across recursion, traps, module closures |
+| `effect-edge-cases/review.ts`, `closure-param.ts` | Regression cases from review: shadowed names, failing call arguments, callbacks held in variables, struct layout selection, `f64` result typing |
 
 `run-examples.mjs` asserts every result, the pending error tag, and the finalizer-stack depth. Each
 benchmark checksum must equal a plain-JavaScript reference.
@@ -38,7 +39,9 @@ service, and `scoped` clears scope use. Link uses the result three ways:
 
 - A call to a function that cannot fail gets no `$err_tag` test.
 - A `catchTag` for a tag the callee cannot raise is removed; so is a `provideService` for a service
-  the callee never reads, and a `scoped` around code that registers no finalizer.
+  the callee never reads, and a `scoped` around code that registers no finalizer. The first two
+  apply only when the call's arguments are literals, bindings, field loads, or arithmetic on them,
+  because the callee's facts do not cover what its arguments do.
 - An exported function that can leave finalizers pending is exported through a root-scope wrapper.
 
 Closure calls are closed-world too. The module has no imports, so every `call_indirect` target is a
@@ -76,9 +79,9 @@ bytes for the finalizer stack.
 
 | Record | Layout |
 | --- | --- |
-| Struct | 8 bytes per field at `index * 8`; `i64` or `f64` |
+| Struct | 8 bytes per field at `index * 8`; `i64` or `f64`. A literal takes the layout of its annotation when one fits, else the first layout with the same field names and nested layouts |
 | String | `[u32 byteLength][utf8 bytes]`; equal literals share one record |
-| Closure | `[i64 tableSlot][captured values...]`; called as `(closure, args...) -> i64` with `call_indirect` |
+| Closure | `[i64 tableSlot][captured values...]`; called as `(closure, a0, a1, a2, a3) -> i64` with `call_indirect`, missing arguments padded with 0 |
 
 Exports:
 
@@ -120,8 +123,15 @@ Fail sites pick the tag: `new Tag(payload)`, `Tag(payload)` for a declared `erro
   typed arrow parameters, and VibeLang's `try f()`, `catch (e) => match`, and `service` blocks do
   not parse yet.
 - Effects run eagerly in direct style. An effect stored in a variable has already run.
-- Closures capture by value. An assignment to a captured variable inside a closure is not visible
-  outside it.
+- Closures capture by value. Capturing a variable that is reassigned anywhere is a compile
+  diagnostic.
+- Closure parameters and results are `i64`, and a closure takes at most 4 arguments. An `f64`
+  crossing a closure boundary is a compile diagnostic. Inlined lambdas (handlers, mappers,
+  `Effect.gen`, `Effect.sync`) keep `f64`.
+- A catch handler is called when it is a lambda, a function name, or a binding initialized from
+  one. Any other handler expression is the fallback value itself.
+- A name declared anywhere in a function counts as possibly shadowed throughout it, so Link keeps
+  both readings.
 - A struct field is `f64` only when an interface declares it `f64` or a literal initializes it with
   a float constant.
 - A field access on a value of unknown layout compiles only when every layout that has the field

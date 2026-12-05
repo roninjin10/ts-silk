@@ -367,6 +367,40 @@ assert.throws(() => e.nestAll(100000n), WebAssembly.RuntimeError);
 assertions += 2;
 console.log(`  ✓ edge.wasm (${edge.size} bytes): all ${assertions - edgeStart} edge-case assertions passed!`);
 
+// Regression cases from review: [export, args, expected result]. None may leave a pending error.
+const review = compileAndLoad("examples/effect-edge-cases/review.ts", "examples/effect-edge-cases/review.wasm");
+const r = review.exports;
+const reviewStart = assertions;
+const reviewCases = [
+  ["failingArgumentUnderCatch", [], 42n], // catchTag stays when an argument of the call fails
+  ["serviceArgumentUnderProvide", [], 9n], // provideService stays when an argument reads the service
+  ["failingFinalizerExpression", [], 42n], // a finalizer expression that fails is a failure of the caller
+  ["blockShadowedService", [], 9n], // a block-local binding does not hide a service read outside it
+  ["shadowedMath", [], 42n], // a parameter named Math is a closure call, not a builtin
+  ["shadowedFunctionUnderScoped", [], 1n], // a local closure shadowing a function keeps Effect.scoped
+  ["capturedErrorRethrow", [], 42n], // a closure that captures a caught error re-raises its tag
+  ["storedZeroArgFinalizer", [], 7n], // a finalizer closure with no parameter
+  ["localCallbackInMap", [], 5n], // Effect.map calls a local closure
+  ["annotatedLayoutWins", [], 1n], // the annotation picks between two interfaces with the same fields
+  ["nestedLayouts", [], 2n], // two layouts that differ only in a nested layout
+  ["joinedReturnTypes", [0n], 1.5], // an inlined gen returning i64 on one path and f64 on another
+  ["floatHandlerResult", [], 1.5], // a catch handler returning f64
+  ["floatThroughMap", [], 2.5], // an f64 value through Effect.map
+  ["nanIsFalsy", [0], 2n], // NaN is falsy
+  ["negativeZero", [], -Infinity], // constant folding keeps -0.0
+];
+for (const [name, args, want] of reviewCases) {
+  const got = r[name](...args);
+  eq(r.__ts_silk_err_tag(), 0, `${name} leaves no pending error`);
+  eq(got, want, name);
+  eq(r.__ts_silk_scope_depth(), 0, `${name} finalizer stack`);
+}
+const closureParam = compileAndLoad("examples/effect-edge-cases/closure-param.ts", "examples/effect-edge-cases/closure-param.wasm");
+eq(closureParam.sections.has(4), true, "table section exists without table entries");
+assert.throws(() => closureParam.exports.invoke(0n), WebAssembly.RuntimeError);
+assertions++;
+console.log(`  ✓ review.wasm + closure-param.wasm: all ${assertions - reviewStart} review regression assertions passed!`);
+
 // =================================================================================================
 // Benchmarks. Inputs are data-dependent, and each checksum must equal a plain-JS reference.
 function bench(name, n, call, reference) {

@@ -438,6 +438,8 @@ pub struct WasmModule {
   pub memoryMaxPages: u32,
   /// Emit the `name` custom section (function names for stack traces and disassembly).
   pub emitNames: bool,
+  /// Emit table 0 even when it has no entries, for modules whose code contains `call_indirect`.
+  pub forceTable: bool,
 }
 
 impl WasmModule {
@@ -453,6 +455,7 @@ impl WasmModule {
       memoryPages: 1,
       memoryMaxPages: 0,
       emitNames: true,
+      forceTable: false,
     }
   }
 
@@ -712,7 +715,7 @@ impl WasmModule {
 
     // 4. Table Section (funcref table 0; slot 0 is the null closure)
     let tableFuncs = List<u32>.asSlice(&self.tableFuncs)
-    if tableFuncs.length > 0 {
+    if tableFuncs.length > 0 || self.forceTable {
       let size = usize.toU32(tableFuncs.length) + 1
       let mut sec = ByteBuf.make()
       run sec.pushU32(1)
