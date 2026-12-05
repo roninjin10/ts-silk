@@ -1,0 +1,150 @@
+//! Phase 2 Idiomatic Silk: algebraic `union Type` and `TypePool` with exhaustive `match`.
+
+import ast.symbol { SymbolId }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+
+/// Compact typed handle into `TypePool`.
+pub struct TypeId {
+  pub index: u32,
+}
+
+impl Copy for TypeId {}
+
+/// Algebraic TypeScript + Effect.ts + VibeLang type representation.
+pub union Type {
+  Any,
+  Unknown,
+  Never,
+  Void,
+  Null,
+  Undefined,
+  Boolean,
+  Number,
+  BigInt,
+  String,
+  Object,
+  Array { element: TypeId },
+  Function { ret: TypeId, paramCount: u32 },
+  Union { left: TypeId, right: TypeId },
+  Named { symbol: SymbolId },
+  /// Effect<A, E, R> / VibeLang A!E!R
+  Effect { value: TypeId, error: TypeId, requirement: TypeId },
+}
+
+impl Copy for Type {}
+
+/// Arena-backed pool of interned algebraic `Type`s.
+pub struct TypePool {
+  pub items: List<Type>,
+}
+
+impl TypePool {
+  pub effect fn make() -> TypePool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut pool = TypePool { items: List<Type>.make() }
+    drop run pool.intern(Type.Any)
+    drop run pool.intern(Type.Unknown)
+    drop run pool.intern(Type.Never)
+    drop run pool.intern(Type.Void)
+    drop run pool.intern(Type.Null)
+    drop run pool.intern(Type.Undefined)
+    drop run pool.intern(Type.Boolean)
+    drop run pool.intern(Type.Number)
+    drop run pool.intern(Type.BigInt)
+    drop run pool.intern(Type.String)
+    drop run pool.intern(Type.Object)
+    return move pool
+  }
+
+  pub fn anyId() -> TypeId { return TypeId { index: 0 } }
+  pub fn unknownId() -> TypeId { return TypeId { index: 1 } }
+  pub fn neverId() -> TypeId { return TypeId { index: 2 } }
+  pub fn voidId() -> TypeId { return TypeId { index: 3 } }
+  pub fn nullId() -> TypeId { return TypeId { index: 4 } }
+  pub fn undefinedId() -> TypeId { return TypeId { index: 5 } }
+  pub fn booleanId() -> TypeId { return TypeId { index: 6 } }
+  pub fn numberId() -> TypeId { return TypeId { index: 7 } }
+  pub fn bigintId() -> TypeId { return TypeId { index: 8 } }
+  pub fn stringId() -> TypeId { return TypeId { index: 9 } }
+  pub fn objectId() -> TypeId { return TypeId { index: 10 } }
+
+  pub effect fn intern(self: &mut Self, ty: Type) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<Type>.length(&self.items))
+    run List<Type>.append(&mut self.items, ty)
+    return TypeId { index: idx }
+  }
+
+  pub fn get(self: &Self, id: TypeId) -> Type {
+    return List<Type>.get(&self.items, u32.toUsize(id.index))
+  }
+
+  /// Exhaustive structural assignability using Silk `match` on `union Type`.
+  pub fn isAssignableTo(self: &Self, source: TypeId, target: TypeId) -> bool {
+    if source.index == target.index {
+      return true
+    }
+    let s = self.get(source)
+    let t = self.get(target)
+    match s {
+      Type.Any => { return true }
+      Type.Never => { return true }
+      _ => {}
+    }
+    return match t {
+      Type.Any => true
+      Type.Unknown => true
+      Type.Union { left, right } => self.isAssignableTo(source, left) || self.isAssignableTo(source, right)
+      Type.Array { element: targetElem } => match s {
+        Type.Array { element: sourceElem } => self.isAssignableTo(sourceElem, targetElem)
+        _ => false
+      }
+      Type.Effect { value: tv, error: te, requirement: tr } => match s {
+        Type.Effect { value: sv, error: se, requirement: sr } =>
+          self.isAssignableTo(sv, tv)
+            && self.isAssignableTo(se, te)
+            && self.isAssignableTo(sr, tr)
+        _ => false
+      }
+      Type.Named { symbol: ts } => match s {
+        Type.Named { symbol: ss } => ss.index == ts.index
+        _ => false
+      }
+      _ => false
+    }
+  }
+}
+
+test effect fn algebraicEffectAssignability() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut pool = run TypePool.make() |> Effect.provideMut<Allocator>(&mut allocator)
+
+  let numOrStr = run pool.intern(Type.Union {
+    left: TypePool.numberId(),
+    right: TypePool.stringId(),
+  }) |> Effect.provideMut<Allocator>(&mut allocator)
+  let effNum = run pool.intern(Type.Effect {
+    value: TypePool.numberId(),
+    error: TypePool.neverId(),
+    requirement: TypePool.neverId(),
+  }) |> Effect.provideMut<Allocator>(&mut allocator)
+  let effUnion = run pool.intern(Type.Effect {
+    value: numOrStr,
+    error: TypePool.stringId(),
+    requirement: TypePool.unknownId(),
+  }) |> Effect.provideMut<Allocator>(&mut allocator)
+
+  run Testing.expect(pool.isAssignableTo(TypePool.numberId(), numOrStr), "number <: number | string")
+  run Testing.expect(!pool.isAssignableTo(TypePool.booleanId(), numOrStr), "boolean !<: number | string")
+  run Testing.expect(pool.isAssignableTo(effNum, effUnion), "Effect<number, never, never> <: Effect<number|string, string, unknown>")
+  run Testing.expect(!pool.isAssignableTo(effUnion, effNum), "Effect<number|string, ...> !<: Effect<number, never, never>")
+}

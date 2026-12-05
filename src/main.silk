@@ -9,6 +9,8 @@ import jsnum.jsnum { parseIntegerLiteral }
 import parser.parser { Parser }
 import printer.emitter { Emitter }
 import scanner.scanner { Scanner }
+import silk_ts.compiler { SilkCompiler }
+import silk_ts.types { TypePool }
 import stringutil.util { isWhiteSpaceLike }
 import tspath.path { fileExtensionIs }
 import silk.collections.list { List }
@@ -48,6 +50,8 @@ pub effect fn main() -> ()
   drop Scanner.make(sample, true)
   drop parseIntegerLiteral("42")
   drop fileExtensionIs("sample.ts", ".ts")
+  drop TypePool.numberId()
+  drop SilkCompiler {}
   drop run computeLineStarts(sample) |> Effect.provideMut<Allocator>(&mut allocator)
 
   run Effect.log("ts-silk: {nodeCount} AST nodes, {symCount} symbols, {diagCount} errors, {jsBytes} emitted JS bytes\n", &.{ nodeCount, symCount, diagCount, jsBytes })

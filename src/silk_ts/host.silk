@@ -1,0 +1,106 @@
+//! Phase 2 Idiomatic Silk: `service`-based host abstractions (`SourceHost`, `DiagnosticSink`).
+
+import core.core { Diagnostic }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.text.string { String }
+
+/// Typed failure when reading a source file from `SourceHost`.
+pub struct FileNotFoundError {
+  pub path: String,
+}
+
+/// Service contract for loading TypeScript / VibeLang source files.
+pub service SourceHost {
+  effect fn readSource(self: &mut Self, path: string) -> String
+    ! FileNotFoundError | OutOfMemoryError
+    ? &mut Allocator
+}
+
+/// Service contract for receiving compiler diagnostics without coupling to stdout or arrays.
+pub service DiagnosticSink {
+  effect fn emitDiagnostic(self: &mut Self, diag: Diagnostic) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator
+}
+
+/// Entry in an in-memory `SourceHost` (ideal for tests, sandboxes, and LSP).
+pub struct MemoryFile {
+  pub path: String,
+  pub content: String,
+}
+
+/// In-memory provider for `SourceHost`.
+pub struct MemorySourceHost {
+  pub files: List<MemoryFile>,
+}
+
+impl MemorySourceHost {
+  pub fn make() -> MemorySourceHost {
+    return MemorySourceHost {
+      files: List<MemoryFile>.make(),
+    }
+  }
+
+  pub effect fn addFile(self: &mut Self, path: string, content: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ownedPath = run String.copy(path)
+    let ownedContent = run String.copy(content)
+    run List<MemoryFile>.append(&mut self.files, MemoryFile {
+      path: move ownedPath,
+      content: move ownedContent,
+    })
+  }
+}
+
+impl SourceHost for MemorySourceHost {
+  effect fn readSource(self: &mut Self, path: string) -> String
+    ! FileNotFoundError | OutOfMemoryError
+    ? &mut Allocator {
+    let slice = List<MemoryFile>.asSlice(&self.files)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].path) == path {
+        return run String.copy(String.view(&slice[i].content))
+      }
+      i = i + 1
+    }
+    let missing = run String.copy(path)
+    fail FileNotFoundError { path: move missing }
+  }
+}
+
+/// Collecting provider for `DiagnosticSink`.
+pub struct CollectingDiagnosticSink {
+  pub diagnostics: List<Diagnostic>,
+}
+
+impl CollectingDiagnosticSink {
+  pub fn make() -> CollectingDiagnosticSink {
+    return CollectingDiagnosticSink {
+      diagnostics: List<Diagnostic>.make(),
+    }
+  }
+
+  pub fn count(self: &Self) -> usize {
+    return List<Diagnostic>.length(&self.diagnostics)
+  }
+
+  pub fn firstCode(self: &Self) -> Option<u32> {
+    let slice = List<Diagnostic>.asSlice(&self.diagnostics)
+    if slice.length == 0 {
+      return Option<u32>.None
+    }
+    return Option<u32>.Some { value: slice[0].code }
+  }
+}
+
+impl DiagnosticSink for CollectingDiagnosticSink {
+  effect fn emitDiagnostic(self: &mut Self, diag: Diagnostic) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<Diagnostic>.append(&mut self.diagnostics, move diag)
+  }
+}

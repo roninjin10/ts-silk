@@ -1,0 +1,113 @@
+//! Phase 2 Idiomatic Silk: arena-allocated, effect-typed, service-injected TypeScript compiler driver.
+
+import binder.binder { Binder }
+import checker.checker { Checker }
+import core.core { Diagnostic }
+import parser.parser { Parser }
+import printer.emitter { Emitter }
+import silk_ts.host {
+  CollectingDiagnosticSink,
+  DiagnosticSink,
+  FileNotFoundError,
+  MemorySourceHost,
+  SourceHost,
+}
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.arena { Arena }
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+/// Result of compiling one TypeScript / VibeLang entry file through the idiomatic Silk driver.
+pub struct CompiledUnit {
+  pub nodeCount: usize,
+  pub symbolCount: usize,
+  pub diagnosticCount: usize,
+  pub emittedJs: String,
+}
+
+/// Idiomatic Silk compiler facade: explicit effect contracts, arena allocation, service-injected I/O.
+pub struct SilkCompiler {}
+
+impl SilkCompiler {
+  /// Compiles `entryPath` by requesting source from `SourceHost`, reporting diagnostics to
+  /// `DiagnosticSink`, and running parse -> bind -> check -> emit inside a bump `Arena`.
+  pub effect fn compile(entryPath: string) -> CompiledUnit
+    ! FileNotFoundError | OutOfMemoryError
+    ? &mut SourceHost | &mut DiagnosticSink | &mut Allocator {
+    let source = run SourceHost.readSource(entryPath)
+    let sourceView = String.view(&source)
+
+    let sf = run Parser.parseSourceFile(entryPath, sourceView)
+    let bound = run Binder.bindSourceFile(&sf)
+    let checked = run Checker.checkSourceFile(&sf, &bound)
+    let emittedJs = run Emitter.emitSourceFile(&sf)
+
+    let mut diagCount: usize = 0
+    let bDiags = List<Diagnostic>.asSlice(&bound.diagnostics)
+    let mut i: usize = 0
+    while i < bDiags.length {
+      let msg = run String.copy(String.view(&bDiags[i].message))
+      run DiagnosticSink.emitDiagnostic(Diagnostic {
+        code: bDiags[i].code,
+        category: bDiags[i].category,
+        pos: bDiags[i].pos,
+        length: bDiags[i].length,
+        message: move msg,
+      })
+      diagCount = diagCount + 1
+      i = i + 1
+    }
+
+    let cDiags = List<Diagnostic>.asSlice(&checked.diagnostics)
+    let mut j: usize = 0
+    while j < cDiags.length {
+      let msg = run String.copy(String.view(&cDiags[j].message))
+      run DiagnosticSink.emitDiagnostic(Diagnostic {
+        code: cDiags[j].code,
+        category: cDiags[j].category,
+        pos: cDiags[j].pos,
+        length: cDiags[j].length,
+        message: move msg,
+      })
+      diagCount = diagCount + 1
+      j = j + 1
+    }
+
+    return CompiledUnit {
+      nodeCount: sf.arena.nodeCount(),
+      symbolCount: bound.symbolCount(),
+      diagnosticCount: diagCount,
+      emittedJs: move emittedJs,
+    }
+  }
+}
+
+test effect fn idiomaticArenaCompileWithServices() -> ()
+  ! AssertionError<'static> | FileNotFoundError | OutOfMemoryError {
+  let mut arena = Arena.make(Allocator.systemAllocatorProvider())
+  let mut host = MemorySourceHost.make()
+  let mut sink = CollectingDiagnosticSink.make()
+
+  run host.addFile(
+    "main.ts",
+    "export function compute(x: number): Effect<number, never, never> { return Effect.succeed(x + 1); }\nconst broken: string = 123;\n",
+  ) |> Effect.provideMut<Allocator>(&mut arena)
+
+  let unit = run SilkCompiler.compile("main.ts")
+    |> Effect.provideMut<SourceHost>(&mut host)
+    |> Effect.provideMut<DiagnosticSink>(&mut sink)
+    |> Effect.provideMut<Allocator>(&mut arena)
+
+  run Testing.expect(unit.nodeCount > 10, "parsed AST nodes")
+  run Testing.expect(unit.symbolCount >= 2, "bound symbols")
+  run Testing.expect(unit.diagnosticCount == 1, "reported 1 diagnostic through DiagnosticSink")
+  run Testing.expect(sink.count() == 1, "sink collected 1 diagnostic")
+  match sink.firstCode() {
+    Option.Some { value } => run Testing.expect(value == 2322, "TS2322 collected in sink")
+    Option.None => run Testing.expect(false, "expected diagnostic code")
+  }
+  run Testing.expect(String.contains(String.view(&unit.emittedJs), "export function compute(x)"), "emitted clean JS")
+}
