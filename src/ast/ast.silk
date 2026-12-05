@@ -1,6 +1,123 @@
 //! Port of `typescript-go/internal/ast/ast.go` (Phase 1 verbatim Go-style AST arena).
 
-import ast.kind { Kind, KindUnknown }
+//!
+//! # Node slot layout
+//!
+//! Go's `ast.Node` carries a per-kind payload struct. Phase 1 flattens every payload onto one
+//! `Node` with four child slots (`a`, `b`, `c`, `d`), three child lists (`list`, `list2`, `list3`),
+//! a modifier list (`modifierList`, Go's `Modifiers()`: decorators and modifier keyword tokens),
+//! an operator token (`operatorKind`) and token-presence bits (`syntaxFlags`).
+//!
+//! The slots follow one convention wherever it applies:
+//!
+//! | Slot | Meaning |
+//! | --- | --- |
+//! | `a` | name, or the primary operand / expression |
+//! | `b` | type annotation / return type, or the second operand |
+//! | `c` | initializer or body, or the third operand |
+//! | `d` | fourth operand (`ConditionalType` false type, `ForStatement` body) |
+//! | `list` | primary list: statements, parameters, arguments, members, elements |
+//! | `list2` | type parameters or type arguments |
+//! | `list3` | heritage clauses |
+//!
+//! | Kind | a | b | c | d | list | list2 | list3 | operatorKind |
+//! | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+//! | QualifiedName | left | right | | | | | | |
+//! | ComputedPropertyName | expression | | | | | | | |
+//! | TypeParameter | name | constraint | default | | | | | |
+//! | Parameter | name | type | initializer | | | | | |
+//! | Decorator | expression | | | | | | | |
+//! | PropertySignature, PropertyDeclaration | name | type | initializer | | | | | |
+//! | MethodSignature, MethodDeclaration | name | return type | body | | parameters | type parameters | | |
+//! | Constructor, GetAccessor, SetAccessor | name | return type | body | | parameters | type parameters | | |
+//! | ClassStaticBlockDeclaration | | | body | | | | | |
+//! | CallSignature, ConstructSignature | | return type | | | parameters | type parameters | | |
+//! | IndexSignature | | type | | | parameters | | | |
+//! | TypePredicate | parameter name | type | | | | | | |
+//! | TypeReference | type name | | | | type arguments | | | |
+//! | FunctionType, ConstructorType | | return type | | | parameters | type parameters | | |
+//! | TypeQuery | expression name | | | | type arguments | | | |
+//! | TypeLiteral | | | | | members | | | |
+//! | ArrayType, OptionalType, RestType, ParenthesizedType | type | | | | | | | |
+//! | TupleType, UnionType, IntersectionType | | | | | types | | | |
+//! | ConditionalType | check | extends | true | false | | | | |
+//! | InferType | type parameter | | | | | | | |
+//! | TypeOperator | type | | | | | | | keyof, unique, readonly |
+//! | IndexedAccessType | object type | index type | | | | | | |
+//! | MappedType | type parameter | name type | type | | members | | | |
+//! | LiteralType | literal | | | | | | | |
+//! | NamedTupleMember | name | type | | | | | | |
+//! | TemplateLiteralType, TemplateExpression | head | | | | spans | | | |
+//! | TemplateLiteralTypeSpan, TemplateSpan | type / expression | literal | | | | | | |
+//! | ImportType | argument | qualifier | attributes | | type arguments | | | |
+//! | ObjectBindingPattern, ArrayBindingPattern | | | | | elements | | | |
+//! | BindingElement | name | property name | initializer | | | | | |
+//! | ArrayLiteralExpression, ObjectLiteralExpression | | | | | elements | | | |
+//! | PropertyAccessExpression | expression | name | | | | | | `.` or `?.` |
+//! | ElementAccessExpression | expression | argument | | | | | | `?.` when optional |
+//! | CallExpression, NewExpression | expression | | | | arguments | type arguments | | `?.` when optional |
+//! | TaggedTemplateExpression | tag | template | | | | type arguments | | |
+//! | TypeAssertionExpression | type | expression | | | | | | |
+//! | FunctionExpression, FunctionDeclaration | name | return type | body | | parameters | type parameters | | `*` when generator |
+//! | ArrowFunction | | return type | body | | parameters | type parameters | | |
+//! | Delete, TypeOf, Void, Await, NonNull, Spread, Parenthesized | expression | | | | | | | |
+//! | PrefixUnaryExpression, PostfixUnaryExpression | operand | | | | | | | operator |
+//! | BinaryExpression | left | right | | | | | | operator |
+//! | ConditionalExpression | condition | when true | when false | | | | | |
+//! | YieldExpression | expression | | | | | | | `*` when delegating |
+//! | ClassExpression, ClassDeclaration | name | | | | members | type parameters | heritage | |
+//! | ExpressionWithTypeArguments | expression | | | | type arguments | | | |
+//! | AsExpression, SatisfiesExpression | expression | type | | | | | | |
+//! | MetaProperty | name | | | | | | | `new` or `import` |
+//! | Block, ModuleBlock, CaseBlock | | | | | statements / clauses | | | |
+//! | VariableStatement | declaration list | | | | | | | |
+//! | ExpressionStatement, ReturnStatement, ThrowStatement | expression | | | | | | | |
+//! | IfStatement | condition | then | else | | | | | |
+//! | WhileStatement, DoStatement | condition | body | | | | | | |
+//! | ForStatement | initializer | condition | incrementor | body | | | | |
+//! | ForInStatement, ForOfStatement | initializer | expression | body | | | | | |
+//! | BreakStatement, ContinueStatement | label | | | | | | | |
+//! | WithStatement, SwitchStatement | expression | body / case block | | | | | | |
+//! | CaseClause, DefaultClause | expression | | | | statements | | | |
+//! | LabeledStatement | label | statement | | | | | | |
+//! | TryStatement | try block | catch clause | finally block | | | | | |
+//! | CatchClause | variable declaration | block | | | | | | |
+//! | VariableDeclaration | name | type | initializer | | | | | |
+//! | VariableDeclarationList | | | | | declarations | | | |
+//! | InterfaceDeclaration | name | | | | members | type parameters | heritage | |
+//! | TypeAliasDeclaration | name | type | | | | type parameters | | |
+//! | EnumDeclaration | name | | | | members | | | |
+//! | EnumMember | name | | initializer | | | | | |
+//! | ModuleDeclaration | name | body | | | | | | namespace, module, global |
+//! | NamespaceExportDeclaration, NamespaceImport, NamespaceExport | name | | | | | | | |
+//! | ImportEqualsDeclaration | name | module reference | | | | | | |
+//! | ExternalModuleReference, ExportAssignment, SpreadAssignment | expression | | | | | | | |
+//! | ImportDeclaration, ExportDeclaration | module specifier | import clause / export clause | attributes | | | | | |
+//! | ImportClause | default name | named bindings | | | | | | |
+//! | NamedImports, NamedExports, ImportAttributes | | | | | elements | | | |
+//! | ImportSpecifier, ExportSpecifier | name | property name | | | | | | |
+//! | ImportAttribute | name | value | | | | | | |
+//! | HeritageClause | | | | | types | | | extends, implements |
+//! | PropertyAssignment | name | initializer | | | | | | |
+//! | ShorthandPropertyAssignment | name | | default initializer | | | | | |
+//! | VibeServiceDeclaration, VibeErrorDeclaration | name | | | | members | type parameters | heritage | |
+//! | VibeProvideStatement | providers | block | | | | | | |
+//! | VibeMatchExpression | subject | | | | arms | | | |
+//! | VibeMatchArm | pattern (none for `default`) | value | | | | | | |
+//! | VibeIsExpression | subject | pattern | | | | | | |
+//! | VibeTryExpression | operand | operation name (`all`, `race`, ...) | | | | | | |
+//! | VibeCatchExpression | subject | handler | | | | | | |
+//! | VibeEffectBlockExpression, VibeDoExpression | | | block | | | | | |
+//! | VibeEffectType | success | failure | requirements | | | | | |
+//! | VibeBindingPattern | name | | | | | | | let, const, var |
+//! | VibeArrayPattern, VibeAndPattern, VibeOrPattern | | | | | items | | | |
+//! | VibeObjectPattern | | | | | clauses | | | |
+//! | VibeObjectPatternClause | key | pattern | | | | | | |
+//! | VibeExtractorPattern | matcher | | | | items | | | |
+//! | VibeNotPattern, VibeGuardPattern, VibeRestPattern | pattern / expression | | | | | | | |
+//! | VibeRelationalPattern | expression | | | | | | | operator |
+
+import ast.kind { Kind, KindUnknown, kindToString }
 import ast.nodeflags { NodeFlags, NodeFlagsNone }
 import ast.modifierflags { ModifierFlags, ModifierFlagsNone }
 import silk.collections.list { List }
@@ -12,6 +129,134 @@ import silk.text.string { String }
 
 /// Sentinel representing a nil `*ast.Node` pointer from Go.
 pub const NO_NODE: u32 = u32.MAX
+
+// VibeLang syntax kinds. They continue after `KindCount`, so they never collide with an upstream
+// `typescript-go` kind. Upstream VibeLang lowers these forms to TypeScript nodes at parse time;
+// ts-silk keeps them as written so the Phase 3 AOT compiler reads the Effect structure directly.
+
+/// `service Name { ... }`.
+pub const KindVibeServiceDeclaration: Kind = 352
+/// `error Name { ... }`.
+pub const KindVibeErrorDeclaration: Kind = 353
+/// `provide Layer { ... }`.
+pub const KindVibeProvideStatement: Kind = 354
+/// `match (subject) { when P: v; default: v; }`.
+pub const KindVibeMatchExpression: Kind = 355
+/// One `when P: v;` or `default: v;` arm.
+pub const KindVibeMatchArm: Kind = 356
+/// `subject is P`.
+pub const KindVibeIsExpression: Kind = 357
+/// `try e`, `try.all [a, b]`, `try.race`, `try.any`, `try.allSettled`.
+pub const KindVibeTryExpression: Kind = 358
+/// `x catch (e) => v` and `x catch effect (e) => { ... }`.
+pub const KindVibeCatchExpression: Kind = 359
+/// `effect { ... }`.
+pub const KindVibeEffectBlockExpression: Kind = 360
+/// `A!E!R`, which is `Effect.Effect<A, E, R>`.
+pub const KindVibeEffectType: Kind = 361
+/// `let name`, `const name`, `var name` in a pattern.
+pub const KindVibeBindingPattern: Kind = 362
+/// `[P, P, ...P]`.
+pub const KindVibeArrayPattern: Kind = 363
+/// `{ key: P, let name, ...P }`.
+pub const KindVibeObjectPattern: Kind = 364
+/// One `key: P`, `key?: P` or `key` clause of an object pattern.
+pub const KindVibeObjectPatternClause: Kind = 365
+/// `Matcher(P, P)`.
+pub const KindVibeExtractorPattern: Kind = 366
+/// `P and P`.
+pub const KindVibeAndPattern: Kind = 367
+/// `P or P`.
+pub const KindVibeOrPattern: Kind = 368
+/// `not P`.
+pub const KindVibeNotPattern: Kind = 369
+/// `if (expr)`.
+pub const KindVibeGuardPattern: Kind = 370
+/// `< 10`, `>= 10`, `instanceof Map`.
+pub const KindVibeRelationalPattern: Kind = 371
+/// `...P` in an array, object or extractor pattern.
+pub const KindVibeRestPattern: Kind = 372
+/// `do { ... }`, a block whose last expression statement is its value.
+pub const KindVibeDoExpression: Kind = 373
+pub const KindVibeFirst: Kind = KindVibeServiceDeclaration
+pub const KindVibeLast: Kind = KindVibeDoExpression
+
+/// Returns the name of a VibeLang kind, or `""` for any other kind.
+pub fn vibeKindToString(kind: Kind) -> string<'static> {
+  if kind == KindVibeServiceDeclaration { return "KindVibeServiceDeclaration" }
+  if kind == KindVibeErrorDeclaration { return "KindVibeErrorDeclaration" }
+  if kind == KindVibeProvideStatement { return "KindVibeProvideStatement" }
+  if kind == KindVibeMatchExpression { return "KindVibeMatchExpression" }
+  if kind == KindVibeMatchArm { return "KindVibeMatchArm" }
+  if kind == KindVibeIsExpression { return "KindVibeIsExpression" }
+  if kind == KindVibeTryExpression { return "KindVibeTryExpression" }
+  if kind == KindVibeCatchExpression { return "KindVibeCatchExpression" }
+  if kind == KindVibeEffectBlockExpression { return "KindVibeEffectBlockExpression" }
+  if kind == KindVibeEffectType { return "KindVibeEffectType" }
+  if kind == KindVibeBindingPattern { return "KindVibeBindingPattern" }
+  if kind == KindVibeArrayPattern { return "KindVibeArrayPattern" }
+  if kind == KindVibeObjectPattern { return "KindVibeObjectPattern" }
+  if kind == KindVibeObjectPatternClause { return "KindVibeObjectPatternClause" }
+  if kind == KindVibeExtractorPattern { return "KindVibeExtractorPattern" }
+  if kind == KindVibeAndPattern { return "KindVibeAndPattern" }
+  if kind == KindVibeOrPattern { return "KindVibeOrPattern" }
+  if kind == KindVibeNotPattern { return "KindVibeNotPattern" }
+  if kind == KindVibeGuardPattern { return "KindVibeGuardPattern" }
+  if kind == KindVibeRelationalPattern { return "KindVibeRelationalPattern" }
+  if kind == KindVibeRestPattern { return "KindVibeRestPattern" }
+  if kind == KindVibeDoExpression { return "KindVibeDoExpression" }
+  return ""
+}
+
+/// Returns the name of any node kind: `kindToString` for an upstream kind, and
+/// `vibeKindToString` for a VibeLang kind.
+pub fn nodeKindToString(kind: Kind) -> string<'static> {
+  if kind >= KindVibeFirst && kind <= KindVibeLast {
+    return vibeKindToString(kind)
+  }
+  return kindToString(kind)
+}
+
+/// Token-presence bits for tokens that Go stores as optional child token nodes.
+pub type SyntaxFlags = u32
+
+pub const SyntaxFlagsNone: SyntaxFlags = 0
+/// A `?` token follows the name: optional parameter, property, method, tuple member, pattern clause.
+pub const SyntaxFlagsOptional: SyntaxFlags = 0x00000001
+/// A `...` token precedes the node: rest parameter, rest binding element, rest tuple member.
+pub const SyntaxFlagsRest: SyntaxFlags = 0x00000002
+/// A `!` token follows the name: definite assignment assertion.
+pub const SyntaxFlagsExclamation: SyntaxFlags = 0x00000004
+/// A `*` token marks a generator function or method.
+pub const SyntaxFlagsGenerator: SyntaxFlags = 0x00000008
+/// `import type`, `export type`, or a `type` modifier on a specifier.
+pub const SyntaxFlagsTypeOnly: SyntaxFlags = 0x00000010
+/// `for await (...)`.
+pub const SyntaxFlagsAwait: SyntaxFlags = 0x00000020
+/// `asserts x` or `asserts x is T`.
+pub const SyntaxFlagsAsserts: SyntaxFlags = 0x00000040
+/// `export = expr` rather than `export default expr`.
+pub const SyntaxFlagsExportEquals: SyntaxFlags = 0x00000080
+/// `typeof import("m")`.
+pub const SyntaxFlagsTypeOf: SyntaxFlags = 0x00000100
+/// A mapped type's `readonly` modifier, with its optional sign.
+pub const SyntaxFlagsMappedReadonly: SyntaxFlags = 0x00000200
+pub const SyntaxFlagsMappedReadonlyPlus: SyntaxFlags = 0x00000400
+pub const SyntaxFlagsMappedReadonlyMinus: SyntaxFlags = 0x00000800
+/// A mapped type's `?` modifier, with its optional sign.
+pub const SyntaxFlagsMappedOptional: SyntaxFlags = 0x00001000
+pub const SyntaxFlagsMappedOptionalPlus: SyntaxFlags = 0x00002000
+pub const SyntaxFlagsMappedOptionalMinus: SyntaxFlags = 0x00004000
+/// A VibeLang `effect` function, arrow, method or `catch effect` handler.
+pub const SyntaxFlagsVibeEffect: SyntaxFlags = 0x00008000
+/// `import defer`.
+pub const SyntaxFlagsDefer: SyntaxFlags = 0x00010000
+/// A block or literal that spans more than one line.
+pub const SyntaxFlagsMultiLine: SyntaxFlags = 0x00020000
+/// A node the parser created for a token that the source does not contain.
+pub const SyntaxFlagsMissing: SyntaxFlags = 0x00040000
+/// An arrow function whose single parameter has no parentheses.
+pub const SyntaxFlagsSimpleArrow: SyntaxFlags = 0x00080000
 
 /// Compact index handle into `NodeArena.nodes`, standing in for `*ast.Node` in Phase 1.
 pub struct NodeId {
@@ -65,8 +310,16 @@ pub struct Node {
   pub c: NodeId,
   /// Primary child list (e.g. statements, parameters, arguments, declarations, typeArguments).
   pub list: NodeList,
-  /// Secondary child list (e.g. typeArguments on CallExpression, properties, members).
+  /// Secondary child list (type parameters or type arguments).
   pub list2: NodeList,
+  /// Fourth child slot (`ConditionalType` false type, `ForStatement` body).
+  pub d: NodeId,
+  /// Third child list (heritage clauses).
+  pub list3: NodeList,
+  /// Decorators and modifier keyword tokens in source order, mirroring Go's `Modifiers()`.
+  pub modifierList: NodeList,
+  /// Token-presence bits (`SyntaxFlagsOptional`, `SyntaxFlagsRest`, ...).
+  pub syntaxFlags: SyntaxFlags,
 }
 
 impl Copy for Node {}
@@ -87,7 +340,16 @@ impl Node {
       c: NodeId.none(),
       list: NodeList.empty(),
       list2: NodeList.empty(),
+      d: NodeId.none(),
+      list3: NodeList.empty(),
+      modifierList: NodeList.empty(),
+      syntaxFlags: SyntaxFlagsNone,
     }
+  }
+
+  /// Reports whether every bit of `flag` is set in `syntaxFlags`.
+  pub fn hasSyntaxFlag(self: Self, flag: SyntaxFlags) -> bool {
+    return (self.syntaxFlags & flag) != 0
   }
 }
 
@@ -139,6 +401,31 @@ impl NodeArena {
 
   pub fn listAt(self: &Self, list: NodeList, index: u32) -> NodeId {
     return List<NodeId>.get(&self.children, u32.toUsize(list.start + index))
+  }
+
+  /// Replaces the node stored at `id`. The parser uses it to finish a node whose range or flags
+  /// it learns after allocating the node.
+  pub fn set(self: &mut Self, id: NodeId, node: Node) -> () {
+    List<Node>.set(&mut self.nodes, u32.toUsize(id.index), node)
+  }
+
+  /// Returns the kind of `id`, or `KindUnknown` for the nil node.
+  pub fn kindOf(self: &Self, id: NodeId) -> Kind {
+    if id.isNone() {
+      return KindUnknown
+    }
+    return List<Node>.get(&self.nodes, u32.toUsize(id.index)).kind
+  }
+
+  pub fn childCount(self: &Self) -> usize {
+    return List<NodeId>.length(&self.children)
+  }
+
+  /// Discards every node and child index allocated after the given counts. The parser calls it
+  /// when it rewinds a speculative parse.
+  pub fn truncate(self: &mut Self, nodeCount: usize, childCount: usize) -> () {
+    List<Node>.truncate(&mut self.nodes, nodeCount)
+    List<NodeId>.truncate(&mut self.children, childCount)
   }
 }
 
