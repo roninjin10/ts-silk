@@ -1,0 +1,270 @@
+//! Port of `typescript-go/internal/ast/flow.go` (Phase 1 verbatim Go-style port).
+//!
+//! Go stores `*FlowNode` / `*FlowList` pointers. Phase 1 stores them in a `FlowArena`
+//! and addresses them with `FlowId` / `FlowListId` index handles. Go's synthetic
+//! `FlowSwitchClauseData` and `FlowReduceLabelData` nodes are inlined as fields on
+//! `FlowNode` (`clauseStart`/`clauseEnd` and `reduceTarget`/`reduceAntecedents`).
+
+import ast.ast { NodeId }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+
+pub type FlowFlags = u32
+
+pub const FlowFlagsUnreachable: FlowFlags = 0x0000_0001
+pub const FlowFlagsStart: FlowFlags = 0x0000_0002
+pub const FlowFlagsBranchLabel: FlowFlags = 0x0000_0004
+pub const FlowFlagsLoopLabel: FlowFlags = 0x0000_0008
+pub const FlowFlagsAssignment: FlowFlags = 0x0000_0010
+pub const FlowFlagsTrueCondition: FlowFlags = 0x0000_0020
+pub const FlowFlagsFalseCondition: FlowFlags = 0x0000_0040
+pub const FlowFlagsSwitchClause: FlowFlags = 0x0000_0080
+pub const FlowFlagsArrayMutation: FlowFlags = 0x0000_0100
+pub const FlowFlagsCall: FlowFlags = 0x0000_0200
+pub const FlowFlagsReduceLabel: FlowFlags = 0x0000_0400
+pub const FlowFlagsReferenced: FlowFlags = 0x0000_0800
+pub const FlowFlagsShared: FlowFlags = 0x0000_1000
+pub const FlowFlagsLabel: FlowFlags = FlowFlagsBranchLabel | FlowFlagsLoopLabel
+pub const FlowFlagsCondition: FlowFlags = FlowFlagsTrueCondition | FlowFlagsFalseCondition
+
+/// Sentinel standing in for a nil `*FlowNode` / `*FlowList`.
+pub const NO_FLOW: u32 = u32.MAX
+
+/// Index handle for `*ast.FlowNode` (and `*ast.FlowLabel`, which is the same type in Go).
+pub struct FlowId {
+  pub index: u32,
+}
+
+impl Copy for FlowId {}
+
+impl FlowId {
+  pub fn none() -> FlowId {
+    return FlowId { index: NO_FLOW }
+  }
+
+  pub fn isNone(self: Self) -> bool {
+    return self.index == NO_FLOW
+  }
+
+  pub fn isSome(self: Self) -> bool {
+    return self.index != NO_FLOW
+  }
+
+  pub fn equals(self: Self, other: FlowId) -> bool {
+    return self.index == other.index
+  }
+}
+
+/// Index handle for `*ast.FlowList`.
+pub struct FlowListId {
+  pub index: u32,
+}
+
+impl Copy for FlowListId {}
+
+impl FlowListId {
+  pub fn none() -> FlowListId {
+    return FlowListId { index: NO_FLOW }
+  }
+
+  pub fn isNone(self: Self) -> bool {
+    return self.index == NO_FLOW
+  }
+
+  pub fn isSome(self: Self) -> bool {
+    return self.index != NO_FLOW
+  }
+}
+
+/// `ast.FlowNode`.
+pub struct FlowNode {
+  pub flags: FlowFlags,
+  /// Associated AST node (for `FlowFlagsSwitchClause`, the switch statement).
+  pub node: NodeId,
+  /// Antecedent for all but labels.
+  pub antecedent: FlowId,
+  /// Linked list of antecedents for labels.
+  pub antecedents: FlowListId,
+  /// `FlowSwitchClauseData.ClauseStart`.
+  pub clauseStart: u32,
+  /// `FlowSwitchClauseData.ClauseEnd`.
+  pub clauseEnd: u32,
+  /// `FlowReduceLabelData.Target`.
+  pub reduceTarget: FlowId,
+  /// `FlowReduceLabelData.Antecedents`.
+  pub reduceAntecedents: FlowListId,
+}
+
+impl Copy for FlowNode {}
+
+impl FlowNode {
+  pub fn make(flags: FlowFlags) -> FlowNode {
+    return FlowNode {
+      flags: flags,
+      node: NodeId.none(),
+      antecedent: FlowId.none(),
+      antecedents: FlowListId.none(),
+      clauseStart: 0,
+      clauseEnd: 0,
+      reduceTarget: FlowId.none(),
+      reduceAntecedents: FlowListId.none(),
+    }
+  }
+
+  /// `FlowSwitchClauseData.IsEmpty`.
+  pub fn isEmptySwitchClause(self: Self) -> bool {
+    return self.clauseStart == self.clauseEnd
+  }
+}
+
+/// `ast.FlowList`.
+pub struct FlowList {
+  pub flow: FlowId,
+  pub next: FlowListId,
+}
+
+impl Copy for FlowList {}
+
+/// Owns every `FlowNode` and `FlowList` of one bound file.
+pub struct FlowArena {
+  pub nodes: List<FlowNode>,
+  pub lists: List<FlowList>,
+}
+
+impl FlowArena {
+  pub fn make() -> FlowArena {
+    return FlowArena {
+      nodes: List<FlowNode>.make(),
+      lists: List<FlowList>.make(),
+    }
+  }
+
+  pub effect fn newFlowNode(self: &mut Self, flags: FlowFlags) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = FlowId { index: usize.toU32(List<FlowNode>.length(&self.nodes)) }
+    run List<FlowNode>.append(&mut self.nodes, FlowNode.make(flags))
+    return id
+  }
+
+  pub effect fn newFlowNodeEx(self: &mut Self, flags: FlowFlags, node: NodeId, antecedent: FlowId) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = run self.newFlowNode(flags)
+    let mut f = self.get(id)
+    f.node = node
+    f.antecedent = antecedent
+    self.set(id, f)
+    return id
+  }
+
+  pub effect fn newFlowList(self: &mut Self, head: FlowId, tail: FlowListId) -> FlowListId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = FlowListId { index: usize.toU32(List<FlowList>.length(&self.lists)) }
+    run List<FlowList>.append(&mut self.lists, FlowList { flow: head, next: tail })
+    return id
+  }
+
+  pub fn get(self: &Self, id: FlowId) -> FlowNode {
+    return List<FlowNode>.get(&self.nodes, u32.toUsize(id.index))
+  }
+
+  pub fn set(self: &mut Self, id: FlowId, node: FlowNode) -> () {
+    List<FlowNode>.set(&mut self.nodes, u32.toUsize(id.index), node)
+  }
+
+  pub fn flags(self: &Self, id: FlowId) -> FlowFlags {
+    return self.get(id).flags
+  }
+
+  pub fn hasFlags(self: &Self, id: FlowId, flags: FlowFlags) -> bool {
+    return (self.get(id).flags & flags) != 0
+  }
+
+  pub fn addFlags(self: &mut Self, id: FlowId, flags: FlowFlags) -> () {
+    let mut f = self.get(id)
+    f.flags = f.flags | flags
+    self.set(id, f)
+  }
+
+  pub fn getList(self: &Self, id: FlowListId) -> FlowList {
+    return List<FlowList>.get(&self.lists, u32.toUsize(id.index))
+  }
+
+  pub fn setListNext(self: &mut Self, id: FlowListId, next: FlowListId) -> () {
+    let mut l = self.getList(id)
+    l.next = next
+    List<FlowList>.set(&mut self.lists, u32.toUsize(id.index), l)
+  }
+
+  /// Number of entries in the antecedent list starting at `list`.
+  pub fn listLength(self: &Self, list: FlowListId) -> usize {
+    let mut n: usize = 0
+    let mut cur = list
+    while cur.isSome() {
+      n = n + 1
+      cur = self.getList(cur).next
+    }
+    return n
+  }
+
+  /// Returns the `index`-th flow in the list starting at `list`, or `FlowId.none()`.
+  pub fn listAt(self: &Self, list: FlowListId, index: usize) -> FlowId {
+    let mut i: usize = 0
+    let mut cur = list
+    while cur.isSome() {
+      let entry = self.getList(cur)
+      if i == index {
+        return entry.flow
+      }
+      i = i + 1
+      cur = entry.next
+    }
+    return FlowId.none()
+  }
+
+  /// Number of antecedents of a label node.
+  pub fn antecedentCount(self: &Self, label: FlowId) -> usize {
+    return self.listLength(self.get(label).antecedents)
+  }
+
+  pub fn nodeCount(self: &Self) -> usize {
+    return List<FlowNode>.length(&self.nodes)
+  }
+}
+
+test effect fn flowArenaLabelsAndLists() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut arena = FlowArena.make()
+  let start = run arena.newFlowNode(FlowFlagsStart)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let label = run arena.newFlowNode(FlowFlagsBranchLabel)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let cond = run arena.newFlowNodeEx(FlowFlagsTrueCondition, NodeId { index: 7 }, start)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let l1 = run arena.newFlowList(start, FlowListId.none())
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let l2 = run arena.newFlowList(cond, FlowListId.none())
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  arena.setListNext(l1, l2)
+  let mut lab = arena.get(label)
+  lab.antecedents = l1
+  arena.set(label, lab)
+  arena.addFlags(start, FlowFlagsReferenced)
+
+  run Testing.expect(arena.nodeCount() == 3, "three flow nodes")
+  run Testing.expect(arena.antecedentCount(label) == 2, "label has two antecedents")
+  run Testing.expect(arena.listAt(lab.antecedents, 1).equals(cond), "second antecedent is condition")
+  run Testing.expect(arena.get(cond).antecedent.equals(start), "condition antecedent is start")
+  run Testing.expect(arena.get(cond).node.index == 7, "condition node recorded")
+  run Testing.expect(arena.hasFlags(start, FlowFlagsReferenced), "start referenced")
+  run Testing.expect((FlowFlagsLabel & FlowFlagsLoopLabel) != 0, "Label mask includes LoopLabel")
+  run Testing.expect(FlowFlagsShared == 4096, "Shared is 1 << 12")
+}
