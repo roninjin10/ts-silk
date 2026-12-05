@@ -1,0 +1,679 @@
+//! Port of `typescript-go/internal/jsnum/string.go` (Phase 1 verbatim Go-style port).
+//!
+//! `Number.String()` becomes `toString(n)`, which writes into a fixed `NumberText` buffer and does
+//! not allocate, plus the allocating `numberToString(n)`. Go formats through `encoding/json`, whose
+//! float output is the ECMAScript `Number::toString` form; the port derives the shortest digits
+//! from `Format.writeF64Debug` and applies that algorithm directly.
+//!
+//! `FromString` keeps Go's strategy: validate the pieces, then hand a well-formed decimal to the
+//! platform float parser (`Format.f64Value` here, `strconv.ParseFloat` in Go). Both round
+//! correctly, ties to even, and overflow to infinity.
+
+import jsnum.jsnum { Number, MaxSafeInteger, MinSafeInteger, nan, inf, isNaN, isInf }
+import stringutil.util { isDigit, isOctalDigit, isHexDigit, decodeUtf8CodePoint, decodeLastUtf8CodePoint }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.core.effect { Effect }
+import silk.num.f64
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u64
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.format { Format, ParseError }
+import silk.text.string { String, InvalidUtf8 }
+import silk.text.unicode_properties { GeneralCategory }
+
+/// The text of a JavaScript number, held in a fixed buffer so formatting does not allocate.
+pub struct NumberText {
+  bytes: [u8; 40],
+  length: usize,
+}
+
+impl Copy for NumberText {}
+
+impl NumberText {
+  /// Returns the formatted number.
+  pub fn text(self: &Self) -> string {
+    return match String.fromUtf8(Slice.view<u8>(&self.bytes, 0, self.length)) {
+      Result<string, InvalidUtf8>.Success { value } => value
+      Result<string, InvalidUtf8>.Failure { error: _ } => ""
+    }
+  }
+
+  fn push(self: &mut Self, b: u8) -> () {
+    self.bytes[self.length] = b
+    self.length = self.length + 1
+  }
+
+  fn pushText(self: &mut Self, text: string) -> () {
+    let bytes = String.utf8Bytes(text)
+    let mut i: usize = 0
+    while i < bytes.length {
+      self.push(bytes[i])
+      i = i + 1
+    }
+  }
+
+  fn pushUnsigned(self: &mut Self, value: u64) -> () {
+    let mut digits: [u8; 20] = [0; 20]
+    let mut count: usize = 0
+    let mut v = value
+    while true {
+      digits[count] = u64.toU8(v % 10) + 0x30
+      count = count + 1
+      v = v / 10
+      if v == 0 {
+        break
+      }
+    }
+    while count > 0 {
+      count = count - 1
+      self.push(digits[count])
+    }
+  }
+}
+
+fn emptyNumberText() -> NumberText {
+  return NumberText { bytes: [0; 40], length: 0 }
+}
+
+/// ECMAScript `Number::toString(n)` in radix 10.
+/// https://tc39.es/ecma262/2024/multipage/ecmascript-data-types-and-values.html#sec-numeric-types-number-tostring
+pub fn toString(n: Number) -> NumberText {
+  let mut out = emptyNumberText()
+  if isNaN(n) {
+    out.pushText("NaN")
+    return out
+  }
+  if isInf(n) {
+    if n < 0.0 {
+      out.pushText("-Infinity")
+    } else {
+      out.pushText("Infinity")
+    }
+    return out
+  }
+
+  // Fast path: for safe integers, directly convert to string.
+  if MinSafeInteger <= n && n <= MaxSafeInteger && f64.trunc(n) == n {
+    let i = f64.toI64(n)
+    if i < 0 {
+      out.push(0x2D)
+      out.pushUnsigned(i64.toU64(0 - i))
+    } else {
+      out.pushUnsigned(i64.toU64(i))
+    }
+    return out
+  }
+
+  // Shortest round-tripping digits d1..dk and the exponent n with value = 0.d1..dk * 10^n.
+  let mut shortest: [u8; 32] = [0; 32]
+  let written = Format.writeF64Debug(f64.abs(n), &mut shortest, 0)
+  let mut digits: [u8; 32] = [0; 32]
+  let mut k: usize = 0
+  let mut pointAt: i64 = -1
+  let mut exponent: i64 = 0
+  let mut i: usize = 0
+  let mut seenNonZero = false
+  let mut leadingZeros: i64 = 0
+  while i < written {
+    let b = shortest[i]
+    if b == 0x2E {
+      pointAt = usize.toI64(k) + leadingZeros
+    } else if b == 0x65 || b == 0x45 {
+      i = i + 1
+      let mut negativeExponent = false
+      if i < written && (shortest[i] == 0x2D || shortest[i] == 0x2B) {
+        negativeExponent = shortest[i] == 0x2D
+        i = i + 1
+      }
+      while i < written {
+        exponent = exponent * 10 + u8.toI64(shortest[i] - 0x30)
+        i = i + 1
+      }
+      if negativeExponent {
+        exponent = 0 - exponent
+      }
+      break
+    } else if b == 0x30 && !seenNonZero {
+      leadingZeros = leadingZeros + 1
+    } else {
+      seenNonZero = true
+      digits[k] = b
+      k = k + 1
+    }
+    i = i + 1
+  }
+  if pointAt < 0 {
+    pointAt = usize.toI64(k) + leadingZeros
+  }
+  // Trailing zeros are not significant.
+  let mut trailing: i64 = 0
+  while k > 1 && digits[k - 1] == 0x30 {
+    k = k - 1
+    trailing = trailing + 1
+  }
+  let decimalExponent = pointAt - leadingZeros + exponent
+  let kk = usize.toI64(k)
+
+  if n < 0.0 {
+    out.push(0x2D)
+  }
+  if kk <= decimalExponent && decimalExponent <= 21 {
+    out.pushDigits(&digits, 0, k)
+    let mut z = decimalExponent - kk
+    while z > 0 {
+      out.push(0x30)
+      z = z - 1
+    }
+  } else if 0 < decimalExponent && decimalExponent <= 21 {
+    let whole = i64.toUsize(decimalExponent)
+    out.pushDigits(&digits, 0, whole)
+    out.push(0x2E)
+    out.pushDigits(&digits, whole, k - whole)
+  } else if -6 < decimalExponent && decimalExponent <= 0 {
+    out.push(0x30)
+    out.push(0x2E)
+    let mut z = 0 - decimalExponent
+    while z > 0 {
+      out.push(0x30)
+      z = z - 1
+    }
+    out.pushDigits(&digits, 0, k)
+  } else {
+    let e = decimalExponent - 1
+    out.push(digits[0])
+    if k > 1 {
+      out.push(0x2E)
+      out.pushDigits(&digits, 1, k - 1)
+    }
+    out.push(0x65)
+    if e < 0 {
+      out.push(0x2D)
+      out.pushUnsigned(i64.toU64(0 - e))
+    } else {
+      out.push(0x2B)
+      out.pushUnsigned(i64.toU64(e))
+    }
+  }
+  drop trailing
+  return out
+}
+
+impl NumberText {
+  fn pushDigits(self: &mut Self, digits: &[u8; 32], from: usize, count: usize) -> () {
+    let mut i: usize = 0
+    while i < count {
+      self.push(digits[from + i])
+      i = i + 1
+    }
+  }
+}
+
+/// Allocating form of `toString`.
+pub effect fn numberToString(n: Number) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let text = toString(n)
+  return run String.copy(text.text())
+}
+
+/// ECMAScript `StringToNumber`.
+/// https://tc39.es/ecma262/2024/multipage/abstract-operations.html#sec-stringtonumber
+pub fn fromString(input: string) -> Number {
+  let s = trimStrWhiteSpace(input)
+  if s == "" {
+    return 0.0
+  }
+  if s == "Infinity" || s == "+Infinity" {
+    return inf(1)
+  }
+  if s == "-Infinity" {
+    return inf(-1)
+  }
+
+  let bytes = String.utf8Bytes(s)
+  let mut i: usize = 0
+  while i < bytes.length {
+    let r = decodeUtf8CodePoint(bytes, i)
+    if !isNumberRune(r.ch) {
+      return nan()
+    }
+    i = i + r.size
+  }
+
+  let parsedInt = tryParseInt(s)
+  if parsedInt.ok {
+    return parsedInt.value
+  }
+
+  // Cut this off first so we can ensure -0 is returned as -0.
+  let mut rest = s
+  let mut negative = false
+  if String.startsWith(rest, "-") {
+    negative = true
+    rest = String.slice(rest, 1, String.byteLength(rest) - 1)
+  } else if String.startsWith(rest, "+") {
+    rest = String.slice(rest, 1, String.byteLength(rest) - 1)
+  }
+
+  let first = decodeUtf8CodePoint(String.utf8Bytes(rest), 0).ch
+  if !isDigit(first) && first != 0x2E {
+    return nan()
+  }
+
+  let f = parseFloatString(rest)
+  if f64.isNaN(f) {
+    return nan()
+  }
+  if negative {
+    return f64.copysign(f, -1.0)
+  }
+  return f64.copysign(f, 1.0)
+}
+
+fn isStrWhiteSpace(r: i32) -> bool {
+  // This is different than stringutil.isWhiteSpaceLike.
+  // LineTerminator
+  if r == 0x0A || r == 0x0D || r == 0x2028 || r == 0x2029 {
+    return true
+  }
+  // WhiteSpace
+  if r == 0x09 || r == 0x0B || r == 0x0C || r == 0xFEFF {
+    return true
+  }
+  if r < 0 {
+    return false
+  }
+  return GeneralCategory.of(i32.toU32(r)) == GeneralCategory.Zs
+}
+
+fn trimStrWhiteSpace(s: string) -> string {
+  let bytes = String.utf8Bytes(s)
+  let mut start: usize = 0
+  while start < bytes.length {
+    let r = decodeUtf8CodePoint(bytes, start)
+    if !isStrWhiteSpace(r.ch) {
+      break
+    }
+    start = start + r.size
+  }
+  let mut end = bytes.length
+  while end > start {
+    let r = decodeLastUtf8CodePoint(bytes, end)
+    if !isStrWhiteSpace(r.ch) {
+      break
+    }
+    end = end - r.size
+  }
+  return String.slice(s, start, end - start)
+}
+
+struct ParsedInt {
+  value: Number,
+  ok: bool,
+}
+
+impl Copy for ParsedInt {}
+
+fn tryParseInt(input: string) -> ParsedInt {
+  let bytes = String.utf8Bytes(input)
+  if bytes.length > 2 {
+    let rest = String.slice(input, 2, bytes.length - 2)
+    if bytes[0] == 0x30 && (bytes[1] == 0x62 || bytes[1] == 0x42) {
+      if !isAllBinaryDigits(rest) {
+        return ParsedInt { value: nan(), ok: true }
+      }
+      return ParsedInt { value: parsePowerOfTwoRadix(rest, 1), ok: true }
+    }
+    if bytes[0] == 0x30 && (bytes[1] == 0x6F || bytes[1] == 0x4F) {
+      if !isAllOctalDigits(rest) {
+        return ParsedInt { value: nan(), ok: true }
+      }
+      return ParsedInt { value: parsePowerOfTwoRadix(rest, 3), ok: true }
+    }
+    if bytes[0] == 0x30 && (bytes[1] == 0x78 || bytes[1] == 0x58) {
+      if !isAllHexDigits(rest) {
+        return ParsedInt { value: nan(), ok: true }
+      }
+      return ParsedInt { value: parsePowerOfTwoRadix(rest, 4), ok: true }
+    }
+  }
+
+  // StringToNumber does not parse leading zeros as octal.
+  let s = trimLeadingZeros(input)
+  if !isAllDigits(s) {
+    return ParsedInt { value: 0.0, ok: false }
+  }
+  // `strconv.ParseInt` for values that fit in int64, `big.Int.Float64` otherwise; both are the
+  // correctly rounded value of the decimal digits, which `Format.f64Value` computes directly.
+  return match Format.f64Value(s) {
+    Result<f64, ParseError>.Success { value } => ParsedInt { value: value, ok: true }
+    Result<f64, ParseError>.Failure { error: _ } => ParsedInt { value: nan(), ok: true }
+  }
+}
+
+fn hexDigitValue(b: u8) -> u64 {
+  if b >= 0x30 && b <= 0x39 { return u8.toU64(b - 0x30) }
+  if b >= 0x61 && b <= 0x66 { return u8.toU64(b - 0x61 + 10) }
+  return u8.toU64(b - 0x41 + 10)
+}
+
+// Converts binary, octal, or hex digits (`bitsPerDigit` 1, 3, or 4) to the nearest f64, ties to
+// even, like `big.Int.Float64` (and exactly like `strconv.ParseInt` when the value fits in int64).
+fn parsePowerOfTwoRadix(digits: string, bitsPerDigit: u64) -> f64 {
+  let bytes = String.utf8Bytes(digits)
+  // Skip leading zero digits.
+  let mut i: usize = 0
+  while i < bytes.length && bytes[i] == 0x30 {
+    i = i + 1
+  }
+  // Collect the top 64 significant bits, the count of bits beyond them, and a sticky bit.
+  let mut top: u64 = 0
+  let mut topBits: u64 = 0
+  let mut extraBits: u64 = 0
+  let mut sticky = false
+  while i < bytes.length {
+    let d = hexDigitValue(bytes[i])
+    let mut bit = bitsPerDigit
+    while bit > 0 {
+      bit = bit - 1
+      let b = u64.shiftRight(d, bit) & 1
+      if topBits == 0 && b == 0 {
+        continue
+      }
+      if topBits < 64 {
+        top = u64.shiftLeft(top, 1) | b
+        topBits = topBits + 1
+      } else {
+        extraBits = extraBits + 1
+        if b == 1 {
+          sticky = true
+        }
+      }
+    }
+    i = i + 1
+  }
+  if topBits == 0 {
+    return 0.0
+  }
+  if topBits <= 53 {
+    return u64.toF64(top)
+  }
+  // Round the `topBits`-bit `top` (plus sticky) to 53 bits, ties to even.
+  let shift = topBits - 53
+  let mantissa = u64.shiftRight(top, shift)
+  let remainderMask = u64.shiftLeft(1, shift) - 1
+  let rem = top & remainderMask
+  let half = u64.shiftLeft(1, shift - 1)
+  let mut rounded = mantissa
+  if rem > half || (rem == half && (sticky || (mantissa & 1) == 1)) {
+    rounded = mantissa + 1
+  }
+  let scale = u64.toF64(shift + extraBits)
+  if scale > 1100.0 {
+    return inf(1)
+  }
+  return u64.toF64(rounded) * f64.pow(2.0, scale)
+}
+
+fn parseFloatString(s: string) -> f64 {
+  // <a>
+  // <a>.<b>
+  // <a>.<b>e<c>
+  // <a>e<c>
+  let bytes = String.utf8Bytes(s)
+  let length = bytes.length
+  let mut dot = length
+  let mut exp = length
+  let mut i: usize = 0
+  while i < length {
+    if bytes[i] == 0x2E && dot == length {
+      dot = i
+    }
+    i = i + 1
+  }
+  let hasDot = dot < length
+  let mut aEnd = length
+  let mut bStart = length
+  let mut bEnd = length
+  let mut cStart = length
+  if hasDot {
+    aEnd = dot
+    bStart = dot + 1
+    // Cut `rest` at the first 'e' or 'E'.
+    let mut j = bStart
+    while j < length {
+      if bytes[j] == 0x65 || bytes[j] == 0x45 {
+        exp = j
+        break
+      }
+      j = j + 1
+    }
+    bEnd = exp
+  } else {
+    let mut j: usize = 0
+    while j < length {
+      if bytes[j] == 0x65 || bytes[j] == 0x45 {
+        exp = j
+        break
+      }
+      j = j + 1
+    }
+    aEnd = exp
+  }
+  let hasExp = exp < length
+  if hasExp {
+    cStart = exp + 1
+  }
+
+  let a = String.slice(s, 0, aEnd)
+  if a == "" {
+    if hasDot && bStart == bEnd {
+      return nan()
+    }
+    if hasExp && cStart == length {
+      return nan()
+    }
+  } else {
+    if !isAllDigits(trimLeadingZeros(a)) {
+      return nan()
+    }
+  }
+
+  if hasDot && bStart < bEnd {
+    if !isAllDigits(trimTrailingZeros(String.slice(s, bStart, bEnd - bStart))) {
+      return nan()
+    }
+  }
+
+  if hasExp {
+    let mut c = String.slice(s, cStart, length - cStart)
+    if String.startsWith(c, "-") || String.startsWith(c, "+") {
+      c = String.slice(c, 1, String.byteLength(c) - 1)
+    }
+    c = trimLeadingZeros(c)
+    if !isAllDigits(c) {
+      return nan()
+    }
+  }
+
+  return stringToFloat64(s)
+}
+
+fn trimLeadingZeros(s: string) -> string {
+  let bytes = String.utf8Bytes(s)
+  if bytes.length > 0 && bytes[0] == 0x30 {
+    let mut i: usize = 0
+    while i < bytes.length && bytes[i] == 0x30 {
+      i = i + 1
+    }
+    if i == bytes.length {
+      return "0"
+    }
+    return String.slice(s, i, bytes.length - i)
+  }
+  return s
+}
+
+fn trimTrailingZeros(s: string) -> string {
+  let bytes = String.utf8Bytes(s)
+  if bytes.length > 0 && bytes[bytes.length - 1] == 0x30 {
+    let mut end = bytes.length
+    while end > 0 && bytes[end - 1] == 0x30 {
+      end = end - 1
+    }
+    if end == 0 {
+      return "0"
+    }
+    return String.slice(s, 0, end)
+  }
+  return s
+}
+
+fn stringToFloat64(s: string) -> f64 {
+  return match Format.f64Value(s) {
+    Result<f64, ParseError>.Success { value } => value
+    Result<f64, ParseError>.Failure { error: _ } => nan()
+  }
+}
+
+fn isAllDigits(s: string) -> bool {
+  let bytes = String.utf8Bytes(s)
+  let mut i: usize = 0
+  while i < bytes.length {
+    if !isDigit(u8.toI32(bytes[i])) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn isAllBinaryDigits(s: string) -> bool {
+  let bytes = String.utf8Bytes(s)
+  let mut i: usize = 0
+  while i < bytes.length {
+    if bytes[i] != 0x30 && bytes[i] != 0x31 {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn isAllOctalDigits(s: string) -> bool {
+  let bytes = String.utf8Bytes(s)
+  let mut i: usize = 0
+  while i < bytes.length {
+    if !isOctalDigit(u8.toI32(bytes[i])) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn isAllHexDigits(s: string) -> bool {
+  let bytes = String.utf8Bytes(s)
+  let mut i: usize = 0
+  while i < bytes.length {
+    if !isHexDigit(u8.toI32(bytes[i])) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn isNumberRune(r: i32) -> bool {
+  if isDigit(r) {
+    return true
+  }
+  if 0x61 <= r && r <= 0x66 {
+    return true
+  }
+  if 0x41 <= r && r <= 0x46 {
+    return true
+  }
+  // . - + x X o O
+  return r == 0x2E || r == 0x2D || r == 0x2B || r == 0x78 || r == 0x58 || r == 0x6F || r == 0x4F
+}
+
+fn numberTextIs(n: Number, expected: string) -> bool {
+  let text = toString(n)
+  return text.text() == expected
+}
+
+test effect fn numberToStringCases() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  run Testing.expect(numberTextIs(0.0, "0"), "0")
+  run Testing.expect(numberTextIs(-0.0, "0"), "-0 prints as 0")
+  run Testing.expect(numberTextIs(1.0, "1"), "1")
+  run Testing.expect(numberTextIs(-42.0, "-42"), "-42")
+  run Testing.expect(numberTextIs(0.1, "0.1"), "0.1")
+  run Testing.expect(numberTextIs(1.5, "1.5"), "1.5")
+  run Testing.expect(numberTextIs(-1.5, "-1.5"), "-1.5")
+  run Testing.expect(numberTextIs(123.456, "123.456"), "123.456")
+  run Testing.expect(numberTextIs(0.000001, "0.000001"), "1e-6 prints fixed")
+  run Testing.expect(numberTextIs(0.0000001, "1e-7"), "1e-7 prints exponential")
+  run Testing.expect(numberTextIs(1.5e-7, "1.5e-7"), "1.5e-7")
+  run Testing.expect(numberTextIs(9007199254740992.0, "9007199254740992"), "2^53")
+  run Testing.expect(numberTextIs(1e20, "100000000000000000000"), "1e20 prints fixed")
+  run Testing.expect(numberTextIs(1e21, "1e+21"), "1e21 prints exponential")
+  run Testing.expect(numberTextIs(1.5e300, "1.5e+300"), "1.5e300")
+  run Testing.expect(numberTextIs(123456789012345680000.0, "123456789012345680000"), "large fixed")
+  run Testing.expect(numberTextIs(5e-324, "5e-324"), "min subnormal")
+  run Testing.expect(numberTextIs(1.7976931348623157e308, "1.7976931348623157e+308"), "max f64")
+  run Testing.expect(numberTextIs(nan(), "NaN"), "NaN")
+  run Testing.expect(numberTextIs(inf(1), "Infinity"), "Infinity")
+  run Testing.expect(numberTextIs(inf(-1), "-Infinity"), "-Infinity")
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let owned = run numberToString(0.5) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(owned.view() == "0.5", "numberToString allocates the same text")
+}
+
+test effect fn fromStringCases() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(fromString("") == 0.0, "empty is 0")
+  run Testing.expect(fromString("  \t\n ") == 0.0, "whitespace is 0")
+  run Testing.expect(fromString("42") == 42.0, "42")
+  run Testing.expect(fromString("  42  ") == 42.0, "trims whitespace")
+  run Testing.expect(fromString("\u{3000}7\u{2028}") == 7.0, "trims Zs and line terminators")
+  run Testing.expect(fromString("007") == 7.0, "leading zeros are decimal")
+  run Testing.expect(fromString("-5") == -5.0, "-5")
+  run Testing.expect(fromString("+5") == 5.0, "+5")
+  run Testing.expect(f64.isSignNegative(fromString("-0")), "-0 keeps its sign")
+  run Testing.expect(fromString("1.5") == 1.5, "1.5")
+  run Testing.expect(fromString(".5") == 0.5, ".5")
+  run Testing.expect(fromString("5.") == 5.0, "5.")
+  run Testing.expect(fromString("1e3") == 1000.0, "1e3")
+  run Testing.expect(fromString("1E+3") == 1000.0, "1E+3")
+  run Testing.expect(fromString("2.5e-3") == 0.0025, "2.5e-3")
+  run Testing.expect(fromString("0x1F") == 31.0, "hex")
+  run Testing.expect(fromString("0B101") == 5.0, "binary")
+  run Testing.expect(fromString("0o17") == 15.0, "octal")
+  run Testing.expect(fromString("0xFFFFFFFFFFFFFFFFFF") == 4722366482869645213696.0, "big hex rounds")
+  run Testing.expect(fromString("0x20000000000001") == 9007199254740992.0, "2^53+1 ties to even")
+  run Testing.expect(fromString("0x20000000000003") == 9007199254740996.0, "2^53+3 ties to even upward")
+  run Testing.expect(fromString("123456789012345678901234567890") == 123456789012345678901234567890.0, "big decimal")
+  run Testing.expect(fromString("Infinity") == inf(1), "Infinity")
+  run Testing.expect(fromString("-Infinity") == inf(-1), "-Infinity")
+  run Testing.expect(fromString("1e400") == inf(1), "overflow is Infinity")
+  run Testing.expect(fromString("1e-400") == 0.0, "underflow is 0")
+  run Testing.expect(isNaN(fromString("abc")), "abc is NaN")
+  run Testing.expect(isNaN(fromString("1a")), "1a is NaN")
+  run Testing.expect(isNaN(fromString("0x")), "0x is NaN")
+  run Testing.expect(isNaN(fromString("0xG")), "0xG is NaN")
+  run Testing.expect(isNaN(fromString("0b102")), "0b102 is NaN")
+  run Testing.expect(isNaN(fromString("-0x10")), "-0x10 is NaN")
+  run Testing.expect(isNaN(fromString(".")), ". is NaN")
+  run Testing.expect(isNaN(fromString("1e")), "1e is NaN")
+  run Testing.expect(isNaN(fromString("1.2.3")), "1.2.3 is NaN")
+  run Testing.expect(isNaN(fromString("1_000")), "separators are not allowed")
+  run Testing.expect(isNaN(fromString("infinity")), "lowercase infinity is NaN")
+}

@@ -1,0 +1,82 @@
+//! Port of `typescript-go/internal/stringutil/identifier.go` (Phase 1 verbatim Go-style port).
+//!
+//! Go answers these with `unicode.Is` over generated `unicode.RangeTable`s. The Silk port keeps
+//! the same tables in `identifier_parts_generated.silk` and the same lookup: a binary search for the
+//! range containing the code point, then a stride check.
+
+import stringutil.identifier_parts_generated {
+  unicodeESNextIdentifierStartCount,
+  unicodeESNextIdentifierStartTable,
+  unicodeESNextIdentifierPartCount,
+  unicodeESNextIdentifierPartTable,
+}
+import silk.num.i32
+import silk.num.u8
+import silk.num.u32
+import silk.testing.testing { AssertionError, Testing }
+
+/// Reports whether `ch` may begin an ECMAScript identifier: whether it has the Unicode `ID_Start`
+/// (or `Other_ID_Start`) property. Negative values (end of text) report false.
+pub fn isUnicodeIdentifierStart(ch: i32) -> bool {
+  return rangeTableContains(unicodeESNextIdentifierStartTable(), unicodeESNextIdentifierStartCount, ch)
+}
+
+/// Reports whether `ch` may appear after the first character of an ECMAScript identifier: whether
+/// it has the Unicode `ID_Continue` (or `Other_ID_Continue`) property, which includes `ID_Start`.
+/// Negative values (end of text) report false.
+pub fn isUnicodeIdentifierPart(ch: i32) -> bool {
+  return rangeTableContains(unicodeESNextIdentifierPartTable(), unicodeESNextIdentifierPartCount, ch)
+}
+
+fn tableWord(table: &[u8], index: usize) -> u32 {
+  let at = index * 4
+  return u32.shiftLeft(u8.toU32(table[at]), 24)
+    | u32.shiftLeft(u8.toU32(table[at + 1]), 16)
+    | u32.shiftLeft(u8.toU32(table[at + 2]), 8)
+    | u8.toU32(table[at + 3])
+}
+
+/// Mirrors Go's `unicode.Is`: binary-searches `count` 12-byte `{lo, hi, stride}` entries.
+fn rangeTableContains(table: &[u8], count: usize, ch: i32) -> bool {
+  if ch < 0 {
+    return false
+  }
+  let r = i32.toU32(ch)
+  let mut lo: usize = 0
+  let mut hi: usize = count
+  while lo < hi {
+    let m = lo + (hi - lo) / 2
+    let rangeLo = tableWord(table, m * 3)
+    let rangeHi = tableWord(table, m * 3 + 1)
+    if rangeLo <= r && r <= rangeHi {
+      let stride = tableWord(table, m * 3 + 2)
+      return stride == 1 || (r - rangeLo) % stride == 0
+    }
+    if r < rangeLo {
+      hi = m
+    } else {
+      lo = m + 1
+    }
+  }
+  return false
+}
+
+test effect fn unicodeIdentifierTables() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(isUnicodeIdentifierStart(0x41), "A starts identifiers")
+  run Testing.expect(!isUnicodeIdentifierStart(0x30), "0 does not start identifiers")
+  run Testing.expect(isUnicodeIdentifierPart(0x30), "0 continues identifiers")
+  run Testing.expect(isUnicodeIdentifierStart(0xAA), "U+00AA (stride entry lo) starts identifiers")
+  run Testing.expect(isUnicodeIdentifierStart(0xB5), "U+00B5 (stride entry hi) starts identifiers")
+  run Testing.expect(!isUnicodeIdentifierStart(0xAB), "U+00AB (inside stride gap) does not")
+  run Testing.expect(isUnicodeIdentifierStart(0x3B1), "Greek alpha starts identifiers")
+  run Testing.expect(isUnicodeIdentifierStart(0x4E2D), "CJK 中 starts identifiers")
+  run Testing.expect(isUnicodeIdentifierStart(0x20000), "CJK Ext B (R32) starts identifiers")
+  run Testing.expect(!isUnicodeIdentifierStart(0x1F600), "emoji does not start identifiers")
+  run Testing.expect(!isUnicodeIdentifierStart(0x0301), "combining acute does not start identifiers")
+  run Testing.expect(isUnicodeIdentifierPart(0x0301), "combining acute continues identifiers")
+  run Testing.expect(isUnicodeIdentifierPart(0x200C), "ZWNJ continues identifiers")
+  run Testing.expect(!isUnicodeIdentifierPart(0x2028), "LS does not continue identifiers")
+  run Testing.expect(!isUnicodeIdentifierStart(-1), "EOF is not an identifier start")
+  run Testing.expect(!isUnicodeIdentifierPart(0x110000), "out of range is not an identifier part")
+}
