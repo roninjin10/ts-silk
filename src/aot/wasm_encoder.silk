@@ -1,4 +1,9 @@
 //! Phase 3 Stage 5 (Emit): From-scratch WebAssembly 1.0 binary encoder written in Silk.
+//!
+//! Covers the MVP sections the AOT compiler needs: Type, Function, Table, Memory, Global, Export,
+//! Element, Code, Data, plus the `name` custom section. Instruction coverage: control flow, direct and
+//! indirect calls, locals/globals, linear-memory load/store/grow, `i32`/`i64`/`f64` arithmetic and
+//! comparisons, and numeric conversions.
 
 import silk.collections.list { List }
 import silk.core.effect { Effect }
@@ -7,6 +12,7 @@ import silk.num.i32
 import silk.num.i64
 import silk.num.u8
 import silk.num.u32
+import silk.num.u64
 import silk.num.usize
 import silk.testing.testing { AssertionError, Testing }
 import silk.text.string { String }
@@ -16,22 +22,30 @@ pub const WASM_I32: u8 = 0x7F
 pub const WASM_I64: u8 = 0x7E
 pub const WASM_F32: u8 = 0x7D
 pub const WASM_F64: u8 = 0x7C
+pub const WASM_FUNCREF: u8 = 0x70
 pub const WASM_VOID: u8 = 0x40
 
 // WebAssembly section IDs
+pub const SEC_CUSTOM: u8 = 0x00
 pub const SEC_TYPE: u8 = 0x01
+pub const SEC_IMPORT: u8 = 0x02
 pub const SEC_FUNCTION: u8 = 0x03
+pub const SEC_TABLE: u8 = 0x04
 pub const SEC_MEMORY: u8 = 0x05
 pub const SEC_GLOBAL: u8 = 0x06
 pub const SEC_EXPORT: u8 = 0x07
+pub const SEC_START: u8 = 0x08
+pub const SEC_ELEMENT: u8 = 0x09
 pub const SEC_CODE: u8 = 0x0A
+pub const SEC_DATA: u8 = 0x0B
 
 // WebAssembly export kinds
 pub const EXPORT_FUNC: u8 = 0x00
+pub const EXPORT_TABLE: u8 = 0x01
 pub const EXPORT_MEMORY: u8 = 0x02
 pub const EXPORT_GLOBAL: u8 = 0x03
 
-// WebAssembly opcodes
+// Control flow
 pub const OP_UNREACHABLE: u8 = 0x00
 pub const OP_NOP: u8 = 0x01
 pub const OP_BLOCK: u8 = 0x02
@@ -41,39 +55,156 @@ pub const OP_ELSE: u8 = 0x05
 pub const OP_END: u8 = 0x0B
 pub const OP_BR: u8 = 0x0C
 pub const OP_BR_IF: u8 = 0x0D
+pub const OP_BR_TABLE: u8 = 0x0E
 pub const OP_RETURN: u8 = 0x0F
 pub const OP_CALL: u8 = 0x10
+pub const OP_CALL_INDIRECT: u8 = 0x11
 pub const OP_DROP: u8 = 0x1A
+pub const OP_SELECT: u8 = 0x1B
+
+// Locals and globals
 pub const OP_LOCAL_GET: u8 = 0x20
 pub const OP_LOCAL_SET: u8 = 0x21
 pub const OP_LOCAL_TEE: u8 = 0x22
 pub const OP_GLOBAL_GET: u8 = 0x23
 pub const OP_GLOBAL_SET: u8 = 0x24
+
+// Linear memory
+pub const OP_I32_LOAD: u8 = 0x28
+pub const OP_I64_LOAD: u8 = 0x29
+pub const OP_F32_LOAD: u8 = 0x2A
+pub const OP_F64_LOAD: u8 = 0x2B
+pub const OP_I32_LOAD8_S: u8 = 0x2C
+pub const OP_I32_LOAD8_U: u8 = 0x2D
+pub const OP_I32_LOAD16_S: u8 = 0x2E
+pub const OP_I32_LOAD16_U: u8 = 0x2F
+pub const OP_I64_LOAD8_S: u8 = 0x30
+pub const OP_I64_LOAD8_U: u8 = 0x31
+pub const OP_I64_LOAD16_S: u8 = 0x32
+pub const OP_I64_LOAD16_U: u8 = 0x33
+pub const OP_I64_LOAD32_S: u8 = 0x34
+pub const OP_I64_LOAD32_U: u8 = 0x35
+pub const OP_I32_STORE: u8 = 0x36
+pub const OP_I64_STORE: u8 = 0x37
+pub const OP_F32_STORE: u8 = 0x38
+pub const OP_F64_STORE: u8 = 0x39
+pub const OP_I32_STORE8: u8 = 0x3A
+pub const OP_I32_STORE16: u8 = 0x3B
+pub const OP_I64_STORE8: u8 = 0x3C
+pub const OP_I64_STORE16: u8 = 0x3D
+pub const OP_I64_STORE32: u8 = 0x3E
+pub const OP_MEMORY_SIZE: u8 = 0x3F
+pub const OP_MEMORY_GROW: u8 = 0x40
+
+// Constants
 pub const OP_I32_CONST: u8 = 0x41
 pub const OP_I64_CONST: u8 = 0x42
+pub const OP_F32_CONST: u8 = 0x43
+pub const OP_F64_CONST: u8 = 0x44
+
+// i32 comparisons
 pub const OP_I32_EQZ: u8 = 0x45
 pub const OP_I32_EQ: u8 = 0x46
 pub const OP_I32_NE: u8 = 0x47
-pub const OP_I32_ADD: u8 = 0x6A
-pub const OP_I32_SUB: u8 = 0x6B
+pub const OP_I32_LT_S: u8 = 0x48
+pub const OP_I32_LT_U: u8 = 0x49
+pub const OP_I32_GT_S: u8 = 0x4A
+pub const OP_I32_GT_U: u8 = 0x4B
+pub const OP_I32_LE_S: u8 = 0x4C
+pub const OP_I32_LE_U: u8 = 0x4D
+pub const OP_I32_GE_S: u8 = 0x4E
+pub const OP_I32_GE_U: u8 = 0x4F
+
+// i64 comparisons
 pub const OP_I64_EQZ: u8 = 0x50
 pub const OP_I64_EQ: u8 = 0x51
 pub const OP_I64_NE: u8 = 0x52
 pub const OP_I64_LT_S: u8 = 0x53
+pub const OP_I64_LT_U: u8 = 0x54
 pub const OP_I64_GT_S: u8 = 0x55
+pub const OP_I64_GT_U: u8 = 0x56
 pub const OP_I64_LE_S: u8 = 0x57
+pub const OP_I64_LE_U: u8 = 0x58
 pub const OP_I64_GE_S: u8 = 0x59
+pub const OP_I64_GE_U: u8 = 0x5A
+
+// f64 comparisons
+pub const OP_F64_EQ: u8 = 0x61
+pub const OP_F64_NE: u8 = 0x62
+pub const OP_F64_LT: u8 = 0x63
+pub const OP_F64_GT: u8 = 0x64
+pub const OP_F64_LE: u8 = 0x65
+pub const OP_F64_GE: u8 = 0x66
+
+// i32 arithmetic
+pub const OP_I32_CLZ: u8 = 0x67
+pub const OP_I32_CTZ: u8 = 0x68
+pub const OP_I32_POPCNT: u8 = 0x69
+pub const OP_I32_ADD: u8 = 0x6A
+pub const OP_I32_SUB: u8 = 0x6B
+pub const OP_I32_MUL: u8 = 0x6C
+pub const OP_I32_DIV_S: u8 = 0x6D
+pub const OP_I32_DIV_U: u8 = 0x6E
+pub const OP_I32_REM_S: u8 = 0x6F
+pub const OP_I32_REM_U: u8 = 0x70
+pub const OP_I32_AND: u8 = 0x71
+pub const OP_I32_OR: u8 = 0x72
+pub const OP_I32_XOR: u8 = 0x73
+pub const OP_I32_SHL: u8 = 0x74
+pub const OP_I32_SHR_S: u8 = 0x75
+pub const OP_I32_SHR_U: u8 = 0x76
+
+// i64 arithmetic
+pub const OP_I64_CLZ: u8 = 0x79
+pub const OP_I64_CTZ: u8 = 0x7A
+pub const OP_I64_POPCNT: u8 = 0x7B
 pub const OP_I64_ADD: u8 = 0x7C
 pub const OP_I64_SUB: u8 = 0x7D
 pub const OP_I64_MUL: u8 = 0x7E
 pub const OP_I64_DIV_S: u8 = 0x7F
+pub const OP_I64_DIV_U: u8 = 0x80
 pub const OP_I64_REM_S: u8 = 0x81
+pub const OP_I64_REM_U: u8 = 0x82
 pub const OP_I64_AND: u8 = 0x83
 pub const OP_I64_OR: u8 = 0x84
 pub const OP_I64_XOR: u8 = 0x85
+pub const OP_I64_SHL: u8 = 0x86
+pub const OP_I64_SHR_S: u8 = 0x87
+pub const OP_I64_SHR_U: u8 = 0x88
+pub const OP_I64_ROTL: u8 = 0x89
+pub const OP_I64_ROTR: u8 = 0x8A
+
+// f64 arithmetic
+pub const OP_F64_ABS: u8 = 0x99
+pub const OP_F64_NEG: u8 = 0x9A
+pub const OP_F64_CEIL: u8 = 0x9B
+pub const OP_F64_FLOOR: u8 = 0x9C
+pub const OP_F64_TRUNC: u8 = 0x9D
+pub const OP_F64_NEAREST: u8 = 0x9E
+pub const OP_F64_SQRT: u8 = 0x9F
+pub const OP_F64_ADD: u8 = 0xA0
+pub const OP_F64_SUB: u8 = 0xA1
+pub const OP_F64_MUL: u8 = 0xA2
+pub const OP_F64_DIV: u8 = 0xA3
+pub const OP_F64_MIN: u8 = 0xA4
+pub const OP_F64_MAX: u8 = 0xA5
+pub const OP_F64_COPYSIGN: u8 = 0xA6
+
+// Conversions
+pub const OP_I32_WRAP_I64: u8 = 0xA7
+pub const OP_I32_TRUNC_F64_S: u8 = 0xAA
 pub const OP_I64_EXTEND_I32_S: u8 = 0xAC
 pub const OP_I64_EXTEND_I32_U: u8 = 0xAD
-pub const OP_I32_WRAP_I64: u8 = 0xA7
+pub const OP_I64_TRUNC_F64_S: u8 = 0xB0
+pub const OP_F64_CONVERT_I32_S: u8 = 0xB7
+pub const OP_F64_CONVERT_I64_S: u8 = 0xB9
+pub const OP_I64_REINTERPRET_F64: u8 = 0xBD
+pub const OP_F64_REINTERPRET_I64: u8 = 0xBF
+
+/// Prefix byte for the saturating float-to-int conversions (`0xFC n`).
+pub const OP_PREFIX_SAT: u8 = 0xFC
+/// `i64.trunc_sat_f64_s` sub-opcode under `OP_PREFIX_SAT`.
+pub const SAT_I64_TRUNC_F64_S: u8 = 0x06
 
 /// Low-level byte buffer with LEB128 and Wasm section helpers.
 pub struct ByteBuf {
@@ -102,11 +233,7 @@ impl ByteBuf {
   pub effect fn pushSlice(self: &mut Self, slice: &[u8]) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
-    let mut i: usize = 0
-    while i < slice.length {
-      run List<u8>.append(&mut self.data, slice[i])
-      i = i + 1
-    }
+    run List<u8>.appendSlice(&mut self.data, slice)
   }
 
   /// Unsigned LEB128 encoding for `u32`.
@@ -149,6 +276,32 @@ impl ByteBuf {
     run self.pushI64(i32.toI64(value))
   }
 
+  /// Fixed-width little-endian `u32` (data segments, static metadata tables).
+  pub effect fn pushU32LE(self: &mut Self, value: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut v = value
+    let mut i: u32 = 0
+    while i < 4 {
+      run self.push(u32.toU8(v & 0xFF))
+      v = u32.shiftRight(v, 8)
+      i = i + 1
+    }
+  }
+
+  /// Fixed-width little-endian `u64` (`f64.const` immediates, 8-byte static slots).
+  pub effect fn pushU64LE(self: &mut Self, value: u64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut v = value
+    let mut i: u32 = 0
+    while i < 8 {
+      run self.push(u64.toU8(v & 0xFF))
+      v = u64.shiftRight(v, 8)
+      i = i + 1
+    }
+  }
+
   pub effect fn pushName(self: &mut Self, name: string) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
@@ -164,28 +317,109 @@ impl ByteBuf {
     run self.pushU32(usize.toU32(payload.len()))
     run self.pushSlice(payload.asSlice())
   }
+
+  // ---- Instruction helpers ----
+
+  /// One opcode followed by one unsigned LEB128 index (`call`, `local.get`, `global.set`, `br`, ...).
+  pub effect fn op1(self: &mut Self, opcode: u8, index: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(opcode)
+    run self.pushU32(index)
+  }
+
+  pub effect fn i32Const(self: &mut Self, value: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(OP_I32_CONST)
+    run self.pushI64(i32.toI64(value))
+  }
+
+  pub effect fn i64Const(self: &mut Self, value: i64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(OP_I64_CONST)
+    run self.pushI64(value)
+  }
+
+  /// `f64.const` from raw IEEE-754 bits.
+  pub effect fn f64Const(self: &mut Self, bits: u64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(OP_F64_CONST)
+    run self.pushU64LE(bits)
+  }
+
+  /// Load/store opcode with its `memarg` (`alignLog2`, byte `offset`).
+  pub effect fn memOp(self: &mut Self, opcode: u8, alignLog2: u32, offset: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(opcode)
+    run self.pushU32(alignLog2)
+    run self.pushU32(offset)
+  }
+
+  /// `memory.size` / `memory.grow` on memory 0.
+  pub effect fn memoryOp(self: &mut Self, opcode: u8) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(opcode)
+    run self.push(0x00)
+  }
+
+  /// `call_indirect (type typeIndex)` through table 0.
+  pub effect fn callIndirect(self: &mut Self, typeIndex: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(OP_CALL_INDIRECT)
+    run self.pushU32(typeIndex)
+    run self.push(0x00)
+  }
+
+  /// `i64.trunc_sat_f64_s`: float to integer without trapping on NaN or overflow.
+  pub effect fn truncSatF64ToI64(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(OP_PREFIX_SAT)
+    run self.push(SAT_I64_TRUNC_F64_S)
+  }
 }
 
-/// Wasm function type signature: `paramCount` `i64` params -> `resultType` (`WASM_I64` or `WASM_I32`).
+/// Wasm function type signature: `params` value types -> `resultType` (`WASM_VOID` for no result).
 pub struct WasmFuncType {
-  pub paramCount: u32,
+  pub params: List<u8>,
   pub resultType: u8,
 }
 
-/// Wasm global definition (`i32` or `i64`, mutable, initialized to constant).
+/// Wasm global definition. `initBits` holds the constant: a sign-extended integer for `i32`/`i64`,
+/// raw IEEE-754 bits for `f64`.
 pub struct WasmGlobalDef {
   pub valType: u8,
   pub mutable: bool,
   pub initValue: i64,
+  pub initBits: u64,
 }
 
-/// Wasm function definition (type index, extra i64 local count, raw instruction bytes).
+/// Wasm function definition (type index, extra local types, raw instruction bytes).
 pub struct WasmFuncDef {
   pub name: String,
   pub typeIndex: u32,
-  pub localI64Count: u32,
+  pub locals: List<u8>,
   pub body: ByteBuf,
   pub exported: bool,
+}
+
+/// Wasm export entry.
+pub struct WasmExport {
+  pub name: String,
+  pub kind: u8,
+  pub index: u32,
+}
+
+/// Active data segment placed at a fixed linear-memory `offset`.
+pub struct WasmDataSegment {
+  pub offset: u32,
+  pub bytes: ByteBuf,
 }
 
 /// Complete WebAssembly module builder.
@@ -193,7 +427,17 @@ pub struct WasmModule {
   pub types: List<WasmFuncType>,
   pub globals: List<WasmGlobalDef>,
   pub funcs: List<WasmFuncDef>,
+  pub exports: List<WasmExport>,
+  /// Function indices placed in table 0 starting at slot 1. Slot 0 stays null so a zeroed closure traps.
+  pub tableFuncs: List<u32>,
+  pub data: List<WasmDataSegment>,
+  /// Extra custom sections, each already prefixed with its name.
+  pub customSections: List<ByteBuf>,
   pub memoryPages: u32,
+  /// Maximum memory pages; `0` means unbounded.
+  pub memoryMaxPages: u32,
+  /// Emit the `name` custom section (function names for stack traces and disassembly).
+  pub emitNames: bool,
 }
 
 impl WasmModule {
@@ -202,27 +446,59 @@ impl WasmModule {
       types: List<WasmFuncType>.make(),
       globals: List<WasmGlobalDef>.make(),
       funcs: List<WasmFuncDef>.make(),
+      exports: List<WasmExport>.make(),
+      tableFuncs: List<u32>.make(),
+      data: List<WasmDataSegment>.make(),
+      customSections: List<ByteBuf>.make(),
       memoryPages: 1,
+      memoryMaxPages: 0,
+      emitNames: true,
     }
   }
 
-  pub effect fn addType(self: &mut Self, paramCount: u32, resultType: u8) -> u32
+  /// Interns a function type with explicit parameter value types.
+  pub effect fn addTypeSig(self: &mut Self, params: &[u8], resultType: u8) -> u32
     ! OutOfMemoryError
     ? &mut Allocator {
     let slice = List<WasmFuncType>.asSlice(&self.types)
     let mut i: usize = 0
     while i < slice.length {
-      if slice[i].paramCount == paramCount && slice[i].resultType == resultType {
-        return usize.toU32(i)
+      if slice[i].resultType == resultType {
+        let existing = List<u8>.asSlice(&slice[i].params)
+        if existing.length == params.length {
+          let mut same = true
+          let mut p: usize = 0
+          while p < params.length {
+            if existing[p] != params[p] {
+              same = false
+              break
+            }
+            p = p + 1
+          }
+          if same {
+            return usize.toU32(i)
+          }
+        }
       }
       i = i + 1
     }
     let idx = usize.toU32(slice.length)
+    let mut owned = List<u8>.make()
+    run List<u8>.appendSlice(&mut owned, params)
     run List<WasmFuncType>.append(&mut self.types, WasmFuncType {
-      paramCount: paramCount,
+      params: move owned,
       resultType: resultType,
     })
     return idx
+  }
+
+  /// Interns a function type taking `paramCount` `i64` parameters.
+  pub effect fn addType(self: &mut Self, paramCount: u32, resultType: u8) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut params = List<u8>.make()
+    run List<u8>.appendRepeated(&mut params, WASM_I64, u32.toUsize(paramCount))
+    return run self.addTypeSig(List<u8>.asSlice(&params), resultType)
   }
 
   pub effect fn addGlobal(self: &mut Self, valType: u8, mutable: bool, initValue: i64) -> u32
@@ -233,10 +509,103 @@ impl WasmModule {
       valType: valType,
       mutable: mutable,
       initValue: initValue,
+      initBits: 0,
     })
     return idx
   }
 
+  /// Adds an `f64` global initialized from raw IEEE-754 bits.
+  pub effect fn addGlobalF64(self: &mut Self, mutable: bool, bits: u64) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<WasmGlobalDef>.length(&self.globals))
+    run List<WasmGlobalDef>.append(&mut self.globals, WasmGlobalDef {
+      valType: WASM_F64,
+      mutable: mutable,
+      initValue: 0,
+      initBits: bits,
+    })
+    return idx
+  }
+
+  /// Replaces the constant initializer of an integer global once the final memory layout is known.
+  pub fn setGlobalInit(self: &mut Self, globalIdx: u32, initValue: i64) -> () {
+    let slice = List<WasmGlobalDef>.asMutSlice(&mut self.globals)
+    slice[u32.toUsize(globalIdx)].initValue = initValue
+  }
+
+  /// Adds a custom section (`name` + raw payload), emitted after the data section.
+  pub effect fn addCustomSection(self: &mut Self, name: string, payload: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut buf = ByteBuf.make()
+    run buf.pushName(name)
+    run buf.pushSlice(payload)
+    run List<ByteBuf>.append(&mut self.customSections, move buf)
+  }
+
+  pub effect fn addExport(self: &mut Self, name: string, kind: u8, index: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let owned = run String.copy(name)
+    run List<WasmExport>.append(&mut self.exports, WasmExport {
+      name: move owned,
+      kind: kind,
+      index: index,
+    })
+  }
+
+  /// Reserves a function index with its signature so calls can reference it before its body exists.
+  /// Fill the body with `setFuncBody`.
+  pub effect fn reserveFunc(self: &mut Self, name: string, params: &[u8], resultType: u8, exported: bool) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let typeIdx = run self.addTypeSig(params, resultType)
+    let funcIdx = usize.toU32(List<WasmFuncDef>.length(&self.funcs))
+    let ownedName = run String.copy(name)
+    run List<WasmFuncDef>.append(&mut self.funcs, WasmFuncDef {
+      name: move ownedName,
+      typeIndex: typeIdx,
+      locals: List<u8>.make(),
+      body: ByteBuf.make(),
+      exported: exported,
+    })
+    if exported {
+      run self.addExport(name, EXPORT_FUNC, funcIdx)
+    }
+    return funcIdx
+  }
+
+  /// Sets the extra local types and instruction bytes of a reserved function.
+  pub effect fn setFuncBody(self: &mut Self, funcIdx: u32, locals: &[u8], body: &ByteBuf) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let slice = List<WasmFuncDef>.asMutSlice(&mut self.funcs)
+    let i = u32.toUsize(funcIdx)
+    List<u8>.clear(&mut slice[i].locals)
+    run List<u8>.appendSlice(&mut slice[i].locals, locals)
+    List<u8>.clear(&mut slice[i].body.data)
+    run List<u8>.appendSlice(&mut slice[i].body.data, body.asSlice())
+  }
+
+  /// Adds a function with explicit parameter and local value types.
+  pub effect fn addFuncTyped(
+    self: &mut Self,
+    name: string,
+    params: &[u8],
+    resultType: u8,
+    locals: &[u8],
+    body: &ByteBuf,
+    exported: bool,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let funcIdx = run self.reserveFunc(name, params, resultType, exported)
+    run self.setFuncBody(funcIdx, locals, body)
+    return funcIdx
+  }
+
+  /// Adds a function taking `paramCount` `i64` parameters with `localI64Count` extra `i64` locals.
   pub effect fn addFunc(
     self: &mut Self,
     name: string,
@@ -248,17 +617,47 @@ impl WasmModule {
   ) -> u32
     ! OutOfMemoryError
     ? &mut Allocator {
-    let typeIdx = run self.addType(paramCount, resultType)
-    let funcIdx = usize.toU32(List<WasmFuncDef>.length(&self.funcs))
-    let ownedName = run String.copy(name)
-    run List<WasmFuncDef>.append(&mut self.funcs, WasmFuncDef {
-      name: move ownedName,
-      typeIndex: typeIdx,
-      localI64Count: localI64Count,
-      body: move body,
-      exported: exported,
+    let mut params = List<u8>.make()
+    run List<u8>.appendRepeated(&mut params, WASM_I64, u32.toUsize(paramCount))
+    let mut locals = List<u8>.make()
+    run List<u8>.appendRepeated(&mut locals, WASM_I64, u32.toUsize(localI64Count))
+    return run self.addFuncTyped(
+      name,
+      List<u8>.asSlice(&params),
+      resultType,
+      List<u8>.asSlice(&locals),
+      &body,
+      exported,
+    )
+  }
+
+  /// Places `funcIdx` in table 0 and returns its slot (`>= 1`) for `call_indirect`.
+  pub effect fn addTableEntry(self: &mut Self, funcIdx: u32) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let slice = List<u32>.asSlice(&self.tableFuncs)
+    let mut i: usize = 0
+    while i < slice.length {
+      if slice[i] == funcIdx {
+        return usize.toU32(i) + 1
+      }
+      i = i + 1
+    }
+    let slot = usize.toU32(slice.length) + 1
+    run List<u32>.append(&mut self.tableFuncs, funcIdx)
+    return slot
+  }
+
+  /// Adds an active data segment copied into linear memory at `offset` on instantiation.
+  pub effect fn addData(self: &mut Self, offset: u32, bytes: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut buf = ByteBuf.make()
+    run buf.pushSlice(bytes)
+    run List<WasmDataSegment>.append(&mut self.data, WasmDataSegment {
+      offset: offset,
+      bytes: move buf,
     })
-    return funcIdx
   }
 
   /// Encodes the entire module into a spec-compliant `.wasm` binary.
@@ -284,20 +683,21 @@ impl WasmModule {
       let mut i: usize = 0
       while i < types.length {
         run sec.push(0x60) // functype
-        run sec.pushU32(types[i].paramCount)
-        let mut p: u32 = 0
-        while p < types[i].paramCount {
-          run sec.push(WASM_I64)
-          p = p + 1
+        let params = List<u8>.asSlice(&types[i].params)
+        run sec.pushU32(usize.toU32(params.length))
+        run sec.pushSlice(params)
+        if types[i].resultType == WASM_VOID {
+          run sec.pushU32(0)
+        } else {
+          run sec.pushU32(1)
+          run sec.push(types[i].resultType)
         }
-        run sec.pushU32(1)
-        run sec.push(types[i].resultType)
         i = i + 1
       }
       run out.pushSection(SEC_TYPE, &sec)
     }
 
-    // 2. Function Section
+    // 3. Function Section
     let funcs = List<WasmFuncDef>.asSlice(&self.funcs)
     if funcs.length > 0 {
       let mut sec = ByteBuf.make()
@@ -310,16 +710,35 @@ impl WasmModule {
       run out.pushSection(SEC_FUNCTION, &sec)
     }
 
-    // 3. Memory Section
+    // 4. Table Section (funcref table 0; slot 0 is the null closure)
+    let tableFuncs = List<u32>.asSlice(&self.tableFuncs)
+    if tableFuncs.length > 0 {
+      let size = usize.toU32(tableFuncs.length) + 1
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(1)
+      run sec.push(WASM_FUNCREF)
+      run sec.push(0x01) // min + max
+      run sec.pushU32(size)
+      run sec.pushU32(size)
+      run out.pushSection(SEC_TABLE, &sec)
+    }
+
+    // 5. Memory Section
     if self.memoryPages > 0 {
       let mut sec = ByteBuf.make()
       run sec.pushU32(1)
-      run sec.push(0x00) // min only
-      run sec.pushU32(self.memoryPages)
+      if self.memoryMaxPages > 0 {
+        run sec.push(0x01) // min + max
+        run sec.pushU32(self.memoryPages)
+        run sec.pushU32(self.memoryMaxPages)
+      } else {
+        run sec.push(0x00) // min only
+        run sec.pushU32(self.memoryPages)
+      }
       run out.pushSection(SEC_MEMORY, &sec)
     }
 
-    // 4. Global Section
+    // 6. Global Section
     let globals = List<WasmGlobalDef>.asSlice(&self.globals)
     if globals.length > 0 {
       let mut sec = ByteBuf.make()
@@ -331,6 +750,8 @@ impl WasmModule {
         if globals[i].valType == WASM_I32 {
           run sec.push(OP_I32_CONST)
           run sec.pushI64(globals[i].initValue)
+        } else if globals[i].valType == WASM_F64 {
+          run sec.f64Const(globals[i].initBits)
         } else {
           run sec.push(OP_I64_CONST)
           run sec.pushI64(globals[i].initValue)
@@ -341,15 +762,10 @@ impl WasmModule {
       run out.pushSection(SEC_GLOBAL, &sec)
     }
 
-    // 5. Export Section
-    let mut exportCount: u32 = if self.memoryPages > 0 { 1 } else { 0 }
-    let mut ei: usize = 0
-    while ei < funcs.length {
-      if funcs[ei].exported {
-        exportCount = exportCount + 1
-      }
-      ei = ei + 1
-    }
+    // 7. Export Section
+    let exports = List<WasmExport>.asSlice(&self.exports)
+    let memExports: u32 = if self.memoryPages > 0 { 1 } else { 0 }
+    let exportCount = memExports + usize.toU32(exports.length)
     if exportCount > 0 {
       let mut sec = ByteBuf.make()
       run sec.pushU32(exportCount)
@@ -359,30 +775,60 @@ impl WasmModule {
         run sec.pushU32(0)
       }
       let mut i: usize = 0
-      while i < funcs.length {
-        if funcs[i].exported {
-          run sec.pushName(String.view(&funcs[i].name))
-          run sec.push(EXPORT_FUNC)
-          run sec.pushU32(usize.toU32(i))
-        }
+      while i < exports.length {
+        run sec.pushName(String.view(&exports[i].name))
+        run sec.push(exports[i].kind)
+        run sec.pushU32(exports[i].index)
         i = i + 1
       }
       run out.pushSection(SEC_EXPORT, &sec)
     }
 
-    // 6. Code Section
+    // 9. Element Section (one active segment filling table 0 from slot 1)
+    if tableFuncs.length > 0 {
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(1)
+      run sec.pushU32(0) // active, table 0, funcidx vector
+      run sec.i32Const(1)
+      run sec.push(OP_END)
+      run sec.pushU32(usize.toU32(tableFuncs.length))
+      let mut i: usize = 0
+      while i < tableFuncs.length {
+        run sec.pushU32(tableFuncs[i])
+        i = i + 1
+      }
+      run out.pushSection(SEC_ELEMENT, &sec)
+    }
+
+    // 10. Code Section
     if funcs.length > 0 {
       let mut sec = ByteBuf.make()
       run sec.pushU32(usize.toU32(funcs.length))
       let mut i: usize = 0
       while i < funcs.length {
         let mut fnBuf = ByteBuf.make()
-        if funcs[i].localI64Count > 0 {
-          run fnBuf.pushU32(1) // 1 local decl group
-          run fnBuf.pushU32(funcs[i].localI64Count)
-          run fnBuf.push(WASM_I64)
-        } else {
-          run fnBuf.pushU32(0)
+        // Run-length encode consecutive locals of the same type into declaration groups.
+        let locals = List<u8>.asSlice(&funcs[i].locals)
+        let mut groups: u32 = 0
+        let mut g: usize = 0
+        while g < locals.length {
+          let mut e = g + 1
+          while e < locals.length && locals[e] == locals[g] {
+            e = e + 1
+          }
+          groups = groups + 1
+          g = e
+        }
+        run fnBuf.pushU32(groups)
+        g = 0
+        while g < locals.length {
+          let mut e = g + 1
+          while e < locals.length && locals[e] == locals[g] {
+            e = e + 1
+          }
+          run fnBuf.pushU32(usize.toU32(e - g))
+          run fnBuf.push(locals[g])
+          g = e
         }
         run fnBuf.pushSlice(funcs[i].body.asSlice())
         run fnBuf.push(OP_END)
@@ -393,8 +839,73 @@ impl WasmModule {
       run out.pushSection(SEC_CODE, &sec)
     }
 
+    // 11. Data Section (active segments in memory 0)
+    let data = List<WasmDataSegment>.asSlice(&self.data)
+    if data.length > 0 && self.memoryPages > 0 {
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(usize.toU32(data.length))
+      let mut i: usize = 0
+      while i < data.length {
+        run sec.pushU32(0) // active, memory 0
+        run sec.i32Const(u32.wrappingToI32(data[i].offset))
+        run sec.push(OP_END)
+        run sec.pushU32(usize.toU32(data[i].bytes.len()))
+        run sec.pushSlice(data[i].bytes.asSlice())
+        i = i + 1
+      }
+      run out.pushSection(SEC_DATA, &sec)
+    }
+
+    // Custom `name` section: function names (subsection 1)
+    if self.emitNames && funcs.length > 0 {
+      let mut sub = ByteBuf.make()
+      run sub.pushU32(usize.toU32(funcs.length))
+      let mut i: usize = 0
+      while i < funcs.length {
+        run sub.pushU32(usize.toU32(i))
+        run sub.pushName(String.view(&funcs[i].name))
+        i = i + 1
+      }
+      let mut sec = ByteBuf.make()
+      run sec.pushName("name")
+      run sec.pushSection(0x01, &sub)
+      run out.pushSection(SEC_CUSTOM, &sec)
+    }
+
+    let customs = List<ByteBuf>.asSlice(&self.customSections)
+    let mut c: usize = 0
+    while c < customs.length {
+      run out.pushSection(SEC_CUSTOM, &customs[c])
+      c = c + 1
+    }
+
     return move out
   }
+}
+
+/// Returns the offset of the first section with `sectionId` in an encoded module, or `-1`.
+pub fn findSection(wasm: &[u8], sectionId: u8) -> i64 {
+  let mut pos: usize = 8
+  while pos < wasm.length {
+    let id = wasm[pos]
+    let mut size: u32 = 0
+    let mut shift: u32 = 0
+    let mut p = pos + 1
+    while p < wasm.length {
+      let b = u8.toU32(wasm[p])
+      size = size | u32.shiftLeft(b & 0x7F, shift)
+      shift = shift + 7
+      p = p + 1
+      if (b & 0x80) == 0 {
+        break
+      }
+    }
+    if id == sectionId {
+      return usize.toI64(pos)
+    }
+    pos = p + u32.toUsize(size)
+  }
+  return -1
 }
 
 test effect fn encodeValidMinimalWasmModule() -> ()
@@ -415,4 +926,99 @@ test effect fn encodeValidMinimalWasmModule() -> ()
   run Testing.expect(slice.length > 20, "non-empty wasm binary")
   run Testing.expect(slice[0] == 0x00 && slice[1] == 0x61 && slice[2] == 0x73 && slice[3] == 0x6D, "valid \\0asm magic")
   run Testing.expect(slice[4] == 0x01 && slice[5] == 0x00 && slice[6] == 0x00 && slice[7] == 0x00, "valid wasm v1")
+}
+
+effect fn buildFullFeatureModule() -> ByteBuf
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut module = WasmModule.make()
+  // (func $half (param f64) (result f64) local.get 0 f64.const 0.5 f64.mul)
+  let mut half = ByteBuf.make()
+  run half.op1(OP_LOCAL_GET, 0)
+  run half.f64Const(0x3FE0000000000000)
+  run half.push(OP_F64_MUL)
+  let halfParams: [u8; 1] = [WASM_F64]
+  let noLocals: [u8; 0] = []
+  let halfIdx = run module.addFuncTyped("half", &halfParams, WASM_F64, &noLocals, &half, true)
+
+  // (func $poke (param i32 i64) i32.store/i64.store/i64.load + memory.grow + call_indirect)
+  let mut poke = ByteBuf.make()
+  run poke.op1(OP_LOCAL_GET, 0)
+  run poke.op1(OP_LOCAL_GET, 1)
+  run poke.memOp(OP_I64_STORE, 3, 8)
+  run poke.op1(OP_LOCAL_GET, 0)
+  run poke.i32Const(7)
+  run poke.memOp(OP_I32_STORE, 2, 0)
+  run poke.i32Const(1)
+  run poke.memoryOp(OP_MEMORY_GROW)
+  run poke.push(OP_DROP)
+  run poke.f64Const(0x4000000000000000)
+  run poke.i32Const(1)
+  let halfType = run module.addTypeSig(&halfParams, WASM_F64)
+  run poke.callIndirect(halfType)
+  run poke.push(OP_DROP)
+  run poke.op1(OP_LOCAL_GET, 0)
+  run poke.memOp(OP_I64_LOAD, 3, 8)
+  let pokeParams: [u8; 2] = [WASM_I32, WASM_I64]
+  let pokeLocals: [u8; 3] = [WASM_I64, WASM_I64, WASM_F64]
+  drop run module.addFuncTyped("poke", &pokeParams, WASM_I64, &pokeLocals, &poke, true)
+
+  drop run module.addTableEntry(halfIdx)
+  drop run module.addGlobalF64(true, 0x3FF8000000000000)
+  run module.addData(16, String.utf8Bytes("NotFound"))
+  return run module.encode()
+}
+
+test effect fn encodeMemoryDataTableAndF64Sections() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let bytes = run buildFullFeatureModule() |> Effect.provideMut<Allocator>(&mut allocator)
+  let wasm = bytes.asSlice()
+  let typePos = findSection(wasm, SEC_TYPE)
+  let tablePos = findSection(wasm, SEC_TABLE)
+  let memPos = findSection(wasm, SEC_MEMORY)
+  let elemPos = findSection(wasm, SEC_ELEMENT)
+  let codePos = findSection(wasm, SEC_CODE)
+  let dataPos = findSection(wasm, SEC_DATA)
+  run Testing.expect(typePos == 8, "type section first")
+  run Testing.expect(tablePos > typePos && memPos > tablePos, "table before memory")
+  run Testing.expect(elemPos > memPos && codePos > elemPos, "element before code")
+  run Testing.expect(dataPos > codePos, "data section after code")
+  run Testing.expect(findSection(wasm, SEC_CUSTOM) > dataPos, "name section last")
+
+  // Data section payload: count=1, flag=0, i32.const 16, end, len=8, "NotFound"
+  let d = i64.toUsize(dataPos)
+  run Testing.expect(wasm[d] == SEC_DATA && wasm[d + 2] == 0x01 && wasm[d + 3] == 0x00, "one active data segment")
+  run Testing.expect(wasm[d + 4] == OP_I32_CONST && wasm[d + 5] == 16 && wasm[d + 6] == OP_END, "data offset 16")
+  run Testing.expect(wasm[d + 7] == 8 && wasm[d + 8] == 0x4E && wasm[d + 15] == 0x64, "data bytes NotFound")
+
+  // Table section: one funcref table with min=max=2 (null slot + 1 entry)
+  let t = i64.toUsize(tablePos)
+  run Testing.expect(wasm[t + 2] == 0x01 && wasm[t + 3] == WASM_FUNCREF && wasm[t + 5] == 2 && wasm[t + 6] == 2, "funcref table of 2")
+
+  // Mixed local groups in `poke`: 2 groups (2 x i64, 1 x f64)
+  let mut sawGroups = false
+  let mut i: usize = i64.toUsize(codePos)
+  while i + 4 < wasm.length {
+    if wasm[i] == 0x02 && wasm[i + 1] == 0x02 && wasm[i + 2] == WASM_I64 && wasm[i + 3] == 0x01 && wasm[i + 4] == WASM_F64 {
+      sawGroups = true
+    }
+    i = i + 1
+  }
+  run Testing.expect(sawGroups, "run-length encoded typed local groups")
+}
+
+test effect fn encodeLeb128AndFixedWidth() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut buf = ByteBuf.make()
+  run buf.pushU32(624485) |> Effect.provideMut<Allocator>(&mut allocator)
+  run buf.pushI64(-123456) |> Effect.provideMut<Allocator>(&mut allocator)
+  run buf.pushU32LE(0x11223344) |> Effect.provideMut<Allocator>(&mut allocator)
+  run buf.f64Const(0x3FF0000000000000) |> Effect.provideMut<Allocator>(&mut allocator)
+  let b = buf.asSlice()
+  run Testing.expect(b[0] == 0xE5 && b[1] == 0x8E && b[2] == 0x26, "uleb128 624485")
+  run Testing.expect(b[3] == 0xC0 && b[4] == 0xBB && b[5] == 0x78, "sleb128 -123456")
+  run Testing.expect(b[6] == 0x44 && b[9] == 0x11, "u32 little endian")
+  run Testing.expect(b[10] == OP_F64_CONST && b[11] == 0x00 && b[17] == 0xF0 && b[18] == 0x3F, "f64.const 1.0")
 }
