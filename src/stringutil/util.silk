@@ -1,90 +1,648 @@
 //! Port of `typescript-go/internal/stringutil/util.go` (Phase 1 verbatim Go-style port).
+//!
+//! Go's `rune` is `i32` here, and `-1` still means "no character" (end of text). Go strings may hold
+//! any bytes, but a Silk `string` is always valid UTF-8, so the JavaScript-string helpers that need
+//! WTF-8 (lone surrogates stored as CESU-8 sentinels) read and write `&[u8]` / `List<u8>` instead.
+//!
+//! Not ported: `LowerFirstChar` (needs Unicode simple case mapping, which `silk.text` lacks) and the
+//! `js_case.go` / `js_case_generated.go` case tables; nothing in the scanner uses them.
 
+import stringutil.identifier { isUnicodeIdentifierStart, isUnicodeIdentifierPart }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.usize
 import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String, InvalidUtf8 }
 
-/// Returns true if `ch` is ECMAScript whitespace or line break.
-pub fn isWhiteSpaceLike(ch: u32) -> bool {
+/// The Unicode replacement character Go's `utf8.RuneError` decodes invalid UTF-8 to.
+pub const RuneError: i32 = 0xFFFD
+
+/// Values below `RuneSelf` are a single UTF-8 byte (Go's `utf8.RuneSelf`).
+pub const RuneSelf: i32 = 0x80
+
+/// Boundary between the high and low halves of the UTF-16 surrogate range.
+pub const SurrogateLowStart: i32 = 0xDC00
+
+const surrogateUTF8Lead: u8 = 0xED
+const surrogateUTF8LeadBits: i32 = 0xD000
+const utf8ContMarker: u8 = 0x80
+const utf8ContMax: u8 = 0xBF
+const utf8ContMask: i32 = 0x3F
+const surrogateUTF8Byte1Min: u8 = 0xA0
+const surrogateUTF8Byte1Max: u8 = 0xBF
+
+/// A decoded code point and the number of bytes it used (Go's `(rune, int)` decode result).
+pub struct CodePointAndSize {
+  /// The decoded code point, or `RuneError` for invalid input.
+  pub ch: i32,
+  /// The number of bytes consumed: 0 at end of input, 1 for invalid input.
+  pub size: usize,
+}
+
+impl Copy for CodePointAndSize {}
+
+/// Reports whether `ch` is ECMAScript whitespace or a line terminator.
+pub fn isWhiteSpaceLike(ch: i32) -> bool {
   return isWhiteSpaceSingleLine(ch) || isLineBreak(ch)
 }
 
-/// Returns true if `ch` is ECMAScript single-line whitespace.
-pub fn isWhiteSpaceSingleLine(ch: u32) -> bool {
-  if ch == 0x20 || ch == 0x09 || ch == 0x0B || ch == 0x0C || ch == 0x0085 || ch == 0x00A0 {
-    return true
-  }
-  if ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200B) || ch == 0x202F || ch == 0x205F || ch == 0x3000 || ch == 0xFEFF {
-    return true
-  }
-  return false
+/// Reports whether `ch` is ECMAScript single-line whitespace. Next line (U+0085) is in `Zs` and
+/// counts as whitespace, not as a line break.
+pub fn isWhiteSpaceSingleLine(ch: i32) -> bool {
+  return ch == 0x20 // space
+    || ch == 0x09 // tab
+    || ch == 0x0B // verticalTab
+    || ch == 0x0C // formFeed
+    || ch == 0x0085 // nextLine
+    || ch == 0x00A0 // nonBreakingSpace
+    || ch == 0x1680 // ogham
+    || (ch >= 0x2000 && ch <= 0x200B) // enQuad .. zeroWidthSpace
+    || ch == 0x202F // narrowNoBreakSpace
+    || ch == 0x205F // mathematicalSpace
+    || ch == 0x3000 // ideographicSpace
+    || ch == 0xFEFF // byteOrderMark
 }
 
-/// Returns true if `ch` is an ECMAScript line terminator (LF, CR, LS, PS).
-pub fn isLineBreak(ch: u32) -> bool {
+/// Reports whether `ch` is an ECMAScript line terminator: LF, CR, LS (U+2028), or PS (U+2029).
+pub fn isLineBreak(ch: i32) -> bool {
   return ch == 0x0A || ch == 0x0D || ch == 0x2028 || ch == 0x2029
 }
 
-/// Returns true if `ch` is an ASCII decimal digit (`0`-`9`).
-pub fn isDigit(ch: u32) -> bool {
+/// Reports whether `ch` is an ASCII decimal digit.
+pub fn isDigit(ch: i32) -> bool {
   return ch >= 0x30 && ch <= 0x39
 }
 
-/// Returns true if `ch` is an ASCII octal digit (`0`-`7`).
-pub fn isOctalDigit(ch: u32) -> bool {
+/// Reports whether `ch` is an ASCII octal digit.
+pub fn isOctalDigit(ch: i32) -> bool {
   return ch >= 0x30 && ch <= 0x37
 }
 
-/// Returns true if `ch` is an ASCII hexadecimal digit (`0`-`9`, `A`-`F`, `a`-`f`).
-pub fn isHexDigit(ch: u32) -> bool {
-  return (ch >= 0x30 && ch <= 0x39)
-    || (ch >= 0x41 && ch <= 0x46)
-    || (ch >= 0x61 && ch <= 0x66)
+/// Reports whether `ch` is an ASCII hexadecimal digit of either case.
+pub fn isHexDigit(ch: i32) -> bool {
+  return (ch >= 0x30 && ch <= 0x39) || (ch >= 0x41 && ch <= 0x46) || (ch >= 0x61 && ch <= 0x66)
 }
 
-/// Returns true if `ch` is an ASCII letter (`A`-`Z`, `a`-`z`).
-pub fn isASCIILetter(ch: u32) -> bool {
+/// Reports whether `ch` is an ASCII letter.
+pub fn isASCIILetter(ch: i32) -> bool {
   return (ch >= 0x41 && ch <= 0x5A) || (ch >= 0x61 && ch <= 0x7A)
 }
 
-/// Returns true if `ch` is a valid ASCII identifier start (`A`-`Z`, `a`-`z`, `_`, `$`).
-pub fn isASCIIIdentifierStart(ch: u32) -> bool {
-  return isASCIILetter(ch) || ch == 0x5F || ch == 0x24
+/// Reports whether `ch` may begin an ECMAScript identifier (Go's `scanner.IsIdentifierStart`).
+pub fn isIdentifierStart(ch: i32) -> bool {
+  return isASCIILetter(ch) || ch == 0x5F || ch == 0x24 || (ch >= RuneSelf && isUnicodeIdentifierStart(ch))
 }
 
-/// Returns true if `ch` is a valid ASCII identifier part (`A`-`Z`, `a`-`z`, `0`-`9`, `_`, `$`).
-pub fn isASCIIIdentifierPart(ch: u32) -> bool {
+/// Reports whether `ch` may continue an ECMAScript identifier (Go's `scanner.IsIdentifierPart`).
+pub fn isIdentifierPart(ch: i32) -> bool {
   return isASCIILetter(ch) || isDigit(ch) || ch == 0x5F || ch == 0x24
+    || (ch >= RuneSelf && isUnicodeIdentifierPart(ch))
 }
 
-/// Returns true if `ch` is a valid identifier start (ASCII fast path + non-ASCII >= 0x80 placeholder for Unicode table).
-pub fn isIdentifierStart(ch: u32) -> bool {
-  if ch < 0x80 {
-    return isASCIIIdentifierStart(ch)
+/// Decodes the first UTF-8 code point of `bytes[pos..]`, exactly like Go's
+/// `utf8.DecodeRuneInString`: `(RuneError, 0)` at end of input and `(RuneError, 1)` for invalid,
+/// overlong, or surrogate encodings.
+pub fn decodeUtf8CodePoint(bytes: &[u8], pos: usize) -> CodePointAndSize {
+  if pos >= bytes.length {
+    return CodePointAndSize { ch: RuneError, size: 0 }
   }
-  return !isWhiteSpaceLike(ch)
+  let b0 = u8.toI32(bytes[pos])
+  if b0 < 0x80 {
+    return CodePointAndSize { ch: b0, size: 1 }
+  }
+  let invalid = CodePointAndSize { ch: RuneError, size: 1 }
+  let remaining = bytes.length - pos
+  if b0 >= 0xC2 && b0 <= 0xDF {
+    if remaining < 2 { return invalid }
+    let b1 = u8.toI32(bytes[pos + 1])
+    if b1 < 0x80 || b1 > 0xBF { return invalid }
+    return CodePointAndSize { ch: i32.shiftLeft(b0 & 0x1F, 6) | (b1 & 0x3F), size: 2 }
+  }
+  if b0 >= 0xE0 && b0 <= 0xEF {
+    if remaining < 3 { return invalid }
+    let b1 = u8.toI32(bytes[pos + 1])
+    let b2 = u8.toI32(bytes[pos + 2])
+    let mut lo1 = 0x80
+    let mut hi1 = 0xBF
+    if b0 == 0xE0 { lo1 = 0xA0 }
+    if b0 == 0xED { hi1 = 0x9F }
+    if b1 < lo1 || b1 > hi1 || b2 < 0x80 || b2 > 0xBF { return invalid }
+    return CodePointAndSize { ch: i32.shiftLeft(b0 & 0x0F, 12) | i32.shiftLeft(b1 & 0x3F, 6) | (b2 & 0x3F), size: 3 }
+  }
+  if b0 >= 0xF0 && b0 <= 0xF4 {
+    if remaining < 4 { return invalid }
+    let b1 = u8.toI32(bytes[pos + 1])
+    let b2 = u8.toI32(bytes[pos + 2])
+    let b3 = u8.toI32(bytes[pos + 3])
+    let mut lo1 = 0x80
+    let mut hi1 = 0xBF
+    if b0 == 0xF0 { lo1 = 0x90 }
+    if b0 == 0xF4 { hi1 = 0x8F }
+    if b1 < lo1 || b1 > hi1 || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF { return invalid }
+    return CodePointAndSize {
+      ch: i32.shiftLeft(b0 & 0x07, 18) | i32.shiftLeft(b1 & 0x3F, 12) | i32.shiftLeft(b2 & 0x3F, 6) | (b3 & 0x3F),
+      size: 4,
+    }
+  }
+  return invalid
 }
 
-/// Returns true if `ch` is a valid identifier part (ASCII fast path + non-ASCII >= 0x80 placeholder for Unicode table).
-pub fn isIdentifierPart(ch: u32) -> bool {
-  if ch < 0x80 {
-    return isASCIIIdentifierPart(ch)
+/// Decodes the last UTF-8 code point of `bytes[..end]`, like Go's `utf8.DecodeLastRuneInString`.
+pub fn decodeLastUtf8CodePoint(bytes: &[u8], end: usize) -> CodePointAndSize {
+  if end == 0 {
+    return CodePointAndSize { ch: RuneError, size: 0 }
   }
-  return ch == 0x200C || ch == 0x200D || !isWhiteSpaceLike(ch)
+  if u8.toI32(bytes[end - 1]) < 0x80 {
+    return CodePointAndSize { ch: u8.toI32(bytes[end - 1]), size: 1 }
+  }
+  // Back up over at most three continuation bytes to the lead byte.
+  let mut start = end - 1
+  let mut steps = 0
+  while start > 0 && steps < 3 && (u8.toI32(bytes[start]) & 0xC0) == 0x80 {
+    start = start - 1
+    steps = steps + 1
+  }
+  let decoded = decodeUtf8CodePoint(bytes, start)
+  if start + decoded.size != end {
+    return CodePointAndSize { ch: RuneError, size: 1 }
+  }
+  return decoded
+}
+
+/// Returns the number of bytes `ch` needs in UTF-8 (WTF-8 for surrogates), or 0 when negative.
+pub fn utf8Length(ch: i32) -> usize {
+  if ch < 0 { return 0 }
+  if ch < 0x80 { return 1 }
+  if ch < 0x800 { return 2 }
+  if ch < 0x10000 { return 3 }
+  return 4
+}
+
+/// Splits `text` at LF, CR, and CRLF. A trailing empty line is not returned.
+pub effect fn splitLines<'a>(text: string<'a>) -> List<string<'a>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let bytes = String.utf8Bytes(text)
+  let mut lines = List<string<'a>>.make()
+  let mut start: usize = 0
+  let mut pos: usize = 0
+  while pos < bytes.length {
+    let b = bytes[pos]
+    if b == 0x0D {
+      if pos + 1 < bytes.length && bytes[pos + 1] == 0x0A {
+        run lines.append(String.slice(text, start, pos - start))
+        pos = pos + 2
+        start = pos
+        continue
+      }
+    }
+    if b == 0x0D || b == 0x0A {
+      run lines.append(String.slice(text, start, pos - start))
+      pos = pos + 1
+      start = pos
+      continue
+    }
+    pos = pos + 1
+  }
+  if start < bytes.length {
+    run lines.append(String.slice(text, start, bytes.length - start))
+  }
+  return move lines
+}
+
+/// Returns the smallest leading-whitespace width, in bytes, of the non-empty `lines`.
+pub fn guessIndentation(lines: &List<string>) -> usize {
+  let maxSmiX86: usize = 0x3fffffff
+  let mut indentation = maxSmiX86
+  let mut index: usize = 0
+  while index < lines.length() {
+    let bytes = String.utf8Bytes(lines.get(index))
+    index = index + 1
+    if bytes.length == 0 {
+      continue
+    }
+    let mut i: usize = 0
+    while i < bytes.length && i < indentation {
+      let decoded = decodeUtf8CodePoint(bytes, i)
+      if !isWhiteSpaceLike(decoded.ch) {
+        break
+      }
+      i = i + decoded.size
+    }
+    if i < indentation {
+      indentation = i
+    }
+    if indentation == 0 {
+      return 0
+    }
+  }
+  if indentation == maxSmiX86 {
+    return 0
+  }
+  return indentation
+}
+
+fn shouldEscapeForEncodeURI(b: u8) -> bool {
+  if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) {
+    return false
+  }
+  // ; / ? : @ & = + $ , # - _ . ! ~ * ' ( )
+  return !(b == 0x3B || b == 0x2F || b == 0x3F || b == 0x3A || b == 0x40 || b == 0x26 || b == 0x3D
+    || b == 0x2B || b == 0x24 || b == 0x2C || b == 0x23 || b == 0x2D || b == 0x5F || b == 0x2E
+    || b == 0x21 || b == 0x7E || b == 0x2A || b == 0x27 || b == 0x28 || b == 0x29)
+}
+
+/// Percent-encodes `s` like ECMAScript `encodeURI`.
+pub effect fn encodeURI(s: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let upperhex = String.utf8Bytes("0123456789ABCDEF")
+  let bytes = String.utf8Bytes(s)
+  let mut out = List<u8>.make()
+  let mut i: usize = 0
+  while i < bytes.length {
+    let b = bytes[i]
+    i = i + 1
+    if !shouldEscapeForEncodeURI(b) {
+      run out.append(b)
+      continue
+    }
+    run out.append(0x25)
+    run out.append(upperhex[u8.toUsize(u8.shiftRight(b, 4))])
+    run out.append(upperhex[u8.toUsize(b & 0x0F)])
+  }
+  return run stringFromAsciiBytes(&out)
+}
+
+effect fn stringFromAsciiBytes(bytes: &List<u8>) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut result = String.make()
+  match run String.copyUtf8(bytes.asSlice()) {
+    Result<String, InvalidUtf8>.Success { value } => { result = move value }
+    Result<String, InvalidUtf8>.Failure { error: _ } => {}
+  }
+  return move result
+}
+
+/// Returns the length of a leading UTF-16 BE, UTF-16 LE, or UTF-8 byte order mark in `bytes`.
+pub fn getByteOrderMarkLength(bytes: &[u8]) -> usize {
+  if bytes.length >= 1 {
+    let ch0 = bytes[0]
+    if ch0 == 0xFE {
+      if bytes.length >= 2 && bytes[1] == 0xFF { return 2 }
+      return 0
+    }
+    if ch0 == 0xFF {
+      if bytes.length >= 2 && bytes[1] == 0xFE { return 2 }
+      return 0
+    }
+    if ch0 == 0xEF {
+      if bytes.length >= 3 && bytes[1] == 0xBB && bytes[2] == 0xBF { return 3 }
+      return 0
+    }
+  }
+  return 0
+}
+
+/// Returns `text` without a leading byte order mark.
+pub fn removeByteOrderMark<'a>(text: string<'a>) -> string<'a> {
+  let length = getByteOrderMarkLength(String.utf8Bytes(text))
+  if length > 0 {
+    return String.slice(text, length, String.byteLength(text) - length)
+  }
+  return text
+}
+
+/// Returns `text` with a UTF-8 byte order mark prepended unless it already starts with one.
+pub effect fn addUTF8ByteOrderMark(text: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = String.make()
+  if getByteOrderMarkLength(String.utf8Bytes(text)) == 0 {
+    run out.append("\u{FEFF}")
+  }
+  run out.append(text)
+  return move out
+}
+
+/// Removes matching surrounding `'`, `"`, or backtick quotes from `name`.
+pub fn stripQuotes<'a>(name: string<'a>) -> string<'a> {
+  let bytes = String.utf8Bytes(name)
+  if bytes.length < 2 {
+    return name
+  }
+  let first = decodeUtf8CodePoint(bytes, 0).ch
+  let last = decodeLastUtf8CodePoint(bytes, bytes.length).ch
+  if first == last && (first == 0x27 || first == 0x22 || first == 0x60) {
+    return String.slice(name, 1, bytes.length - 2)
+  }
+  return name
+}
+
+/// Strips quotes from `str`, then replaces every backslash-something pair with the something,
+/// like Strada's `str.replace(/\\./g, s => s.substring(1))`.
+pub effect fn unquoteString(str: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let inner = stripQuotes(str)
+  let bytes = String.utf8Bytes(inner)
+  let mut out = String.make()
+  let mut start: usize = 0
+  let mut pos: usize = 0
+  while pos < bytes.length {
+    // Go's regexp `.` matches any code point except `\n`.
+    if bytes[pos] == 0x5C && pos + 1 < bytes.length && bytes[pos + 1] != 0x0A {
+      run out.append(String.slice(inner, start, pos - start))
+      let next = decodeUtf8CodePoint(bytes, pos + 1)
+      run out.append(String.slice(inner, pos + 1, next.size))
+      pos = pos + 1 + next.size
+      start = pos
+      continue
+    }
+    pos = pos + 1
+  }
+  run out.append(String.slice(inner, start, bytes.length - start))
+  return move out
+}
+
+/// Returns the prefix of `str` holding at most `maxLength` code points.
+pub fn truncateByRunes<'a>(str: string<'a>, maxLength: usize) -> string<'a> {
+  let bytes = String.utf8Bytes(str)
+  if bytes.length < maxLength {
+    return str
+  }
+  if maxLength == 0 {
+    return ""
+  }
+  let mut runeCount: usize = 0
+  let mut i: usize = 0
+  while i < bytes.length {
+    runeCount = runeCount + 1
+    if runeCount > maxLength {
+      return String.slice(str, 0, i)
+    }
+    i = i + decodeUtf8CodePoint(bytes, i).size
+  }
+  return str
+}
+
+/// Reports whether `ch` is a UTF-16 high (leading) surrogate.
+pub fn isHighSurrogate(ch: i32) -> bool {
+  return ch >= 0xD800 && ch < SurrogateLowStart
+}
+
+/// Reports whether `ch` is a UTF-16 low (trailing) surrogate.
+pub fn isLowSurrogate(ch: i32) -> bool {
+  return ch >= SurrogateLowStart && ch <= 0xDFFF
+}
+
+/// Reports whether `ch` is in the UTF-16 surrogate range U+D800..U+DFFF.
+pub fn isSurrogate(ch: i32) -> bool {
+  return ch >= 0xD800 && ch <= 0xDFFF
+}
+
+/// Combines a surrogate pair into its supplementary code point (Go's `utf16.DecodeRune`); returns
+/// `RuneError` when `high`/`low` are not a valid pair.
+pub fn surrogatePairToCodePoint(high: i32, low: i32) -> i32 {
+  if isHighSurrogate(high) && isLowSurrogate(low) {
+    return (i32.shiftLeft(high - 0xD800, 10) | (low - 0xDC00)) + 0x10000
+  }
+  return RuneError
+}
+
+/// The two UTF-16 code units of a code point (Go's `utf16.EncodeRune` result).
+pub struct SurrogatePair {
+  pub high: i32,
+  pub low: i32,
+}
+
+impl Copy for SurrogatePair {}
+
+/// Splits a supplementary code point into UTF-16 surrogates (Go's `utf16.EncodeRune`); returns
+/// `RuneError` twice when `ch` is not in U+10000..U+10FFFF.
+pub fn codePointToSurrogatePair(ch: i32) -> SurrogatePair {
+  if ch < 0x10000 || ch > 0x10FFFF {
+    return SurrogatePair { high: RuneError, low: RuneError }
+  }
+  let r = ch - 0x10000
+  return SurrogatePair { high: 0xD800 + (i32.shiftRight(r, 10) & 0x3FF), low: 0xDC00 + (r & 0x3FF) }
+}
+
+/// Writes `ch` into `out` at `at` as WTF-8 and returns the byte count. A lone surrogate becomes the
+/// 3-byte CESU-8 sentinel; a negative or out-of-range value becomes U+FFFD (like Go's `string(r)`).
+pub fn encodeJSStringRuneInto(ch: i32, out: &mut [u8], at: usize) -> usize {
+  let mut c = ch
+  if c < 0 || c > 0x10FFFF {
+    c = RuneError
+  }
+  if c < 0x80 {
+    out[at] = i32.toU8(c)
+    return 1
+  }
+  if c < 0x800 {
+    out[at] = i32.toU8(0xC0 | i32.shiftRight(c, 6))
+    out[at + 1] = i32.toU8(0x80 | (c & 0x3F))
+    return 2
+  }
+  if c < 0x10000 {
+    out[at] = i32.toU8(0xE0 | i32.shiftRight(c, 12))
+    out[at + 1] = i32.toU8(0x80 | (i32.shiftRight(c, 6) & 0x3F))
+    out[at + 2] = i32.toU8(0x80 | (c & 0x3F))
+    return 3
+  }
+  out[at] = i32.toU8(0xF0 | i32.shiftRight(c, 18))
+  out[at + 1] = i32.toU8(0x80 | (i32.shiftRight(c, 12) & 0x3F))
+  out[at + 2] = i32.toU8(0x80 | (i32.shiftRight(c, 6) & 0x3F))
+  out[at + 3] = i32.toU8(0x80 | (c & 0x3F))
+  return 4
+}
+
+/// Appends `ch` to `out` as WTF-8 (Go's `EncodeJSStringRune`).
+pub effect fn encodeJSStringRune(ch: i32, out: &mut List<u8>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut buf: [u8; 4] = [0; 4]
+  let n = encodeJSStringRuneInto(ch, &mut buf, 0)
+  run out.appendBytes(Slice.view<u8>(&buf, 0, n))
+}
+
+/// Decodes one WTF-8 code point from `bytes[pos..]`, recognizing the lone-surrogate sentinels that
+/// `encodeJSStringRune` writes (Go's `DecodeJSStringRune`).
+pub fn decodeJSStringRune(bytes: &[u8], pos: usize) -> CodePointAndSize {
+  if bytes.length >= pos + 3
+    && bytes[pos] == surrogateUTF8Lead
+    && bytes[pos + 1] >= surrogateUTF8Byte1Min && bytes[pos + 1] <= surrogateUTF8Byte1Max
+    && bytes[pos + 2] >= utf8ContMarker && bytes[pos + 2] <= utf8ContMax {
+    return CodePointAndSize {
+      ch: surrogateUTF8LeadBits | i32.shiftLeft(u8.toI32(bytes[pos + 1]) & utf8ContMask, 6)
+        | (u8.toI32(bytes[pos + 2]) & utf8ContMask),
+      size: 3,
+    }
+  }
+  return decodeUtf8CodePoint(bytes, pos)
+}
+
+/// Merges adjacent high+low surrogate sentinels in the WTF-8 `bytes` into the supplementary code
+/// point they form (Go's `CombineSurrogatePairs`).
+pub effect fn combineSurrogatePairs(bytes: &[u8]) -> List<u8>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<u8>.make()
+  let mut i: usize = 0
+  while i < bytes.length {
+    let r = decodeJSStringRune(bytes, i)
+    if isHighSurrogate(r.ch) {
+      let low = decodeJSStringRune(bytes, i + r.size)
+      if isLowSurrogate(low.ch) {
+        run encodeJSStringRune(surrogatePairToCodePoint(r.ch, low.ch), &mut out)
+        i = i + r.size + low.size
+        continue
+      }
+    }
+    run out.appendBytes(Slice.view<u8>(bytes, i, r.size))
+    i = i + r.size
+  }
+  return move out
+}
+
+/// Converts WTF-8 `bytes` to a Silk `String`, replacing each lone-surrogate sentinel (and any other
+/// invalid sequence) with U+FFFD, because a Silk `string` is always valid UTF-8.
+pub effect fn wtf8ToString(bytes: &[u8]) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = String.make()
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i < bytes.length {
+    let r = decodeJSStringRune(bytes, i)
+    if r.ch == RuneError || isSurrogate(r.ch) {
+      if start < i {
+        run appendValidUtf8(&mut out, Slice.view<u8>(bytes, start, i - start))
+      }
+      run out.append("\u{FFFD}")
+      i = i + r.size
+      start = i
+      continue
+    }
+    i = i + r.size
+  }
+  if start < bytes.length {
+    run appendValidUtf8(&mut out, Slice.view<u8>(bytes, start, bytes.length - start))
+  }
+  return move out
+}
+
+effect fn appendValidUtf8(out: &mut String, bytes: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match String.fromUtf8(bytes) {
+    Result<string, InvalidUtf8>.Success { value } => { run out.append(value) }
+    Result<string, InvalidUtf8>.Failure { error: _ } => { run out.append("\u{FFFD}") }
+  }
 }
 
 test effect fn whitespaceAndDigits() -> ()
   ! AssertionError<'static> {
   run Testing.expect(isWhiteSpaceSingleLine(0x20), "space is whitespace")
   run Testing.expect(isWhiteSpaceSingleLine(0x09), "tab is whitespace")
+  run Testing.expect(isWhiteSpaceSingleLine(0x0085), "next line is whitespace")
   run Testing.expect(isWhiteSpaceSingleLine(0xFEFF), "BOM is whitespace")
   run Testing.expect(!isWhiteSpaceSingleLine(0x0A), "LF is not single-line whitespace")
-  run Testing.expect(isLineBreak(0x0A), "LF is line break")
-  run Testing.expect(isLineBreak(0x0D), "CR is line break")
-  run Testing.expect(isLineBreak(0x2028), "LS is line break")
-  run Testing.expect(isLineBreak(0x2029), "PS is line break")
+  run Testing.expect(!isWhiteSpaceSingleLine(-1), "EOF is not whitespace")
+  run Testing.expect(isLineBreak(0x0A) && isLineBreak(0x0D), "LF and CR are line breaks")
+  run Testing.expect(isLineBreak(0x2028) && isLineBreak(0x2029), "LS and PS are line breaks")
+  run Testing.expect(!isLineBreak(0x0085), "next line is not a line break")
   run Testing.expect(isWhiteSpaceLike(0x0A), "LF is whitespace-like")
   run Testing.expect(isDigit(0x30) && isDigit(0x39) && !isDigit(0x2F), "digit range")
   run Testing.expect(isOctalDigit(0x37) && !isOctalDigit(0x38), "octal digit range")
   run Testing.expect(isHexDigit(0x46) && isHexDigit(0x66) && !isHexDigit(0x47), "hex digit range")
-  run Testing.expect(isASCIIIdentifierStart(0x24) && isASCIIIdentifierStart(0x5F), "$ and _ start identifiers")
-  run Testing.expect(!isASCIIIdentifierStart(0x30) && isASCIIIdentifierPart(0x30), "digit is part not start")
+  run Testing.expect(isIdentifierStart(0x24) && isIdentifierStart(0x5F), "$ and _ start identifiers")
+  run Testing.expect(!isIdentifierStart(0x30) && isIdentifierPart(0x30), "digit is part not start")
+  run Testing.expect(isIdentifierStart(0xE9) && isIdentifierStart(0x4E2D), "é and 中 start identifiers")
+  run Testing.expect(!isIdentifierStart(0x2028) && !isIdentifierPart(0xA0), "LS and NBSP are not identifier chars")
+}
+
+test effect fn utf8Decoding() -> ()
+  ! AssertionError<'static> {
+  let text = "aé中😀"
+  let bytes = String.utf8Bytes(text)
+  let a = decodeUtf8CodePoint(bytes, 0)
+  run Testing.expect(a.ch == 0x61 && a.size == 1, "ASCII decodes to one byte")
+  let e = decodeUtf8CodePoint(bytes, 1)
+  run Testing.expect(e.ch == 0xE9 && e.size == 2, "é decodes to two bytes")
+  let zh = decodeUtf8CodePoint(bytes, 3)
+  run Testing.expect(zh.ch == 0x4E2D && zh.size == 3, "中 decodes to three bytes")
+  let emoji = decodeUtf8CodePoint(bytes, 6)
+  run Testing.expect(emoji.ch == 0x1F600 && emoji.size == 4, "😀 decodes to four bytes")
+  let end = decodeUtf8CodePoint(bytes, 10)
+  run Testing.expect(end.ch == RuneError && end.size == 0, "end of input is (RuneError, 0)")
+  let cont = decodeUtf8CodePoint(bytes, 2)
+  run Testing.expect(cont.ch == RuneError && cont.size == 1, "a lone continuation byte is invalid")
+  let last = decodeLastUtf8CodePoint(bytes, 10)
+  run Testing.expect(last.ch == 0x1F600 && last.size == 4, "last code point is 😀")
+  let lastZh = decodeLastUtf8CodePoint(bytes, 6)
+  run Testing.expect(lastZh.ch == 0x4E2D && lastZh.size == 3, "last code point before 😀 is 中")
+  let overlong = b"\xC0\xAF"
+  run Testing.expect(decodeUtf8CodePoint(overlong, 0).ch == RuneError, "overlong encodings are invalid")
+  let surrogate = b"\xED\xA0\x80"
+  run Testing.expect(decodeUtf8CodePoint(surrogate, 0).ch == RuneError, "UTF-8 surrogates are invalid")
+  run Testing.expect(decodeJSStringRune(surrogate, 0).ch == 0xD800, "WTF-8 sentinel decodes to the surrogate")
+  run Testing.expect(utf8Length(0x7F) == 1 && utf8Length(0x7FF) == 2 && utf8Length(0xFFFF) == 3 && utf8Length(0x10000) == 4, "utf8Length")
+}
+
+test effect fn surrogateHelpers() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run Testing.expect(isHighSurrogate(0xD83D) && !isLowSurrogate(0xD83D), "D83D is high")
+  run Testing.expect(isLowSurrogate(0xDE00) && !isHighSurrogate(0xDE00), "DE00 is low")
+  run Testing.expect(surrogatePairToCodePoint(0xD83D, 0xDE00) == 0x1F600, "pair combines to 😀")
+  run Testing.expect(surrogatePairToCodePoint(0x41, 0xDE00) == RuneError, "invalid pair is RuneError")
+  let pair = codePointToSurrogatePair(0x1F600)
+  run Testing.expect(pair.high == 0xD83D && pair.low == 0xDE00, "😀 splits into D83D DE00")
+  let mut wtf8 = List<u8>.make()
+  run encodeJSStringRune(0x61, &mut wtf8) |> Effect.provideMut<Allocator>(&mut allocator)
+  run encodeJSStringRune(0xD83D, &mut wtf8) |> Effect.provideMut<Allocator>(&mut allocator)
+  run encodeJSStringRune(0xDE00, &mut wtf8) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(wtf8.length() == 7, "a + two 3-byte sentinels")
+  let combined = run combineSurrogatePairs(wtf8.asSlice()) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(combined.length() == 5, "sentinels combine into one 4-byte code point")
+  let text = run wtf8ToString(combined.asSlice()) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(text.view() == "a😀", "combined text is a😀")
+  let lone = run wtf8ToString(Slice.view<u8>(wtf8.asSlice(), 0, 4)) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(lone.view() == "a\u{FFFD}", "a lone surrogate becomes U+FFFD in a Silk string")
+}
+
+test effect fn stringHelpers() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run Testing.expect(stripQuotes("'abc'") == "abc", "strip single quotes")
+  run Testing.expect(stripQuotes("\"abc\"") == "abc", "strip double quotes")
+  run Testing.expect(stripQuotes("`abc`") == "abc", "strip backticks")
+  run Testing.expect(stripQuotes("'abc\"") == "'abc\"", "mismatched quotes stay")
+  run Testing.expect(stripQuotes("'") == "'", "single char stays")
+  let unquoted = run unquoteString("'a\\'b\\\\c'") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(unquoted.view() == "a'b\\c", "unquote drops backslashes")
+  run Testing.expect(truncateByRunes("héllo", 2) == "hé", "truncate counts code points")
+  run Testing.expect(truncateByRunes("hi", 5) == "hi", "short strings stay")
+  run Testing.expect(getByteOrderMarkLength(b"\xEF\xBB\xBFx") == 3, "UTF-8 BOM")
+  run Testing.expect(getByteOrderMarkLength(b"\xFE\xFF") == 2, "UTF-16 BE BOM")
+  run Testing.expect(getByteOrderMarkLength(b"\xFF\xFE") == 2, "UTF-16 LE BOM")
+  run Testing.expect(getByteOrderMarkLength(b"abc") == 0, "no BOM")
+  run Testing.expect(removeByteOrderMark("\u{FEFF}x") == "x", "remove BOM")
+  let withBom = run addUTF8ByteOrderMark("x") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(withBom.view() == "\u{FEFF}x", "add BOM")
+  let encoded = run encodeURI("a b/é?") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(encoded.view() == "a%20b/%C3%A9?", "encodeURI escapes space and non-ASCII")
+  let lines = run splitLines("a\r\nb\rc\nd") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(lines.length() == 4, "four lines")
+  run Testing.expect(lines.get(0) == "a" && lines.get(1) == "b" && lines.get(2) == "c" && lines.get(3) == "d", "line contents")
+  let indented = run splitLines("    a\n  b\n\n      c") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(guessIndentation(&indented) == 2, "minimum indentation is 2")
 }

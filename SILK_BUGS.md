@@ -1,4 +1,4 @@
-# Silk compiler gaps hit by ts-silk
+# Silk compiler and stdlib gaps hit by ts-silk
 
 Each entry has a minimal, self-contained reproduction. Toolchain: `silk v0.1.0-dev.119+69cd26ea5991`.
 
@@ -30,12 +30,6 @@ impl Holder {
 error[OWN0011] Reading `self.current` while a borrow of it is still in use; use that borrow for the last time before this
 ```
 
-Impact: the Go binder passes `b.currentFlow` into `b.addAntecedent(...)`,
-`b.createFlowCondition(...)`, and similar methods at ~60 call sites. The Phase 1 port reads
-the field into a local first (`let h = self.currentFlow; run self.addAntecedent(label, h)`).
-Same shape with a `&self` method argument (`self.declareSymbol(self.localsOf(c), ...)`)
-reports OWN0010.
-
 ## 2. Assignment through an index of a call result (SEM0036)
 
 ```silk
@@ -57,12 +51,24 @@ fn repro(items: &mut List<Item>) -> () {
 error[SEM0036] Assignment requires a writable binding, field, or indexed place
 ```
 
-Binding the slice first compiles:
+Binding the slice first (`let slice = List<Item>.asMutSlice(items); slice[0].value = 1`) compiles.
+
+## 3. ICE: `match` on an effectful call missing `run` (upstream `silk-lang/silk#2951`)
+
+- Found by: lane `scanner-full` (`src/stringutil/util.silk`)
+- Upstream: same shape as open issue `silk-lang/silk#2951`
 
 ```silk
-let slice = List<Item>.asMutSlice(items)
-slice[0].value = 1
-```
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.text.string { String, InvalidUtf8 }
 
-The call result is a `&mut [Item]`, so `[0].value` is a writable indexed place; the checker
-only accepts it when the base is a named binding.
+effect fn copy(bytes: &[u8]) -> String ! OutOfMemoryError ? &mut Allocator {
+  let mut result = String.make()
+  match String.copyUtf8(bytes) { // ICE: internal compiler error[Undetermined]
+    Result<String, InvalidUtf8>.Success { value } => { result = move value }
+    Result<String, InvalidUtf8>.Failure { error: _ } => {}
+  }
+  return move result
+}
+```

@@ -1,0 +1,216 @@
+//! Port of `typescript-go/internal/jsnum/pseudobigint.go` (Phase 1 verbatim Go-style port).
+//!
+//! Go converts non-decimal BigInt literals with `math/big`; the port does the same base conversion
+//! with a little-endian list of base-10^9 limbs.
+
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+/// A JavaScript-like bigint. The zero value (empty `base10Value`) represents 0.
+pub struct PseudoBigInt {
+  /// True if the value is a non-zero negative number.
+  pub negative: bool,
+  /// The absolute value in base 10 with no leading zeros; zero is the empty string.
+  pub base10Value: String,
+}
+
+/// Builds a `PseudoBigInt` from base-10 digits, dropping leading zeros.
+pub effect fn newPseudoBigInt(value: string, negative: bool) -> PseudoBigInt
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let trimmed = trimLeftZeros(value)
+  return PseudoBigInt {
+    negative: negative && String.byteLength(trimmed) != 0,
+    base10Value: run String.copy(trimmed),
+  }
+}
+
+impl PseudoBigInt {
+  /// Returns the value as base-10 text with a leading `-` when negative.
+  pub effect fn string(self: &Self) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut out = String.make()
+    if self.base10Value.ownedByteLength() == 0 {
+      run out.append("0")
+      return move out
+    }
+    if self.negative {
+      run out.append("-")
+    }
+    run out.append(self.base10Value.view())
+    return move out
+  }
+
+  /// Returns -1, 0, or 1.
+  pub fn sign(self: &Self) -> i32 {
+    if self.base10Value.ownedByteLength() == 0 {
+      return 0
+    }
+    if self.negative {
+      return -1
+    }
+    return 1
+  }
+}
+
+/// Parses a valid bigint literal body, with an optional leading `-` (Go's `ParseValidBigInt`).
+pub effect fn parseValidBigInt(text: string) -> PseudoBigInt
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut body = text
+  let mut negative = false
+  if String.startsWith(body, "-") {
+    negative = true
+    body = String.slice(body, 1, String.byteLength(body) - 1)
+  }
+  let digits = run parsePseudoBigInt(body)
+  return run newPseudoBigInt(digits.view(), negative)
+}
+
+/// Converts a bigint literal (`123n`, `0x1Fn`, `0b101n`, `0o17n`, with or without the `n`) to
+/// base-10 digits with no leading zeros; zero is `"0"`.
+pub effect fn parsePseudoBigInt(stringValue: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut value = stringValue
+  if String.endsWith(value, "n") {
+    value = String.slice(value, 0, String.byteLength(value) - 1)
+  }
+  let bytes = String.utf8Bytes(value)
+  let mut b1: u8 = 0
+  if bytes.length > 1 {
+    b1 = bytes[1]
+  }
+  let mut bitsPerDigit: u32 = 0
+  if b1 == 0x62 || b1 == 0x42 {
+    bitsPerDigit = 1
+  } else if b1 == 0x6F || b1 == 0x4F {
+    bitsPerDigit = 3
+  } else if b1 == 0x78 || b1 == 0x58 {
+    bitsPerDigit = 4
+  }
+  if bitsPerDigit == 0 {
+    // Decimal.
+    let trimmed = trimLeftZeros(value)
+    if trimmed == "" {
+      return run String.copy("0")
+    }
+    return run String.copy(trimmed)
+  }
+
+  // Little-endian base-10^9 limbs; multiply by the radix and add each digit.
+  let radix = u32.toU64(u32.shiftLeft(1, bitsPerDigit))
+  let mut limbs = List<u32>.make()
+  let mut i: usize = 2
+  while i < bytes.length {
+    let digit = hexDigit(bytes[i])
+    i = i + 1
+    let mut carry = digit
+    let mut j: usize = 0
+    while j < limbs.length() {
+      let next = u32.toU64(limbs.get(j)) * radix + carry
+      limbs.set(j, u64.toU32(next % 1000000000))
+      carry = next / 1000000000
+      j = j + 1
+    }
+    while carry > 0 {
+      run limbs.append(u64.toU32(carry % 1000000000))
+      carry = carry / 1000000000
+    }
+  }
+  let mut out = String.make()
+  if limbs.length() == 0 {
+    run out.append("0")
+    return move out
+  }
+  let mut index = limbs.length()
+  let mut first = true
+  while index > 0 {
+    index = index - 1
+    let mut chunk: [u8; 9] = [0x30; 9]
+    let mut v = limbs.get(index)
+    let mut k: usize = 9
+    while k > 0 {
+      k = k - 1
+      chunk[k] = u32.toU8(v % 10) + 0x30
+      v = v / 10
+    }
+    let mut start: usize = 0
+    if first {
+      while start < 8 && chunk[start] == 0x30 {
+        start = start + 1
+      }
+      first = false
+    }
+    while start < 9 {
+      run out.append(digitText(chunk[start]))
+      start = start + 1
+    }
+  }
+  return move out
+}
+
+fn digitText(b: u8) -> string<'static> {
+  if b == 0x30 { return "0" }
+  if b == 0x31 { return "1" }
+  if b == 0x32 { return "2" }
+  if b == 0x33 { return "3" }
+  if b == 0x34 { return "4" }
+  if b == 0x35 { return "5" }
+  if b == 0x36 { return "6" }
+  if b == 0x37 { return "7" }
+  if b == 0x38 { return "8" }
+  return "9"
+}
+
+fn hexDigit(b: u8) -> u64 {
+  if b >= 0x30 && b <= 0x39 { return u8.toU64(b - 0x30) }
+  if b >= 0x61 && b <= 0x66 { return u8.toU64(b - 0x61 + 10) }
+  if b >= 0x41 && b <= 0x46 { return u8.toU64(b - 0x41 + 10) }
+  return 0
+}
+
+fn trimLeftZeros(value: string) -> string {
+  let bytes = String.utf8Bytes(value)
+  let mut i: usize = 0
+  while i < bytes.length && bytes[i] == 0x30 {
+    i = i + 1
+  }
+  return String.slice(value, i, bytes.length - i)
+}
+
+test effect fn pseudoBigIntParsing() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let dec = run parsePseudoBigInt("000123n") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(dec.view() == "123", "decimal drops leading zeros and n")
+  let zero = run parsePseudoBigInt("0n") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(zero.view() == "0", "zero")
+  let hex = run parsePseudoBigInt("0xFFn") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(hex.view() == "255", "hex")
+  let bin = run parsePseudoBigInt("0b1010") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(bin.view() == "10", "binary")
+  let oct = run parsePseudoBigInt("0o777n") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(oct.view() == "511", "octal")
+  let big = run parsePseudoBigInt("0xFFFFFFFFFFFFFFFFFFFFn") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(big.view() == "1208925819614629174706175", "2^80 - 1")
+  let limbEdge = run parsePseudoBigInt("0x3B9ACA00n") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(limbEdge.view() == "1000000000", "10^9 keeps inner zeros")
+  let hexZero = run parsePseudoBigInt("0x0n") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(hexZero.view() == "0", "hex zero")
+  let neg = run parseValidBigInt("-0x10") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(neg.negative && neg.sign() == -1, "negative bigint")
+  let negText = run neg.string() |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(negText.view() == "-16", "-16")
+  let negZero = run parseValidBigInt("-0") |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(!negZero.negative && negZero.sign() == 0, "-0 is zero, not negative")
+  let zeroText = run negZero.string() |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(zeroText.view() == "0", "zero prints 0")
+}

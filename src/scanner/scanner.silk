@@ -1,95 +1,72 @@
-//! Port of `typescript-go/internal/scanner/scanner.go` (Phase 1 verbatim Go-style port).
+//! Port of `typescript-go/internal/scanner/scanner.go` and `utilities.go` (Phase 1 verbatim
+//! Go-style port).
+//!
+//! # Differences from Go that Silk forces
+//!
+//! - **Token values.** Go's scanner builds `tokenValue string` while scanning. A Silk `String` needs
+//!   `? &mut Allocator`, and `scan` must stay a plain `fn` (the parser calls it from plain
+//!   functions), so the scanner records the value's source range and a `TokenValueKind`, and the
+//!   effectful `tokenValue()` rebuilds exactly the string Go would have stored. Escapes are decoded
+//!   by the same `scanEscapeSequence` that `scan` runs, on a copy of the scanner.
+//! - **Lone surrogates.** Go stores a lone surrogate escape as a CESU-8 sentinel inside a Go string.
+//!   A Silk `string` is always valid UTF-8, so `tokenValueBytes()` keeps the sentinel and
+//!   `tokenValue()` replaces it with U+FFFD.
+//! - **Diagnostics.** Go calls an `onError` callback. This scanner counts diagnostics and keeps the
+//!   first and the last (`errorCount`, `firstError`, `lastError`); `diagnosticMessage(code)` gives
+//!   the message template. Message arguments are not kept.
+//! - **Comment directives.** Go appends to a slice in `ScannerState`. This scanner counts them and
+//!   keeps the last one in the state; `collectCommentDirectives(text)` returns them all.
+//! - **ScannerState.** Go embeds it in `Scanner`; Silk has no embedding, so the fields are flat and
+//!   `mark`/`rewind` copy them.
+//! - **Panics.** `reScanAsteriskEqualsToken` and `reScanQuestionToken` leave the token unchanged
+//!   where Go panics.
+//!
+//! # Not ported yet
+//!
+//! - `regexp.go`'s `regExpParser` (regular expression pattern grammar errors) and
+//!   `unicodeproperties.go`. `reScanSlashToken` finds the literal's end and checks its flags.
+//! - Helpers that take AST nodes or a `SourceFile` (`GetErrorRangeForNode`, `GetTokenPosOfNode`,
+//!   `GetSourceTextOfNodeFromSourceFile`, line and position helpers, comment range iterators).
 
 import ast.kind {
   Kind,
-  KindUnknown,
-  KindEndOfFile,
-  KindSingleLineCommentTrivia,
-  KindMultiLineCommentTrivia,
-  KindNewLineTrivia,
-  KindWhitespaceTrivia,
-  KindNumericLiteral,
-  KindBigIntLiteral,
-  KindStringLiteral,
-  KindNoSubstitutionTemplateLiteral,
-  KindTemplateHead,
-  KindTemplateMiddle,
-  KindTemplateTail,
-  KindOpenBraceToken,
-  KindCloseBraceToken,
-  KindOpenParenToken,
-  KindCloseParenToken,
-  KindOpenBracketToken,
-  KindCloseBracketToken,
-  KindDotToken,
-  KindDotDotDotToken,
-  KindSemicolonToken,
-  KindCommaToken,
-  KindQuestionDotToken,
-  KindLessThanToken,
-  KindLessThanSlashToken,
-  KindGreaterThanToken,
-  KindLessThanEqualsToken,
-  KindGreaterThanEqualsToken,
-  KindEqualsEqualsToken,
-  KindExclamationEqualsToken,
-  KindEqualsEqualsEqualsToken,
-  KindExclamationEqualsEqualsToken,
-  KindEqualsGreaterThanToken,
-  KindPlusToken,
-  KindMinusToken,
-  KindAsteriskToken,
-  KindAsteriskAsteriskToken,
-  KindSlashToken,
-  KindPercentToken,
-  KindPlusPlusToken,
-  KindMinusMinusToken,
-  KindLessThanLessThanToken,
-  KindGreaterThanGreaterThanToken,
-  KindGreaterThanGreaterThanGreaterThanToken,
-  KindAmpersandToken,
-  KindBarToken,
-  KindCaretToken,
-  KindExclamationToken,
-  KindTildeToken,
-  KindAmpersandAmpersandToken,
-  KindBarBarToken,
-  KindQuestionToken,
-  KindColonToken,
-  KindAtToken,
-  KindQuestionQuestionToken,
-  KindEqualsToken,
-  KindPlusEqualsToken,
-  KindMinusEqualsToken,
-  KindAsteriskEqualsToken,
-  KindAsteriskAsteriskEqualsToken,
-  KindSlashEqualsToken,
-  KindPercentEqualsToken,
-  KindLessThanLessThanEqualsToken,
-  KindGreaterThanGreaterThanEqualsToken,
-  KindGreaterThanGreaterThanGreaterThanEqualsToken,
-  KindAmpersandEqualsToken,
-  KindBarEqualsToken,
-  KindBarBarEqualsToken,
-  KindAmpersandAmpersandEqualsToken,
-  KindQuestionQuestionEqualsToken,
-  KindCaretEqualsToken,
-  KindIdentifier,
-  KindPrivateIdentifier,
   KindAbstractKeyword,
   KindAccessorKeyword,
+  KindAmpersandAmpersandEqualsToken,
+  KindAmpersandAmpersandToken,
+  KindAmpersandEqualsToken,
+  KindAmpersandToken,
   KindAnyKeyword,
   KindAsKeyword,
-  KindAssertsKeyword,
   KindAssertKeyword,
+  KindAssertsKeyword,
+  KindAsteriskAsteriskEqualsToken,
+  KindAsteriskAsteriskToken,
+  KindAsteriskEqualsToken,
+  KindAsteriskToken,
   KindAsyncKeyword,
+  KindAtToken,
   KindAwaitKeyword,
+  KindBacktickToken,
+  KindBarBarEqualsToken,
+  KindBarBarToken,
+  KindBarEqualsToken,
+  KindBarToken,
   KindBigIntKeyword,
+  KindBigIntLiteral,
   KindBooleanKeyword,
   KindBreakKeyword,
+  KindCaretEqualsToken,
+  KindCaretToken,
   KindCaseKeyword,
   KindCatchKeyword,
   KindClassKeyword,
+  KindCloseBraceToken,
+  KindCloseBracketToken,
+  KindCloseParenToken,
+  KindColonToken,
+  KindCommaToken,
+  KindConflictMarkerTrivia,
   KindConstKeyword,
   KindConstructorKeyword,
   KindContinueKeyword,
@@ -99,17 +76,36 @@ import ast.kind {
   KindDeferKeyword,
   KindDeleteKeyword,
   KindDoKeyword,
+  KindDotDotDotToken,
+  KindDotToken,
   KindElseKeyword,
+  KindEndOfFile,
   KindEnumKeyword,
+  KindEqualsEqualsEqualsToken,
+  KindEqualsEqualsToken,
+  KindEqualsGreaterThanToken,
+  KindEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindExclamationToken,
   KindExportKeyword,
   KindExtendsKeyword,
   KindFalseKeyword,
   KindFinallyKeyword,
+  KindFirstPunctuation,
   KindForKeyword,
   KindFromKeyword,
   KindFunctionKeyword,
   KindGetKeyword,
   KindGlobalKeyword,
+  KindGreaterThanEqualsToken,
+  KindGreaterThanGreaterThanEqualsToken,
+  KindGreaterThanGreaterThanGreaterThanEqualsToken,
+  KindGreaterThanGreaterThanGreaterThanToken,
+  KindGreaterThanGreaterThanToken,
+  KindGreaterThanToken,
+  KindHashToken,
+  KindIdentifier,
   KindIfKeyword,
   KindImmediateKeyword,
   KindImplementsKeyword,
@@ -120,74 +116,154 @@ import ast.kind {
   KindInterfaceKeyword,
   KindIntrinsicKeyword,
   KindIsKeyword,
+  KindJSDocCommentTextToken,
+  KindJsxText,
+  KindJsxTextAllWhiteSpaces,
   KindKeyOfKeyword,
+  KindLastPunctuation,
+  KindLessThanEqualsToken,
+  KindLessThanLessThanEqualsToken,
+  KindLessThanLessThanToken,
+  KindLessThanSlashToken,
+  KindLessThanToken,
   KindLetKeyword,
+  KindMinusEqualsToken,
+  KindMinusMinusToken,
+  KindMinusToken,
   KindModuleKeyword,
+  KindMultiLineCommentTrivia,
   KindNamespaceKeyword,
   KindNeverKeyword,
   KindNewKeyword,
+  KindNewLineTrivia,
+  KindNoSubstitutionTemplateLiteral,
+  KindNonTextFileMarkerTrivia,
   KindNullKeyword,
   KindNumberKeyword,
+  KindNumericLiteral,
   KindObjectKeyword,
   KindOfKeyword,
+  KindOpenBraceToken,
+  KindOpenBracketToken,
+  KindOpenParenToken,
   KindOutKeyword,
   KindOverrideKeyword,
   KindPackageKeyword,
+  KindPercentEqualsToken,
+  KindPercentToken,
+  KindPlusEqualsToken,
+  KindPlusPlusToken,
+  KindPlusToken,
+  KindPrivateIdentifier,
   KindPrivateKeyword,
   KindProtectedKeyword,
   KindPublicKeyword,
+  KindQuestionDotToken,
+  KindQuestionQuestionEqualsToken,
+  KindQuestionQuestionToken,
+  KindQuestionToken,
   KindReadonlyKeyword,
+  KindRegularExpressionLiteral,
   KindRequireKeyword,
   KindReturnKeyword,
   KindSatisfiesKeyword,
+  KindSemicolonToken,
   KindSetKeyword,
+  KindSingleLineCommentTrivia,
+  KindSlashEqualsToken,
+  KindSlashToken,
   KindStaticKeyword,
   KindStringKeyword,
+  KindStringLiteral,
   KindSuperKeyword,
   KindSwitchKeyword,
   KindSymbolKeyword,
+  KindTemplateHead,
+  KindTemplateMiddle,
+  KindTemplateTail,
   KindThisKeyword,
   KindThrowKeyword,
+  KindTildeToken,
   KindTrueKeyword,
   KindTryKeyword,
   KindTypeKeyword,
   KindTypeOfKeyword,
   KindUndefinedKeyword,
   KindUniqueKeyword,
+  KindUnknown,
   KindUnknownKeyword,
   KindUsingKeyword,
   KindVarKeyword,
   KindVoidKeyword,
   KindWhileKeyword,
+  KindWhitespaceTrivia,
   KindWithKeyword,
   KindYieldKeyword,
 }
 import ast.tokenflags {
   TokenFlags,
-  TokenFlagsNone,
-  TokenFlagsPrecedingLineBreak,
-  TokenFlagsUnterminated,
-  TokenFlagsScientific,
-  TokenFlagsHexSpecifier,
   TokenFlagsBinarySpecifier,
-  TokenFlagsOctalSpecifier,
+  TokenFlagsContainsInvalidEscape,
+  TokenFlagsContainsInvalidSeparator,
+  TokenFlagsContainsLeadingZero,
   TokenFlagsContainsSeparator,
+  TokenFlagsExtendedUnicodeEscape,
+  TokenFlagsHexEscape,
+  TokenFlagsHexSpecifier,
+  TokenFlagsNone,
+  TokenFlagsOctal,
+  TokenFlagsOctalSpecifier,
+  TokenFlagsPrecedingJSDocComment,
+  TokenFlagsPrecedingJSDocLeadingAsterisks,
+  TokenFlagsPrecedingJSDocWithDeprecated,
+  TokenFlagsPrecedingJSDocWithSeeOrLink,
+  TokenFlagsPrecedingLineBreak,
+  TokenFlagsScientific,
   TokenFlagsSingleQuote,
+  TokenFlagsUnicodeEscape,
+  TokenFlagsUnterminated,
 }
+import core.core { ScriptTarget, ScriptTargetES2018, ScriptTargetES2022, ScriptTargetLatest, TextRange }
+import jsnum.pseudobigint { parsePseudoBigInt }
+import jsnum.string { fromString, toString }
+import stringutil.identifier { isUnicodeIdentifierPart }
 import stringutil.util {
+  CodePointAndSize,
+  RuneError,
+  RuneSelf,
+  decodeLastUtf8CodePoint,
+  decodeUtf8CodePoint,
+  encodeJSStringRune,
+  encodeJSStringRuneInto,
+  isASCIILetter,
   isDigit,
   isHexDigit,
-  isOctalDigit,
-  isLineBreak,
-  isWhiteSpaceSingleLine,
-  isIdentifierStart,
+  isHighSurrogate,
   isIdentifierPart,
+  isIdentifierStart,
+  isLineBreak,
+  isLowSurrogate,
+  isOctalDigit,
+  isSurrogate,
+  isWhiteSpaceLike,
+  isWhiteSpaceSingleLine,
+  surrogatePairToCodePoint,
+  wtf8ToString,
 }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
 import silk.num.u8
-import silk.text.string { String }
+import silk.num.u64
+import silk.num.usize
 import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String, InvalidUtf8 }
 
-/// Matches TypeScript's `textToKeyword` map verbatim.
 pub fn textToKeyword(text: string) -> Kind {
   if text == "abstract" { return KindAbstractKeyword }
   if text == "accessor" { return KindAccessorKeyword }
@@ -277,715 +353,3373 @@ pub fn textToKeyword(text: string) -> Kind {
   return KindIdentifier
 }
 
-/// TypeScript Scanner (verbatim Go-style state struct).
+/// Flags that control how `scanEscapeSequence` decodes and reports an escape.
+pub type EscapeSequenceScanningFlags = i32
+
+pub const EscapeSequenceScanningFlagsString: EscapeSequenceScanningFlags = 1
+pub const EscapeSequenceScanningFlagsReportErrors: EscapeSequenceScanningFlags = 2
+pub const EscapeSequenceScanningFlagsRegularExpression: EscapeSequenceScanningFlags = 4
+pub const EscapeSequenceScanningFlagsAnnexB: EscapeSequenceScanningFlags = 8
+pub const EscapeSequenceScanningFlagsAnyUnicodeMode: EscapeSequenceScanningFlags = 16
+pub const EscapeSequenceScanningFlagsAtomEscape: EscapeSequenceScanningFlags = 32
+pub const EscapeSequenceScanningFlagsReportInvalidEscapeErrors: EscapeSequenceScanningFlags =
+  EscapeSequenceScanningFlagsRegularExpression | EscapeSequenceScanningFlagsReportErrors
+pub const EscapeSequenceScanningFlagsAllowExtendedUnicodeEscape: EscapeSequenceScanningFlags =
+  EscapeSequenceScanningFlagsString | EscapeSequenceScanningFlagsAnyUnicodeMode
+
+/// Go's `core.LanguageVariant`: whether `<` and identifiers follow JSX rules.
+pub type LanguageVariant = i32
+
+pub const LanguageVariantStandard: LanguageVariant = 0
+pub const LanguageVariantJSX: LanguageVariant = 1
+
+// `core.ScriptTarget` values this package needs that `core.silk` does not define yet.
+const scriptTargetNone: ScriptTarget = 0
+const scriptTargetES2024: ScriptTarget = 11
+
+// Port of `regularExpressionFlags` (`regexp.go`).
+type RegularExpressionFlags = i32
+
+const regularExpressionFlagsNone: RegularExpressionFlags = 0
+const regularExpressionFlagsHasIndices: RegularExpressionFlags = 1 // d
+const regularExpressionFlagsGlobal: RegularExpressionFlags = 2 // g
+const regularExpressionFlagsIgnoreCase: RegularExpressionFlags = 4 // i
+const regularExpressionFlagsMultiline: RegularExpressionFlags = 8 // m
+const regularExpressionFlagsDotAll: RegularExpressionFlags = 16 // s
+const regularExpressionFlagsUnicode: RegularExpressionFlags = 32 // u
+const regularExpressionFlagsUnicodeSets: RegularExpressionFlags = 64 // v
+const regularExpressionFlagsSticky: RegularExpressionFlags = 128 // y
+const regularExpressionFlagsAnyUnicodeMode: RegularExpressionFlags =
+  regularExpressionFlagsUnicode | regularExpressionFlagsUnicodeSets
+
+// Go's `charCodeToRegExpFlag`; `regularExpressionFlagsNone` for an unknown flag character.
+fn charCodeToRegExpFlag(ch: i32) -> RegularExpressionFlags {
+  if ch == 0x64 { return regularExpressionFlagsHasIndices } // d
+  if ch == 0x67 { return regularExpressionFlagsGlobal } // g
+  if ch == 0x69 { return regularExpressionFlagsIgnoreCase } // i
+  if ch == 0x6D { return regularExpressionFlagsMultiline } // m
+  if ch == 0x73 { return regularExpressionFlagsDotAll } // s
+  if ch == 0x75 { return regularExpressionFlagsUnicode } // u
+  if ch == 0x76 { return regularExpressionFlagsUnicodeSets } // v
+  if ch == 0x79 { return regularExpressionFlagsSticky } // y
+  return regularExpressionFlagsNone
+}
+
+// Go's `regExpFlagToFirstAvailableLanguageVersion`; `scriptTargetNone` when always available.
+fn regExpFlagToFirstAvailableLanguageVersion(flag: RegularExpressionFlags) -> ScriptTarget {
+  if flag == regularExpressionFlagsHasIndices { return ScriptTargetES2022 }
+  if flag == regularExpressionFlagsDotAll { return ScriptTargetES2018 }
+  if flag == regularExpressionFlagsUnicodeSets { return scriptTargetES2024 }
+  return scriptTargetNone
+}
+
+/// Go's `ast.CommentDirectiveKind`.
+pub type CommentDirectiveKind = i32
+
+pub const CommentDirectiveKindUnknown: CommentDirectiveKind = 0
+pub const CommentDirectiveKindExpectError: CommentDirectiveKind = 1
+pub const CommentDirectiveKindIgnore: CommentDirectiveKind = 2
+
+/// A `// @ts-expect-error` or `// @ts-ignore` comment (Go's `ast.CommentDirective`).
+pub struct CommentDirective {
+  /// The comment's range (for a multi-line comment, from the start of its last line).
+  pub loc: TextRange,
+  /// Which directive the comment holds.
+  pub kind: CommentDirectiveKind,
+}
+
+impl Copy for CommentDirective {}
+
+/// How `tokenValue` rebuilds the current token's value from `tokenValueStart..tokenValueEnd`.
+///
+/// Go's scanner stores `tokenValue string`, building escaped and normalized values with
+/// `strings.Builder` while it scans. Building a Silk `String` needs `? &mut Allocator`, and `scan`
+/// must stay a plain function, so the scanner records the value's source range and kind instead,
+/// and `tokenValue` rebuilds exactly the string Go would have stored.
+pub type TokenValueKind = i32
+
+/// The empty string.
+pub const TokenValueKindNone: TokenValueKind = 0
+/// The source text of the range, verbatim.
+pub const TokenValueKindText: TokenValueKind = 1
+/// A string literal body: escapes decoded, errors reported (Go's `scanString`).
+pub const TokenValueKindString: TokenValueKind = 2
+/// A template body: escapes decoded without invalid-escape errors, CR and CRLF become LF.
+pub const TokenValueKindTemplate: TokenValueKind = 3
+/// A template body whose invalid escapes report errors (untagged template rescans).
+pub const TokenValueKindTemplateReportingErrors: TokenValueKind = 4
+/// Identifier text with `\uXXXX` and `\u{X}` escapes decoded.
+pub const TokenValueKindIdentifier: TokenValueKind = 5
+/// Decimal number text: separators removed, then `jsnum.fromString(...)` printed with `toString`.
+pub const TokenValueKindNumber: TokenValueKind = 6
+/// Decimal bigint text: separators removed, then `n` appended.
+pub const TokenValueKindBigInt: TokenValueKind = 7
+/// Hex digits: `0x` + lowercased digits, printed as a number.
+pub const TokenValueKindHex: TokenValueKind = 8
+/// Hex bigint digits: `0x` + lowercased digits + `n`.
+pub const TokenValueKindHexBigInt: TokenValueKind = 9
+/// Binary digits: `0b` + digits, printed as a number.
+pub const TokenValueKindBinary: TokenValueKind = 10
+/// Binary bigint digits: converted to base 10, then `n` appended.
+pub const TokenValueKindBinaryBigInt: TokenValueKind = 11
+/// Octal digits: `0o` + digits, printed as a number.
+pub const TokenValueKindOctal: TokenValueKind = 12
+/// Octal bigint digits: converted to base 10, then `n` appended.
+pub const TokenValueKindOctalBigInt: TokenValueKind = 13
+/// Legacy octal digits (`017`): their value in base 10.
+pub const TokenValueKindLegacyOctal: TokenValueKind = 14
+
+/// A diagnostic the scanner reported: a TypeScript diagnostic code and the span it covers.
+pub struct ScannerDiagnostic {
+  /// The TypeScript diagnostic code, such as 1002 for an unterminated string literal.
+  pub code: i32,
+  /// The byte offset where the span starts.
+  pub pos: usize,
+  /// The span's length in bytes.
+  pub length: usize,
+}
+
+impl Copy for ScannerDiagnostic {}
+
+// Diagnostic codes and messages from `typescript-go/internal/diagnostics`.
+pub const DiagnosticUnterminatedStringLiteral: i32 = 1002
+pub const DiagnosticAsteriskSlashExpected: i32 = 1010
+pub const DiagnosticOctalLiteralsAreNotAllowed: i32 = 1121
+pub const DiagnosticDigitExpected: i32 = 1124
+pub const DiagnosticHexadecimalDigitExpected: i32 = 1125
+pub const DiagnosticUnexpectedEndOfText: i32 = 1126
+pub const DiagnosticInvalidCharacter: i32 = 1127
+pub const DiagnosticUnterminatedTemplateLiteral: i32 = 1160
+pub const DiagnosticUnterminatedRegularExpressionLiteral: i32 = 1161
+pub const DiagnosticBinaryDigitExpected: i32 = 1177
+pub const DiagnosticOctalDigitExpected: i32 = 1178
+pub const DiagnosticMergeConflictMarkerEncountered: i32 = 1185
+pub const DiagnosticExtendedUnicodeEscapeOutOfRange: i32 = 1198
+pub const DiagnosticUnterminatedUnicodeEscapeSequence: i32 = 1199
+pub const DiagnosticIdentifierCannotFollowNumericLiteral: i32 = 1351
+pub const DiagnosticBigIntCannotUseExponentialNotation: i32 = 1352
+pub const DiagnosticBigIntMustBeAnInteger: i32 = 1353
+pub const DiagnosticUnexpectedTokenDidYouMeanRbrace: i32 = 1381
+pub const DiagnosticUnexpectedTokenDidYouMeanGt: i32 = 1382
+pub const DiagnosticOctalEscapeSequencesAreNotAllowed: i32 = 1487
+pub const DiagnosticEscapeSequenceIsNotAllowed: i32 = 1488
+pub const DiagnosticDecimalsWithLeadingZerosAreNotAllowed: i32 = 1489
+pub const DiagnosticFileAppearsToBeBinary: i32 = 1490
+pub const DiagnosticUnknownRegularExpressionFlag: i32 = 1499
+pub const DiagnosticDuplicateRegularExpressionFlag: i32 = 1500
+pub const DiagnosticRegularExpressionFlagNeedsNewerTarget: i32 = 1501
+pub const DiagnosticUnicodeAndUnicodeSetsFlagsConflict: i32 = 1502
+pub const DiagnosticCharacterCannotBeEscapedInRegularExpression: i32 = 1535
+pub const DiagnosticOctalEscapeInCharacterClass: i32 = 1536
+pub const DiagnosticDecimalEscapeInCharacterClass: i32 = 1537
+pub const DiagnosticUnicodeEscapeNeedsUnicodeMode: i32 = 1538
+pub const DiagnosticNumericSeparatorsAreNotAllowedHere: i32 = 6188
+pub const DiagnosticMultipleConsecutiveNumericSeparators: i32 = 6189
+pub const DiagnosticShebangOnlyAtStartOfFile: i32 = 18026
+
+/// Returns the English message template of a scanner diagnostic `code`, with `{0}` placeholders.
+pub fn diagnosticMessage(code: i32) -> string<'static> {
+  if code == DiagnosticUnterminatedStringLiteral { return "Unterminated string literal." }
+  if code == DiagnosticAsteriskSlashExpected { return "'*/' expected." }
+  if code == DiagnosticOctalLiteralsAreNotAllowed { return "Octal literals are not allowed. Use the syntax '{0}'." }
+  if code == DiagnosticDigitExpected { return "Digit expected." }
+  if code == DiagnosticHexadecimalDigitExpected { return "Hexadecimal digit expected." }
+  if code == DiagnosticUnexpectedEndOfText { return "Unexpected end of text." }
+  if code == DiagnosticInvalidCharacter { return "Invalid character." }
+  if code == DiagnosticUnterminatedTemplateLiteral { return "Unterminated template literal." }
+  if code == DiagnosticUnterminatedRegularExpressionLiteral { return "Unterminated regular expression literal." }
+  if code == DiagnosticBinaryDigitExpected { return "Binary digit expected." }
+  if code == DiagnosticOctalDigitExpected { return "Octal digit expected." }
+  if code == DiagnosticMergeConflictMarkerEncountered { return "Merge conflict marker encountered." }
+  if code == DiagnosticExtendedUnicodeEscapeOutOfRange { return "An extended Unicode escape value must be between 0x0 and 0x10FFFF inclusive." }
+  if code == DiagnosticUnterminatedUnicodeEscapeSequence { return "Unterminated Unicode escape sequence." }
+  if code == DiagnosticIdentifierCannotFollowNumericLiteral { return "An identifier or keyword cannot immediately follow a numeric literal." }
+  if code == DiagnosticBigIntCannotUseExponentialNotation { return "A bigint literal cannot use exponential notation." }
+  if code == DiagnosticBigIntMustBeAnInteger { return "A bigint literal must be an integer." }
+  if code == DiagnosticUnexpectedTokenDidYouMeanRbrace { return "Unexpected token. Did you mean `{'}'}` or `&rbrace;`?" }
+  if code == DiagnosticUnexpectedTokenDidYouMeanGt { return "Unexpected token. Did you mean `{'>'}` or `&gt;`?" }
+  if code == DiagnosticOctalEscapeSequencesAreNotAllowed { return "Octal escape sequences are not allowed. Use the syntax '{0}'." }
+  if code == DiagnosticEscapeSequenceIsNotAllowed { return "Escape sequence '{0}' is not allowed." }
+  if code == DiagnosticDecimalsWithLeadingZerosAreNotAllowed { return "Decimals with leading zeros are not allowed." }
+  if code == DiagnosticFileAppearsToBeBinary { return "File appears to be binary." }
+  if code == DiagnosticUnknownRegularExpressionFlag { return "Unknown regular expression flag." }
+  if code == DiagnosticDuplicateRegularExpressionFlag { return "Duplicate regular expression flag." }
+  if code == DiagnosticRegularExpressionFlagNeedsNewerTarget { return "This regular expression flag is only available when targeting '{0}' or later." }
+  if code == DiagnosticUnicodeAndUnicodeSetsFlagsConflict { return "The Unicode (u) flag and the Unicode Sets (v) flag cannot be set simultaneously." }
+  if code == DiagnosticCharacterCannotBeEscapedInRegularExpression { return "This character cannot be escaped in a regular expression." }
+  if code == DiagnosticOctalEscapeInCharacterClass { return "Octal escape sequences and backreferences are not allowed in a character class. If this was intended as an escape sequence, use the syntax '{0}' instead." }
+  if code == DiagnosticDecimalEscapeInCharacterClass { return "Decimal escape sequences and backreferences are not allowed in a character class." }
+  if code == DiagnosticUnicodeEscapeNeedsUnicodeMode { return "Unicode escape sequences are only available when the Unicode (u) flag or the Unicode Sets (v) flag is set." }
+  if code == DiagnosticNumericSeparatorsAreNotAllowedHere { return "Numeric separators are not allowed here." }
+  if code == DiagnosticMultipleConsecutiveNumericSeparators { return "Multiple consecutive numeric separators are not permitted." }
+  if code == DiagnosticShebangOnlyAtStartOfFile { return "'#!' can only be used at the start of a file." }
+  return ""
+}
+
+/// The scanner fields that `mark` saves and `rewind` restores (Go's `ScannerState`).
+pub struct ScannerState {
+  /// Current position in text (and ending position of current token).
+  pub pos: usize,
+  /// Starting position of current token including preceding whitespace.
+  pub fullStartPos: usize,
+  /// Starting position of non-whitespace part of current token.
+  pub tokenStart: usize,
+  /// Kind of current token.
+  pub token: Kind,
+  /// Flags for current token.
+  pub tokenFlags: TokenFlags,
+  /// How `tokenValue` rebuilds the current token's value.
+  pub tokenValueKind: TokenValueKind,
+  /// Start of the source range `tokenValue` reads.
+  pub tokenValueStart: usize,
+  /// End of the source range `tokenValue` reads.
+  pub tokenValueEnd: usize,
+  /// Number of comment directives seen (Go's `len(commentDirectives)`).
+  pub commentDirectiveCount: u32,
+  /// The most recent comment directive, valid when `commentDirectiveCount > 0`.
+  pub lastCommentDirective: CommentDirective,
+  /// Leading asterisks to skip when scanning types inside JSDoc. Should be 0 outside JSDoc.
+  pub skipJSDocLeadingAsterisks: i32,
+}
+
+impl Copy for ScannerState {}
+
+// The result of `scanEscapeSequence`: nothing, one code point (written as WTF-8), or raw source.
+struct EscapeResult {
+  kind: i32,
+  ch: i32,
+  rawStart: usize,
+  rawEnd: usize,
+}
+
+impl Copy for EscapeResult {}
+
+const escapeResultEmpty: i32 = 0
+const escapeResultCodePoint: i32 = 1
+const escapeResultRaw: i32 = 2
+
+fn escapeEmpty() -> EscapeResult {
+  return EscapeResult { kind: escapeResultEmpty, ch: 0, rawStart: 0, rawEnd: 0 }
+}
+
+fn escapeCodePoint(ch: i32) -> EscapeResult {
+  return EscapeResult { kind: escapeResultCodePoint, ch: ch, rawStart: 0, rawEnd: 0 }
+}
+
+fn escapeRaw(start: usize, end: usize) -> EscapeResult {
+  return EscapeResult { kind: escapeResultRaw, ch: 0, rawStart: start, rawEnd: end }
+}
+
+// A run of digits scanned by `scanHexDigits` or `scanBinaryOrOctalDigits`; `ok` is false when
+// fewer than the minimum were found (Go returns "").
+struct DigitRun {
+  ok: bool,
+  start: usize,
+  end: usize,
+}
+
+impl Copy for DigitRun {}
+
+// All conflict markers consist of the same character repeated seven times. If it is a <<<<<<< or
+// >>>>>>> marker then it is also followed by a space.
+const mergeConflictMarkerLength: usize = 7
+const maxAsciiCharacter: i32 = 127
+
+/// The TypeScript scanner (Go's `scanner.Scanner`).
+///
+/// Go embeds `ScannerState`; Silk has no embedding, so its fields are flattened here and
+/// `mark`/`rewind` copy them to and from a `ScannerState`. Go reports diagnostics through an
+/// `onError` callback; this port counts them and keeps the first and the last one.
 pub struct Scanner<'src> {
   pub text: string<'src>,
   pub bytes: &'src [u8],
-  pub pos: usize,
   pub end: usize,
+  pub languageVariant: LanguageVariant,
+  pub scriptTarget: ScriptTarget,
+  pub skipTrivia: bool,
+
+  // ScannerState
+  pub pos: usize,
   pub fullStartPos: usize,
   pub tokenStart: usize,
   pub token: Kind,
   pub tokenFlags: TokenFlags,
-  pub skipTrivia: bool,
+  pub tokenValueKind: TokenValueKind,
+  pub tokenValueStart: usize,
+  pub tokenValueEnd: usize,
+  pub commentDirectiveCount: u32,
+  pub lastCommentDirective: CommentDirective,
+  pub skipJSDocLeadingAsterisks: i32,
+
+  // Diagnostics (Go's `onError` callback).
+  /// When false, diagnostics are not recorded (Go's `onError == nil`).
+  pub reportErrors: bool,
+  /// Number of diagnostics reported so far.
+  pub errorCount: u32,
+  /// The first diagnostic, valid when `errorCount > 0`.
+  pub firstError: ScannerDiagnostic,
+  /// The most recent diagnostic, valid when `errorCount > 0`.
+  pub lastError: ScannerDiagnostic,
+}
+
+impl<'src> Copy for Scanner<'src> {}
+
+fn emptyDiagnostic() -> ScannerDiagnostic {
+  return ScannerDiagnostic { code: 0, pos: 0, length: 0 }
+}
+
+fn emptyCommentDirective() -> CommentDirective {
+  return CommentDirective { loc: TextRange { pos: 0, end: 0 }, kind: CommentDirectiveKindUnknown }
 }
 
 impl<'src> Scanner<'src> {
+  /// Creates a scanner over `text` (Go's `NewScanner` + `SetText` + `SetSkipTrivia`).
   pub fn make(text: string<'src>, skipTrivia: bool) -> Scanner<'src> {
     let bytes = String.utf8Bytes(text)
     return Scanner<'src> {
       text: text,
       bytes: bytes,
-      pos: 0,
       end: bytes.length,
+      languageVariant: LanguageVariantStandard,
+      scriptTarget: scriptTargetNone,
+      skipTrivia: skipTrivia,
+      pos: 0,
       fullStartPos: 0,
       tokenStart: 0,
       token: KindUnknown,
       tokenFlags: TokenFlagsNone,
-      skipTrivia: skipTrivia,
+      tokenValueKind: TokenValueKindNone,
+      tokenValueStart: 0,
+      tokenValueEnd: 0,
+      commentDirectiveCount: 0,
+      lastCommentDirective: emptyCommentDirective(),
+      skipJSDocLeadingAsterisks: 0,
+      reportErrors: true,
+      errorCount: 0,
+      firstError: emptyDiagnostic(),
+      lastError: emptyDiagnostic(),
     }
   }
 
+  /// Returns the token's source text, from `tokenStart` to `pos`.
   pub fn tokenText(self: &Self) -> string<'src> {
     return String.slice(self.text, self.tokenStart, self.pos - self.tokenStart)
   }
 
+  /// Returns the start of the token including preceding trivia.
+  pub fn tokenFullStart(self: &Self) -> usize {
+    return self.fullStartPos
+  }
+
+  /// Returns the end of the token.
+  pub fn tokenEnd(self: &Self) -> usize {
+    return self.pos
+  }
+
+  /// Returns the token's range without preceding trivia.
+  pub fn tokenRange(self: &Self) -> TextRange {
+    return TextRange { pos: self.tokenStart, end: self.pos }
+  }
+
+  /// Saves the scanner state (Go's `Mark`).
+  pub fn mark(self: &Self) -> ScannerState {
+    return ScannerState {
+      pos: self.pos,
+      fullStartPos: self.fullStartPos,
+      tokenStart: self.tokenStart,
+      token: self.token,
+      tokenFlags: self.tokenFlags,
+      tokenValueKind: self.tokenValueKind,
+      tokenValueStart: self.tokenValueStart,
+      tokenValueEnd: self.tokenValueEnd,
+      commentDirectiveCount: self.commentDirectiveCount,
+      lastCommentDirective: self.lastCommentDirective,
+      skipJSDocLeadingAsterisks: self.skipJSDocLeadingAsterisks,
+    }
+  }
+
+  /// Restores a state saved by `mark` (Go's `Rewind`).
+  pub fn rewind(self: &mut Self, state: ScannerState) -> () {
+    self.pos = state.pos
+    self.fullStartPos = state.fullStartPos
+    self.tokenStart = state.tokenStart
+    self.token = state.token
+    self.tokenFlags = state.tokenFlags
+    self.tokenValueKind = state.tokenValueKind
+    self.tokenValueStart = state.tokenValueStart
+    self.tokenValueEnd = state.tokenValueEnd
+    self.commentDirectiveCount = state.commentDirectiveCount
+    self.lastCommentDirective = state.lastCommentDirective
+    self.skipJSDocLeadingAsterisks = state.skipJSDocLeadingAsterisks
+  }
+
+  /// Moves to `pos` without changing the token (Go's `ResetPos`).
+  pub fn resetPos(self: &mut Self, pos: usize) -> () {
+    self.pos = pos
+    self.fullStartPos = pos
+    self.tokenStart = pos
+  }
+
+  /// Moves to `pos` and clears the token (Go's `ResetTokenState`).
+  pub fn resetTokenState(self: &mut Self, pos: usize) -> () {
+    self.resetPos(pos)
+    self.token = KindUnknown
+    self.tokenValueKind = TokenValueKindNone
+    self.tokenValueStart = pos
+    self.tokenValueEnd = pos
+    self.tokenFlags = TokenFlagsNone
+  }
+
+  /// Increments or decrements the JSDoc leading-asterisk skipping depth.
+  pub fn setSkipJSDocLeadingAsterisks(self: &mut Self, skip: bool) -> () {
+    if skip {
+      self.skipJSDocLeadingAsterisks = self.skipJSDocLeadingAsterisks + 1
+    } else {
+      self.skipJSDocLeadingAsterisks = self.skipJSDocLeadingAsterisks - 1
+    }
+  }
+
+  /// Sets whether `scan` skips trivia.
+  pub fn setSkipTrivia(self: &mut Self, skip: bool) -> () {
+    self.skipTrivia = skip
+  }
+
+  /// Replaces the text and clears the scanner state (Go's `SetText`).
+  pub fn setText(self: &mut Self, text: string<'src>) -> () {
+    self.text = text
+    self.bytes = String.utf8Bytes(text)
+    self.end = self.bytes.length
+    self.resetTokenState(0)
+    self.commentDirectiveCount = 0
+    self.lastCommentDirective = emptyCommentDirective()
+    self.skipJSDocLeadingAsterisks = 0
+  }
+
+  /// Sets the language variant; JSX enables `</` tokens and JSX identifier characters.
+  pub fn setLanguageVariant(self: &mut Self, languageVariant: LanguageVariant) -> () {
+    self.languageVariant = languageVariant
+  }
+
+  /// Sets the script target used to check regular expression flag availability.
+  pub fn setScriptTarget(self: &mut Self, scriptTarget: ScriptTarget) -> () {
+    self.scriptTarget = scriptTarget
+  }
+
+  fn languageVersion(self: &Self) -> ScriptTarget {
+    if self.scriptTarget == scriptTargetNone {
+      return ScriptTargetLatest
+    }
+    return self.scriptTarget
+  }
+
+  /// Reports whether the token contains a `\uXXXX` escape.
+  pub fn hasUnicodeEscape(self: &Self) -> bool {
+    return (self.tokenFlags & TokenFlagsUnicodeEscape) != 0
+  }
+
+  /// Reports whether the token contains a `\u{X}` escape.
+  pub fn hasExtendedUnicodeEscape(self: &Self) -> bool {
+    return (self.tokenFlags & TokenFlagsExtendedUnicodeEscape) != 0
+  }
+
+  /// Reports whether a line break precedes the token.
   pub fn hasPrecedingLineBreak(self: &Self) -> bool {
     return (self.tokenFlags & TokenFlagsPrecedingLineBreak) != 0
   }
 
-  fn byteAt(self: &Self, index: usize) -> u32 {
-    if index >= self.end {
-      return 0
-    }
-    return u8.toU32(self.bytes[index])
+  /// Reports whether a `/** ... */` comment precedes the token.
+  pub fn hasPrecedingJSDocComment(self: &Self) -> bool {
+    return (self.tokenFlags & TokenFlagsPrecedingJSDocComment) != 0
   }
 
-  fn scanNumber(self: &mut Self) -> Kind {
-    let start = self.pos
-    // Check 0x / 0b / 0o prefixes
-    if self.byteAt(self.pos) == 0x30 && self.pos + 1 < self.end {
-      let next = self.byteAt(self.pos + 1)
-      if next == 0x78 || next == 0x58 {
-        // 0x / 0X
-        self.pos = self.pos + 2
-        self.tokenFlags = self.tokenFlags | TokenFlagsHexSpecifier
-        while self.pos < self.end && (isHexDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
-          if self.byteAt(self.pos) == 0x5F {
-            self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
-          }
-          self.pos = self.pos + 1
-        }
-        if self.pos < self.end && self.byteAt(self.pos) == 0x6E {
-          self.pos = self.pos + 1
-          return KindBigIntLiteral
-        }
-        return KindNumericLiteral
-      }
-      if next == 0x62 || next == 0x42 {
-        // 0b / 0B
-        self.pos = self.pos + 2
-        self.tokenFlags = self.tokenFlags | TokenFlagsBinarySpecifier
-        while self.pos < self.end {
-          let b = self.byteAt(self.pos)
-          if b == 0x30 || b == 0x31 {
-            self.pos = self.pos + 1
-          } else if b == 0x5F {
-            self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
-            self.pos = self.pos + 1
-          } else {
-            break
-          }
-        }
-        if self.pos < self.end && self.byteAt(self.pos) == 0x6E {
-          self.pos = self.pos + 1
-          return KindBigIntLiteral
-        }
-        return KindNumericLiteral
-      }
-      if next == 0x6F || next == 0x4F {
-        // 0o / 0O
-        self.pos = self.pos + 2
-        self.tokenFlags = self.tokenFlags | TokenFlagsOctalSpecifier
-        while self.pos < self.end && (isOctalDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
-          if self.byteAt(self.pos) == 0x5F {
-            self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
-          }
-          self.pos = self.pos + 1
-        }
-        if self.pos < self.end && self.byteAt(self.pos) == 0x6E {
-          self.pos = self.pos + 1
-          return KindBigIntLiteral
-        }
-        return KindNumericLiteral
-      }
-    }
-
-    // Decimal integer part
-    while self.pos < self.end && (isDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
-      if self.byteAt(self.pos) == 0x5F {
-        self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
-      }
-      self.pos = self.pos + 1
-    }
-
-    // BigInt suffix on integer
-    if self.pos < self.end && self.byteAt(self.pos) == 0x6E && self.pos > start {
-      self.pos = self.pos + 1
-      return KindBigIntLiteral
-    }
-
-    // Fractional part
-    if self.pos < self.end && self.byteAt(self.pos) == 0x2E {
-      self.pos = self.pos + 1
-      while self.pos < self.end && (isDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
-        if self.byteAt(self.pos) == 0x5F {
-          self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
-        }
-        self.pos = self.pos + 1
-      }
-    }
-
-    // Exponent part
-    if self.pos < self.end && (self.byteAt(self.pos) == 0x65 || self.byteAt(self.pos) == 0x45) {
-      self.tokenFlags = self.tokenFlags | TokenFlagsScientific
-      self.pos = self.pos + 1
-      if self.pos < self.end && (self.byteAt(self.pos) == 0x2B || self.byteAt(self.pos) == 0x2D) {
-        self.pos = self.pos + 1
-      }
-      while self.pos < self.end && (isDigit(self.byteAt(self.pos)) || self.byteAt(self.pos) == 0x5F) {
-        self.pos = self.pos + 1
-      }
-    }
-
-    return KindNumericLiteral
+  /// Reports whether JSDoc leading asterisks were skipped before the token.
+  pub fn hasPrecedingJSDocLeadingAsterisks(self: &Self) -> bool {
+    return (self.tokenFlags & TokenFlagsPrecedingJSDocLeadingAsterisks) != 0
   }
 
-  fn scanString(self: &mut Self, quote: u32) -> Kind {
-    if quote == 0x27 {
-      self.tokenFlags = self.tokenFlags | TokenFlagsSingleQuote
-    }
-    self.pos = self.pos + 1
-    while self.pos < self.end {
-      let ch = self.byteAt(self.pos)
-      if ch == quote {
-        self.pos = self.pos + 1
-        return KindStringLiteral
-      }
-      if ch == 0x5C {
-        // Escape sequence
-        self.pos = self.pos + 1
-        if self.pos < self.end {
-          if self.byteAt(self.pos) == 0x0D && self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x0A {
-            self.pos = self.pos + 2
-          } else {
-            self.pos = self.pos + 1
-          }
-        }
-        continue
-      }
-      if isLineBreak(ch) {
-        self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
-        return KindStringLiteral
-      }
-      self.pos = self.pos + 1
-    }
-    self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
-    return KindStringLiteral
+  /// Reports whether a preceding JSDoc comment has a `@deprecated` tag.
+  pub fn hasPrecedingJSDocWithDeprecatedTag(self: &Self) -> bool {
+    return (self.tokenFlags & TokenFlagsPrecedingJSDocWithDeprecated) != 0
   }
 
-  fn scanTemplate(self: &mut Self, isHead: bool) -> Kind {
-    self.pos = self.pos + 1
-    while self.pos < self.end {
-      let ch = self.byteAt(self.pos)
-      if ch == 0x60 {
-        self.pos = self.pos + 1
-        if isHead {
-          return KindNoSubstitutionTemplateLiteral
-        }
-        return KindTemplateTail
-      }
-      if ch == 0x24 && self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x7B {
-        self.pos = self.pos + 2
-        if isHead {
-          return KindTemplateHead
-        }
-        return KindTemplateMiddle
-      }
-      if ch == 0x5C {
-        self.pos = self.pos + 1
-        if self.pos < self.end {
-          self.pos = self.pos + 1
-        }
-        continue
-      }
-      self.pos = self.pos + 1
-    }
-    self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
-    if isHead {
-      return KindNoSubstitutionTemplateLiteral
-    }
-    return KindTemplateTail
+  /// Reports whether a preceding JSDoc comment has a `@see` or `@link` tag.
+  pub fn hasPrecedingJSDocWithSeeOrLink(self: &Self) -> bool {
+    return (self.tokenFlags & TokenFlagsPrecedingJSDocWithSeeOrLink) != 0
   }
 
-  /// Scans the next token from the source text, mirroring `Scanner.Scan()` in `typescript-go`.
+  // Scans a JSDoc comment for @deprecated, @see, and @link tags, setting the token flags.
+  fn scanJSDocCommentForTags(self: &mut Self, start: usize, end: usize) -> () {
+    let mut i = start
+    while true {
+      while i < end && self.bytes[i] != 0x40 {
+        i = i + 1
+      }
+      if i >= end {
+        return
+      }
+      i = i + 1
+      if (self.tokenFlags & TokenFlagsPrecedingJSDocWithDeprecated) == 0 && hasJSDocTag(self.bytes, i, end, "deprecated") {
+        self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingJSDocWithDeprecated
+      }
+      if (self.tokenFlags & TokenFlagsPrecedingJSDocWithSeeOrLink) == 0
+        && (hasJSDocTag(self.bytes, i, end, "see") || hasJSDocTag(self.bytes, i, end, "link")
+          || hasJSDocTag(self.bytes, i, end, "linkcode") || hasJSDocTag(self.bytes, i, end, "linkplain")) {
+        self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingJSDocWithSeeOrLink
+      }
+      if (self.tokenFlags & (TokenFlagsPrecedingJSDocWithDeprecated | TokenFlagsPrecedingJSDocWithSeeOrLink))
+        == (TokenFlagsPrecedingJSDocWithDeprecated | TokenFlagsPrecedingJSDocWithSeeOrLink) {
+        return
+      }
+    }
+  }
+
+  fn error(self: &mut Self, code: i32) -> () {
+    let errorPos = self.pos
+    self.errorAt(code, errorPos, 0)
+  }
+
+  fn errorAt(self: &mut Self, code: i32, pos: usize, length: usize) -> () {
+    if !self.reportErrors {
+      return
+    }
+    let diagnostic = ScannerDiagnostic { code: code, pos: pos, length: length }
+    if self.errorCount == 0 {
+      self.firstError = diagnostic
+    }
+    self.lastError = diagnostic
+    self.errorCount = self.errorCount + 1
+  }
+
+  // Returns the byte at `pos` as a rune, or -1 at the end. It decodes only one byte: compare with
+  // `RuneSelf` before trusting it, and use `charAndSize` for non-ASCII text.
+  fn char(self: &Self) -> i32 {
+    if self.pos < self.end {
+      return u8.toI32(self.bytes[self.pos])
+    }
+    return -1
+  }
+
+  // Returns the byte at `pos + offset` as a rune, or -1 past the end.
+  fn charAt(self: &Self, offset: usize) -> i32 {
+    if self.pos + offset < self.end {
+      return u8.toI32(self.bytes[self.pos + offset])
+    }
+    return -1
+  }
+
+  fn charAndSize(self: &Self) -> CodePointAndSize {
+    if self.pos < self.end {
+      let b = u8.toI32(self.bytes[self.pos])
+      if b < RuneSelf {
+        return CodePointAndSize { ch: b, size: 1 }
+      }
+    }
+    return decodeUtf8CodePoint(self.bytes, self.pos)
+  }
+
+  /// Scans the next token (Go's `Scan`).
   pub fn scan(self: &mut Self) -> Kind {
     self.fullStartPos = self.pos
     self.tokenFlags = TokenFlagsNone
     while true {
+      let ch = self.char()
       self.tokenStart = self.pos
-      if self.pos >= self.end {
-        self.token = KindEndOfFile
-        return KindEndOfFile
-      }
-      let ch = self.byteAt(self.pos)
 
-      // Line breaks
-      if ch == 0x0A {
+      if ch == 0x09 || ch == 0x0B || ch == 0x0C || ch == 0x20 {
+        // '\t', '\v', '\f', ' '
         self.pos = self.pos + 1
-        self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
         if self.skipTrivia {
           continue
         }
-        self.token = KindNewLineTrivia
-        return KindNewLineTrivia
-      }
-      if ch == 0x0D {
-        self.pos = self.pos + 1
-        if self.pos < self.end && self.byteAt(self.pos) == 0x0A {
-          self.pos = self.pos + 1
-        }
-        self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
-        if self.skipTrivia {
-          continue
-        }
-        self.token = KindNewLineTrivia
-        return KindNewLineTrivia
-      }
-
-      // Single-line whitespace
-      if isWhiteSpaceSingleLine(ch) {
-        self.pos = self.pos + 1
-        while self.pos < self.end && isWhiteSpaceSingleLine(self.byteAt(self.pos)) {
-          self.pos = self.pos + 1
-        }
-        if self.skipTrivia {
-          continue
+        while true {
+          let next = self.charAndSize()
+          if !isWhiteSpaceSingleLine(next.ch) {
+            break
+          }
+          self.pos = self.pos + next.size
         }
         self.token = KindWhitespaceTrivia
-        return KindWhitespaceTrivia
+        return self.token
       }
-
-      // Comments and slash operators
-      if ch == 0x2F {
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x2F {
-            // Single-line comment
-            self.pos = self.pos + 2
-            while self.pos < self.end && !isLineBreak(self.byteAt(self.pos)) {
-              self.pos = self.pos + 1
+      if ch == 0x0A || ch == 0x0D {
+        self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
+        if self.skipTrivia {
+          self.pos = self.pos + 1
+          // b == ' ' || (b >= '\t' && b <= '\r')
+          while self.pos < self.end {
+            let b = self.bytes[self.pos]
+            if !(b == 0x20 || (b >= 0x09 && b <= 0x0D)) {
+              break
             }
-            if self.skipTrivia {
-              continue
-            }
-            self.token = KindSingleLineCommentTrivia
-            return KindSingleLineCommentTrivia
+            self.pos = self.pos + 1
           }
-          if next == 0x2A {
-            // Multi-line comment
-            self.pos = self.pos + 2
-            let mut closed = false
-            while self.pos < self.end {
-              let c = self.byteAt(self.pos)
-              if c == 0x2A && self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x2F {
-                self.pos = self.pos + 2
-                closed = true
-                break
-              }
-              if isLineBreak(c) {
-                self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
-              }
-              self.pos = self.pos + 1
-            }
-            if !closed {
-              self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
-            }
-            if self.skipTrivia {
-              continue
-            }
-            self.token = KindMultiLineCommentTrivia
-            return KindMultiLineCommentTrivia
-          }
-          if next == 0x3D {
-            self.pos = self.pos + 2
-            self.token = KindSlashEqualsToken
-            return KindSlashEqualsToken
-          }
+          continue
         }
-        self.pos = self.pos + 1
-        self.token = KindSlashToken
-        return KindSlashToken
+        if ch == 0x0D && self.charAt(1) == 0x0A {
+          self.pos = self.pos + 2
+        } else {
+          self.pos = self.pos + 1
+        }
+        self.token = KindNewLineTrivia
+        return self.token
       }
-
-      // String literals
+      if ch == 0x21 {
+        // '!'
+        if self.charAt(1) == 0x3D {
+          if self.charAt(2) == 0x3D {
+            self.pos = self.pos + 3
+            self.token = KindExclamationEqualsEqualsToken
+          } else {
+            self.pos = self.pos + 2
+            self.token = KindExclamationEqualsToken
+          }
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindExclamationToken
+        }
+        return self.token
+      }
       if ch == 0x22 || ch == 0x27 {
-        let kind = self.scanString(ch)
-        self.token = kind
-        return kind
+        // '"', '\''
+        self.scanString(false)
+        self.token = KindStringLiteral
+        return self.token
       }
-
-      // Template literals
       if ch == 0x60 {
-        let kind = self.scanTemplate(true)
-        self.token = kind
-        return kind
+        // '`'
+        self.token = self.scanTemplateAndSetTokenValue(false)
+        return self.token
       }
-
-      // Numbers
-      if isDigit(ch) {
-        let kind = self.scanNumber()
-        self.token = kind
-        return kind
-      }
-
-      // Dot, DotDotDot, or fractional number (.5)
-      if ch == 0x2E {
-        if self.pos + 1 < self.end && isDigit(self.byteAt(self.pos + 1)) {
-          let kind = self.scanNumber()
-          self.token = kind
-          return kind
-        }
-        if self.pos + 2 < self.end && self.byteAt(self.pos + 1) == 0x2E && self.byteAt(self.pos + 2) == 0x2E {
-          self.pos = self.pos + 3
-          self.token = KindDotDotDotToken
-          return KindDotDotDotToken
-        }
-        self.pos = self.pos + 1
-        self.token = KindDotToken
-        return KindDotToken
-      }
-
-      // Private identifier (#name)
-      if ch == 0x23 {
-        self.pos = self.pos + 1
-        while self.pos < self.end && isIdentifierPart(self.byteAt(self.pos)) {
+      if ch == 0x25 {
+        // '%'
+        if self.charAt(1) == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindPercentEqualsToken
+        } else {
           self.pos = self.pos + 1
+          self.token = KindPercentToken
         }
-        self.token = KindPrivateIdentifier
-        return KindPrivateIdentifier
+        return self.token
       }
-
-      // Identifiers and keywords
-      if isIdentifierStart(ch) {
-        self.pos = self.pos + 1
-        while self.pos < self.end && isIdentifierPart(self.byteAt(self.pos)) {
+      if ch == 0x26 {
+        // '&'
+        let next = self.charAt(1)
+        if next == 0x26 {
+          if self.charAt(2) == 0x3D {
+            self.pos = self.pos + 3
+            self.token = KindAmpersandAmpersandEqualsToken
+          } else {
+            self.pos = self.pos + 2
+            self.token = KindAmpersandAmpersandToken
+          }
+        } else if next == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindAmpersandEqualsToken
+        } else {
           self.pos = self.pos + 1
+          self.token = KindAmpersandToken
         }
-        let word = self.tokenText()
-        let kind = textToKeyword(word)
-        self.token = kind
-        return kind
-      }
-
-      // Single-char and multi-char punctuation
-      if ch == 0x7B {
-        self.pos = self.pos + 1
-        self.token = KindOpenBraceToken
-        return KindOpenBraceToken
-      }
-      if ch == 0x7D {
-        self.pos = self.pos + 1
-        self.token = KindCloseBraceToken
-        return KindCloseBraceToken
+        return self.token
       }
       if ch == 0x28 {
         self.pos = self.pos + 1
         self.token = KindOpenParenToken
-        return KindOpenParenToken
+        return self.token
       }
       if ch == 0x29 {
         self.pos = self.pos + 1
         self.token = KindCloseParenToken
-        return KindCloseParenToken
+        return self.token
       }
-      if ch == 0x5B {
-        self.pos = self.pos + 1
-        self.token = KindOpenBracketToken
-        return KindOpenBracketToken
+      if ch == 0x2A {
+        // '*'
+        let next = self.charAt(1)
+        if next == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindAsteriskEqualsToken
+        } else if next == 0x2A {
+          if self.charAt(2) == 0x3D {
+            self.pos = self.pos + 3
+            self.token = KindAsteriskAsteriskEqualsToken
+          } else {
+            self.pos = self.pos + 2
+            self.token = KindAsteriskAsteriskToken
+          }
+        } else {
+          self.pos = self.pos + 1
+          if self.skipJSDocLeadingAsterisks != 0
+            && (self.tokenFlags & TokenFlagsPrecedingJSDocLeadingAsterisks) == 0
+            && (self.tokenFlags & TokenFlagsPrecedingLineBreak) != 0 {
+            self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingJSDocLeadingAsterisks
+            continue
+          }
+          self.token = KindAsteriskToken
+        }
+        return self.token
       }
-      if ch == 0x5D {
-        self.pos = self.pos + 1
-        self.token = KindCloseBracketToken
-        return KindCloseBracketToken
-      }
-      if ch == 0x3B {
-        self.pos = self.pos + 1
-        self.token = KindSemicolonToken
-        return KindSemicolonToken
+      if ch == 0x2B {
+        // '+'
+        let next = self.charAt(1)
+        if next == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindPlusEqualsToken
+        } else if next == 0x2B {
+          self.pos = self.pos + 2
+          self.token = KindPlusPlusToken
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindPlusToken
+        }
+        return self.token
       }
       if ch == 0x2C {
         self.pos = self.pos + 1
         self.token = KindCommaToken
-        return KindCommaToken
+        return self.token
+      }
+      if ch == 0x2D {
+        // '-'
+        let next = self.charAt(1)
+        if next == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindMinusEqualsToken
+        } else if next == 0x2D {
+          self.pos = self.pos + 2
+          self.token = KindMinusMinusToken
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindMinusToken
+        }
+        return self.token
+      }
+      if ch == 0x2E {
+        // '.'
+        let next = self.charAt(1)
+        if isDigit(next) {
+          self.token = self.scanNumber()
+        } else if next == 0x2E && self.charAt(2) == 0x2E {
+          self.pos = self.pos + 3
+          self.token = KindDotDotDotToken
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindDotToken
+        }
+        return self.token
+      }
+      if ch == 0x2F {
+        // '/'
+        // Single-line comment
+        if self.charAt(1) == 0x2F {
+          self.pos = self.pos + 2
+          while true {
+            while self.pos < self.end && self.bytes[self.pos] != 0x0A && self.bytes[self.pos] != 0x0D && self.bytes[self.pos] < 0x80 {
+              self.pos = self.pos + 1
+            }
+            let c = self.charAndSize()
+            if c.size == 0 || isLineBreak(c.ch) {
+              break
+            }
+            self.pos = self.pos + c.size
+          }
+          let commentStart = self.tokenStart
+          let commentEnd = self.pos
+          self.processCommentDirective(commentStart, commentEnd, false)
+          if self.skipTrivia {
+            continue
+          }
+          self.token = KindSingleLineCommentTrivia
+          return self.token
+        }
+        // Multi-line comment
+        if self.charAt(1) == 0x2A {
+          self.pos = self.pos + 2
+          let isJSDoc = self.char() == 0x2A && self.charAt(1) != 0x2F
+          let mut commentClosed = false
+          let mut lastLineStart = self.tokenStart
+          while true {
+            while self.pos < self.end {
+              let b = self.bytes[self.pos]
+              if b == 0x2A || b == 0x0A || b == 0x0D || b >= 0x80 {
+                break
+              }
+              self.pos = self.pos + 1
+            }
+            let c = self.charAndSize()
+            if c.size == 0 {
+              break
+            }
+            if c.ch == 0x2A && self.charAt(1) == 0x2F {
+              self.pos = self.pos + 2
+              commentClosed = true
+              break
+            }
+            self.pos = self.pos + c.size
+            if isLineBreak(c.ch) {
+              lastLineStart = self.pos
+              self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
+            }
+          }
+          if isJSDoc {
+            self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingJSDocComment
+            let commentStart = self.tokenStart
+            let commentEnd = self.pos
+            self.scanJSDocCommentForTags(commentStart, commentEnd)
+          }
+          let commentEnd = self.pos
+          self.processCommentDirective(lastLineStart, commentEnd, true)
+          if !commentClosed {
+            self.error(DiagnosticAsteriskSlashExpected)
+          }
+          if self.skipTrivia {
+            continue
+          }
+          if !commentClosed {
+            self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+          }
+          self.token = KindMultiLineCommentTrivia
+          return self.token
+        }
+        if self.charAt(1) == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindSlashEqualsToken
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindSlashToken
+        }
+        return self.token
+      }
+      if ch == 0x30 {
+        // '0'
+        let next = self.charAt(1)
+        if next == 0x58 || next == 0x78 {
+          // 0X / 0x
+          self.pos = self.pos + 2
+          let digits = self.scanHexDigits(1, true, true)
+          if !digits.ok {
+            self.error(DiagnosticHexadecimalDigitExpected)
+          }
+          self.setTokenValue(TokenValueKindHex, digits.start, digits.end)
+          if !digits.ok {
+            self.tokenValueEnd = digits.start
+          }
+          self.tokenFlags = self.tokenFlags | TokenFlagsHexSpecifier
+          self.token = self.scanBigIntSuffix()
+          return self.token
+        }
+        if next == 0x42 || next == 0x62 {
+          // 0B / 0b
+          self.pos = self.pos + 2
+          let digits = self.scanBinaryOrOctalDigits(2)
+          if !digits.ok {
+            self.error(DiagnosticBinaryDigitExpected)
+          }
+          self.setTokenValue(TokenValueKindBinary, digits.start, digits.end)
+          self.tokenFlags = self.tokenFlags | TokenFlagsBinarySpecifier
+          self.token = self.scanBigIntSuffix()
+          return self.token
+        }
+        if next == 0x4F || next == 0x6F {
+          // 0O / 0o
+          self.pos = self.pos + 2
+          let digits = self.scanBinaryOrOctalDigits(8)
+          if !digits.ok {
+            self.error(DiagnosticOctalDigitExpected)
+          }
+          self.setTokenValue(TokenValueKindOctal, digits.start, digits.end)
+          self.tokenFlags = self.tokenFlags | TokenFlagsOctalSpecifier
+          self.token = self.scanBigIntSuffix()
+          return self.token
+        }
+        self.token = self.scanNumber()
+        return self.token
+      }
+      if ch >= 0x31 && ch <= 0x39 {
+        self.token = self.scanNumber()
+        return self.token
       }
       if ch == 0x3A {
         self.pos = self.pos + 1
         self.token = KindColonToken
-        return KindColonToken
+        return self.token
+      }
+      if ch == 0x3B {
+        self.pos = self.pos + 1
+        self.token = KindSemicolonToken
+        return self.token
+      }
+      if ch == 0x3C {
+        // '<'
+        if self.charAt(1) == 0x3C && isConflictMarkerTrivia(self.bytes, self.pos) {
+          let markerPos = self.pos
+          self.pos = self.scanConflictMarker(markerPos)
+          if self.skipTrivia {
+            continue
+          }
+          self.token = KindConflictMarkerTrivia
+          return self.token
+        }
+        if self.charAt(1) == 0x3C {
+          if self.charAt(2) == 0x3D {
+            self.pos = self.pos + 3
+            self.token = KindLessThanLessThanEqualsToken
+          } else {
+            self.pos = self.pos + 2
+            self.token = KindLessThanLessThanToken
+          }
+        } else if self.charAt(1) == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindLessThanEqualsToken
+        } else if self.languageVariant == LanguageVariantJSX && self.charAt(1) == 0x2F && self.charAt(2) != 0x2A {
+          self.pos = self.pos + 2
+          self.token = KindLessThanSlashToken
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindLessThanToken
+        }
+        return self.token
+      }
+      if ch == 0x3D {
+        // '='
+        if self.charAt(1) == 0x3D && isConflictMarkerTrivia(self.bytes, self.pos) {
+          let markerPos = self.pos
+          self.pos = self.scanConflictMarker(markerPos)
+          if self.skipTrivia {
+            continue
+          }
+          self.token = KindConflictMarkerTrivia
+          return self.token
+        }
+        if self.charAt(1) == 0x3D {
+          if self.charAt(2) == 0x3D {
+            self.pos = self.pos + 3
+            self.token = KindEqualsEqualsEqualsToken
+          } else {
+            self.pos = self.pos + 2
+            self.token = KindEqualsEqualsToken
+          }
+        } else if self.charAt(1) == 0x3E {
+          self.pos = self.pos + 2
+          self.token = KindEqualsGreaterThanToken
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindEqualsToken
+        }
+        return self.token
+      }
+      if ch == 0x3E {
+        // '>': always a single token; the parser calls `reScanGreaterThanToken` for `>=`, `>>`, ...
+        if self.charAt(1) == 0x3E && isConflictMarkerTrivia(self.bytes, self.pos) {
+          let markerPos = self.pos
+          self.pos = self.scanConflictMarker(markerPos)
+          if self.skipTrivia {
+            continue
+          }
+          self.token = KindConflictMarkerTrivia
+          return self.token
+        }
+        self.pos = self.pos + 1
+        self.token = KindGreaterThanToken
+        return self.token
+      }
+      if ch == 0x3F {
+        // '?'
+        if self.charAt(1) == 0x2E && !isDigit(self.charAt(2)) {
+          self.pos = self.pos + 2
+          self.token = KindQuestionDotToken
+        } else if self.charAt(1) == 0x3F {
+          if self.charAt(2) == 0x3D {
+            self.pos = self.pos + 3
+            self.token = KindQuestionQuestionEqualsToken
+          } else {
+            self.pos = self.pos + 2
+            self.token = KindQuestionQuestionToken
+          }
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindQuestionToken
+        }
+        return self.token
+      }
+      if ch == 0x5B {
+        self.pos = self.pos + 1
+        self.token = KindOpenBracketToken
+        return self.token
+      }
+      if ch == 0x5D {
+        self.pos = self.pos + 1
+        self.token = KindCloseBracketToken
+        return self.token
+      }
+      if ch == 0x5E {
+        // '^'
+        if self.charAt(1) == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindCaretEqualsToken
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindCaretToken
+        }
+        return self.token
+      }
+      if ch == 0x7B {
+        self.pos = self.pos + 1
+        self.token = KindOpenBraceToken
+        return self.token
+      }
+      if ch == 0x7C {
+        // '|'
+        if self.charAt(1) == 0x7C && isConflictMarkerTrivia(self.bytes, self.pos) {
+          let markerPos = self.pos
+          self.pos = self.scanConflictMarker(markerPos)
+          if self.skipTrivia {
+            continue
+          }
+          self.token = KindConflictMarkerTrivia
+          return self.token
+        }
+        if self.charAt(1) == 0x7C {
+          if self.charAt(2) == 0x3D {
+            self.pos = self.pos + 3
+            self.token = KindBarBarEqualsToken
+          } else {
+            self.pos = self.pos + 2
+            self.token = KindBarBarToken
+          }
+        } else if self.charAt(1) == 0x3D {
+          self.pos = self.pos + 2
+          self.token = KindBarEqualsToken
+        } else {
+          self.pos = self.pos + 1
+          self.token = KindBarToken
+        }
+        return self.token
+      }
+      if ch == 0x7D {
+        self.pos = self.pos + 1
+        self.token = KindCloseBraceToken
+        return self.token
       }
       if ch == 0x7E {
         self.pos = self.pos + 1
         self.token = KindTildeToken
-        return KindTildeToken
+        return self.token
       }
       if ch == 0x40 {
         self.pos = self.pos + 1
         self.token = KindAtToken
-        return KindAtToken
+        return self.token
       }
-
-      if ch == 0x3F {
-        // ?, ?., ??, ??=
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x2E && !(self.pos + 2 < self.end && isDigit(self.byteAt(self.pos + 2))) {
-            self.pos = self.pos + 2
-            self.token = KindQuestionDotToken
-            return KindQuestionDotToken
-          }
-          if next == 0x3F {
-            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
-              self.pos = self.pos + 3
-              self.token = KindQuestionQuestionEqualsToken
-              return KindQuestionQuestionEqualsToken
-            }
-            self.pos = self.pos + 2
-            self.token = KindQuestionQuestionToken
-            return KindQuestionQuestionToken
-          }
+      if ch == 0x5C {
+        // '\\'
+        let cp = self.peekUnicodeEscape()
+        if cp >= 0 && isIdentifierStart(cp) {
+          let start = self.pos
+          drop self.scanUnicodeEscape(true)
+          self.scanIdentifierParts()
+          let valueEnd = self.pos
+          self.setTokenValue(TokenValueKindIdentifier, start, valueEnd)
+          self.token = self.identifierTokenOfValue()
+        } else {
+          self.scanInvalidCharacter()
         }
-        self.pos = self.pos + 1
-        self.token = KindQuestionToken
-        return KindQuestionToken
+        return self.token
       }
-
-      if ch == 0x3D {
-        // =, ==, ===, =>
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x3D {
-            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
-              self.pos = self.pos + 3
-              self.token = KindEqualsEqualsEqualsToken
-              return KindEqualsEqualsEqualsToken
-            }
+      if ch == 0x23 {
+        // '#'
+        if self.charAt(1) == 0x21 {
+          if self.pos == 0 {
             self.pos = self.pos + 2
-            self.token = KindEqualsEqualsToken
-            return KindEqualsEqualsToken
-          }
-          if next == 0x3E {
-            self.pos = self.pos + 2
-            self.token = KindEqualsGreaterThanToken
-            return KindEqualsGreaterThanToken
-          }
-        }
-        self.pos = self.pos + 1
-        self.token = KindEqualsToken
-        return KindEqualsToken
-      }
-
-      if ch == 0x21 {
-        // !, !=, !==
-        if self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x3D {
-          if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
-            self.pos = self.pos + 3
-            self.token = KindExclamationEqualsEqualsToken
-            return KindExclamationEqualsEqualsToken
-          }
-          self.pos = self.pos + 2
-          self.token = KindExclamationEqualsToken
-          return KindExclamationEqualsToken
-        }
-        self.pos = self.pos + 1
-        self.token = KindExclamationToken
-        return KindExclamationToken
-      }
-
-      if ch == 0x3C {
-        // <, <=, <<, <<=, </
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x3D {
-            self.pos = self.pos + 2
-            self.token = KindLessThanEqualsToken
-            return KindLessThanEqualsToken
-          }
-          if next == 0x3C {
-            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
-              self.pos = self.pos + 3
-              self.token = KindLessThanLessThanEqualsToken
-              return KindLessThanLessThanEqualsToken
-            }
-            self.pos = self.pos + 2
-            self.token = KindLessThanLessThanToken
-            return KindLessThanLessThanToken
-          }
-          if next == 0x2F {
-            self.pos = self.pos + 2
-            self.token = KindLessThanSlashToken
-            return KindLessThanSlashToken
-          }
-        }
-        self.pos = self.pos + 1
-        self.token = KindLessThanToken
-        return KindLessThanToken
-      }
-
-      if ch == 0x3E {
-        // >, >=, >>, >>=, >>>, >>>=
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x3D {
-            self.pos = self.pos + 2
-            self.token = KindGreaterThanEqualsToken
-            return KindGreaterThanEqualsToken
-          }
-          if next == 0x3E {
-            if self.pos + 2 < self.end {
-              let next2 = self.byteAt(self.pos + 2)
-              if next2 == 0x3E {
-                if self.pos + 3 < self.end && self.byteAt(self.pos + 3) == 0x3D {
-                  self.pos = self.pos + 4
-                  self.token = KindGreaterThanGreaterThanGreaterThanEqualsToken
-                  return KindGreaterThanGreaterThanGreaterThanEqualsToken
-                }
-                self.pos = self.pos + 3
-                self.token = KindGreaterThanGreaterThanGreaterThanToken
-                return KindGreaterThanGreaterThanGreaterThanToken
+            while true {
+              let c = self.charAndSize()
+              if c.size == 0 || isLineBreak(c.ch) {
+                break
               }
-              if next2 == 0x3D {
-                self.pos = self.pos + 3
-                self.token = KindGreaterThanGreaterThanEqualsToken
-                return KindGreaterThanGreaterThanEqualsToken
-              }
+              self.pos = self.pos + c.size
             }
-            self.pos = self.pos + 2
-            self.token = KindGreaterThanGreaterThanToken
-            return KindGreaterThanGreaterThanToken
+            continue
           }
+          let errorPos = self.pos
+          self.errorAt(DiagnosticShebangOnlyAtStartOfFile, errorPos, 2)
+          self.pos = self.pos + 1
+          self.token = KindUnknown
+          return self.token
         }
-        self.pos = self.pos + 1
-        self.token = KindGreaterThanToken
-        return KindGreaterThanToken
+        if self.charAt(1) == 0x5C {
+          self.pos = self.pos + 1
+          let cp = self.peekUnicodeEscape()
+          if cp >= 0 && isIdentifierStart(cp) {
+            drop self.scanUnicodeEscape(true)
+            self.scanIdentifierParts()
+            let valueStart = self.tokenStart
+            let valueEnd = self.pos
+            self.setTokenValue(TokenValueKindIdentifier, valueStart, valueEnd)
+            self.token = KindPrivateIdentifier
+            return self.token
+          }
+          self.pos = self.pos - 1
+        }
+        if !self.scanIdentifier(1) {
+          let errorPos = self.pos - 1
+          self.errorAt(DiagnosticInvalidCharacter, errorPos, 1)
+          let valueStart = self.tokenStart
+          let valueEnd = self.tokenStart + 1
+          self.setTokenValue(TokenValueKindText, valueStart, valueEnd)
+        }
+        self.token = KindPrivateIdentifier
+        return self.token
       }
 
-      if ch == 0x2B {
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x2B {
-            self.pos = self.pos + 2
-            self.token = KindPlusPlusToken
-            return KindPlusPlusToken
-          }
-          if next == 0x3D {
-            self.pos = self.pos + 2
-            self.token = KindPlusEqualsToken
-            return KindPlusEqualsToken
-          }
-        }
-        self.pos = self.pos + 1
-        self.token = KindPlusToken
-        return KindPlusToken
+      // default:
+      if ch < 0 {
+        self.token = KindEndOfFile
+        return self.token
       }
-
-      if ch == 0x2D {
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x2D {
-            self.pos = self.pos + 2
-            self.token = KindMinusMinusToken
-            return KindMinusMinusToken
-          }
-          if next == 0x3D {
-            self.pos = self.pos + 2
-            self.token = KindMinusEqualsToken
-            return KindMinusEqualsToken
-          }
-        }
-        self.pos = self.pos + 1
-        self.token = KindMinusToken
-        return KindMinusToken
+      if self.scanIdentifier(0) {
+        self.token = self.identifierTokenOfValue()
+        return self.token
       }
-
-      if ch == 0x2A {
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x2A {
-            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
-              self.pos = self.pos + 3
-              self.token = KindAsteriskAsteriskEqualsToken
-              return KindAsteriskAsteriskEqualsToken
-            }
-            self.pos = self.pos + 2
-            self.token = KindAsteriskAsteriskToken
-            return KindAsteriskAsteriskToken
-          }
-          if next == 0x3D {
-            self.pos = self.pos + 2
-            self.token = KindAsteriskEqualsToken
-            return KindAsteriskEqualsToken
-          }
-        }
-        self.pos = self.pos + 1
-        self.token = KindAsteriskToken
-        return KindAsteriskToken
+      let c = self.charAndSize()
+      if c.ch == RuneError {
+        self.errorAt(DiagnosticFileAppearsToBeBinary, 0, 0)
+        self.pos = self.bytes.length
+        self.token = KindNonTextFileMarkerTrivia
+        return self.token
       }
+      if isWhiteSpaceSingleLine(c.ch) {
+        self.pos = self.pos + c.size
+        // If we get here and it's not 0x0085 (nextLine), then we're handling non-ASCII
+        // whitespace. Handle skipTrivia like we do in the space case above.
+        if c.ch == 0x0085 || self.skipTrivia {
+          continue
+        }
+        while true {
+          let next = self.charAndSize()
+          if !isWhiteSpaceSingleLine(next.ch) {
+            break
+          }
+          self.pos = self.pos + next.size
+        }
+        self.token = KindWhitespaceTrivia
+        return self.token
+      }
+      if isLineBreak(c.ch) {
+        self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
+        self.pos = self.pos + c.size
+        continue
+      }
+      self.scanInvalidCharacter()
+      return self.token
+    }
+    return self.token
+  }
 
-      if ch == 0x25 {
-        if self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x3D {
+  fn setTokenValue(self: &mut Self, kind: TokenValueKind, start: usize, end: usize) -> () {
+    self.tokenValueKind = kind
+    self.tokenValueStart = start
+    self.tokenValueEnd = end
+  }
+
+  // Reports a merge conflict marker at `pos` and returns the position after it.
+  fn scanConflictMarker(self: &mut Self, pos: usize) -> usize {
+    self.errorAt(DiagnosticMergeConflictMarkerEncountered, pos, mergeConflictMarkerLength)
+    return scanConflictMarkerTrivia(self.bytes, pos)
+  }
+
+  fn processCommentDirective(self: &mut Self, start: usize, end: usize, multiline: bool) -> () {
+    // Skip starting slashes and whitespace
+    let mut pos = start
+    if multiline {
+      // Skip whitespace
+      while pos < end && (self.bytes[pos] == 0x20 || self.bytes[pos] == 0x09) {
+        pos = pos + 1
+      }
+      // Skip combinations of / and *
+      while pos < end && (self.bytes[pos] == 0x2F || self.bytes[pos] == 0x2A) {
+        pos = pos + 1
+      }
+    } else {
+      // Skip opening //
+      pos = pos + 2
+      // Skip another / if present
+      while pos < end && self.bytes[pos] == 0x2F {
+        pos = pos + 1
+      }
+    }
+    // Skip whitespace
+    while pos < end && (self.bytes[pos] == 0x20 || self.bytes[pos] == 0x09) {
+      pos = pos + 1
+    }
+    // Directive must start with '@'
+    if !(pos < end && self.bytes[pos] == 0x40) {
+      return
+    }
+    pos = pos + 1
+    let rest = String.slice(self.text, pos, self.bytes.length - pos)
+    let mut kind = CommentDirectiveKindUnknown
+    if String.startsWith(rest, "ts-expect-error") {
+      kind = CommentDirectiveKindExpectError
+    } else if String.startsWith(rest, "ts-ignore") {
+      kind = CommentDirectiveKindIgnore
+    } else {
+      return
+    }
+    self.lastCommentDirective = CommentDirective { loc: TextRange { pos: start, end: end }, kind: kind }
+    self.commentDirectiveCount = self.commentDirectiveCount + 1
+  }
+
+  /// Splits a `<<` token into `<` (Go's `ReScanLessThanToken`).
+  pub fn reScanLessThanToken(self: &mut Self) -> Kind {
+    if self.token == KindLessThanLessThanToken {
+      self.pos = self.tokenStart + 1
+      self.token = KindLessThanToken
+    }
+    return self.token
+  }
+
+  /// Extends a `>` token to `>=`, `>>`, `>>=`, `>>>`, or `>>>=` (Go's `ReScanGreaterThanToken`).
+  pub fn reScanGreaterThanToken(self: &mut Self) -> Kind {
+    if self.token == KindGreaterThanToken {
+      self.reScanGreaterThanTokenInner()
+    }
+    return self.token
+  }
+
+  fn reScanGreaterThanTokenInner(self: &mut Self) -> () {
+    self.pos = self.tokenStart + 1
+    if self.char() == 0x3E {
+      if self.charAt(1) == 0x3E {
+        if self.charAt(2) == 0x3D {
+          self.pos = self.pos + 3
+          self.token = KindGreaterThanGreaterThanGreaterThanEqualsToken
+        } else {
           self.pos = self.pos + 2
-          self.token = KindPercentEqualsToken
-          return KindPercentEqualsToken
+          self.token = KindGreaterThanGreaterThanGreaterThanToken
         }
+      } else if self.charAt(1) == 0x3D {
+        self.pos = self.pos + 2
+        self.token = KindGreaterThanGreaterThanEqualsToken
+      } else {
         self.pos = self.pos + 1
-        self.token = KindPercentToken
-        return KindPercentToken
+        self.token = KindGreaterThanGreaterThanToken
       }
-
-      if ch == 0x26 {
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x26 {
-            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
-              self.pos = self.pos + 3
-              self.token = KindAmpersandAmpersandEqualsToken
-              return KindAmpersandAmpersandEqualsToken
-            }
-            self.pos = self.pos + 2
-            self.token = KindAmpersandAmpersandToken
-            return KindAmpersandAmpersandToken
-          }
-          if next == 0x3D {
-            self.pos = self.pos + 2
-            self.token = KindAmpersandEqualsToken
-            return KindAmpersandEqualsToken
-          }
-        }
-        self.pos = self.pos + 1
-        self.token = KindAmpersandToken
-        return KindAmpersandToken
-      }
-
-      if ch == 0x7C {
-        if self.pos + 1 < self.end {
-          let next = self.byteAt(self.pos + 1)
-          if next == 0x7C {
-            if self.pos + 2 < self.end && self.byteAt(self.pos + 2) == 0x3D {
-              self.pos = self.pos + 3
-              self.token = KindBarBarEqualsToken
-              return KindBarBarEqualsToken
-            }
-            self.pos = self.pos + 2
-            self.token = KindBarBarToken
-            return KindBarBarToken
-          }
-          if next == 0x3D {
-            self.pos = self.pos + 2
-            self.token = KindBarEqualsToken
-            return KindBarEqualsToken
-          }
-        }
-        self.pos = self.pos + 1
-        self.token = KindBarToken
-        return KindBarToken
-      }
-
-      if ch == 0x5E {
-        if self.pos + 1 < self.end && self.byteAt(self.pos + 1) == 0x3D {
-          self.pos = self.pos + 2
-          self.token = KindCaretEqualsToken
-          return KindCaretEqualsToken
-        }
-        self.pos = self.pos + 1
-        self.token = KindCaretToken
-        return KindCaretToken
-      }
-
-      // Unknown character
+    } else if self.char() == 0x3D {
       self.pos = self.pos + 1
-      self.token = KindUnknown
-      return KindUnknown
+      self.token = KindGreaterThanEqualsToken
     }
   }
 
-  /// Re-scans `}` inside a template expression to produce `TemplateMiddle` or `TemplateTail`.
-  pub fn rescanTemplateToken(self: &mut Self) -> Kind {
+  /// Rescans from `tokenStart` as a template continuation (`}...${` or `}...\``) (Go's
+  /// `ReScanTemplateToken`). Untagged templates report invalid escapes.
+  pub fn reScanTemplateToken(self: &mut Self, isTaggedTemplate: bool) -> Kind {
     self.pos = self.tokenStart
-    let kind = self.scanTemplate(false)
-    self.token = kind
-    return kind
+    self.token = self.scanTemplateAndSetTokenValue(!isTaggedTemplate)
+    return self.token
   }
+
+  /// Rescans `}` as a template middle or tail of an untagged template. Same as
+  /// `reScanTemplateToken(false)`; kept for existing callers.
+  pub fn rescanTemplateToken(self: &mut Self) -> Kind {
+    return self.reScanTemplateToken(false)
+  }
+
+  /// Splits a `*=` token into `*` followed by `=`, returning `=` (Go's
+  /// `ReScanAsteriskEqualsToken`). Go panics on any other token; this leaves it unchanged.
+  pub fn reScanAsteriskEqualsToken(self: &mut Self) -> Kind {
+    if self.token != KindAsteriskEqualsToken {
+      return self.token
+    }
+    self.pos = self.tokenStart + 1
+    self.token = KindEqualsToken
+    return self.token
+  }
+
+  /// Rescans a `/` or `/=` token as a regular expression literal (Go's `ReScanSlashToken`).
+  ///
+  /// With `reportErrors`, flag errors (unknown, duplicate, `u` with `v`, and flags newer than the
+  /// script target) are reported. Go also runs its `regExpParser` over the pattern then; that
+  /// pattern-grammar checker (`regexp.go`) is not ported yet, so pattern errors are not reported.
+  pub fn reScanSlashToken(self: &mut Self, reportErrors: bool) -> Kind {
+    if self.token == KindSlashToken || self.token == KindSlashEqualsToken {
+      // Quickly get to the end of regex such that we know the flags
+      let startOfRegExpBody = self.tokenStart + 1
+      let mut p = startOfRegExpBody
+      let mut inEscape = false
+      let mut namedCaptureGroups = false
+      // Nested character classes are not handled in this first pass: an unescaped slash is invalid
+      // even in a character class in any Unicode mode, and a `]` always closes the class.
+      let mut inCharacterClass = false
+      while true {
+        // If we reach the end of a file, or hit a newline, then this is an unterminated regex.
+        if p >= self.end {
+          self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+          break
+        }
+        let ch = u8.toI32(self.bytes[p])
+        if isLineBreak(ch) {
+          self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+          break
+        } else if inEscape {
+          // Parsing an escape character; reset the flag and just advance to the next char.
+          inEscape = false
+        } else if ch == 0x2F && !inCharacterClass {
+          // A slash within a character class is permissible, but in general it signals the end of
+          // the regexp literal.
+          break
+        } else if ch == 0x5B {
+          inCharacterClass = true
+        } else if ch == 0x5C {
+          inEscape = true
+        } else if ch == 0x5D {
+          inCharacterClass = false
+        } else if !inCharacterClass && ch == 0x28
+          && p + 1 < self.end && self.bytes[p + 1] == 0x3F
+          && p + 2 < self.end && self.bytes[p + 2] == 0x3C
+          && (p + 3 >= self.end || (self.bytes[p + 3] != 0x3D && self.bytes[p + 3] != 0x21)) {
+          namedCaptureGroups = true
+        }
+        p = p + 1
+      }
+      drop namedCaptureGroups
+
+      let endOfRegExpBody = p
+      if (self.tokenFlags & TokenFlagsUnterminated) != 0 {
+        // Search for the nearest unbalanced bracket for better recovery. Since the expression is
+        // invalid anyways, we take nested square brackets into consideration for the best guess.
+        p = startOfRegExpBody
+        inEscape = false
+        let mut characterClassDepth = 0
+        let mut inDecimalQuantifier = false
+        let mut groupDepth = 0
+        while p < endOfRegExpBody {
+          let ch = u8.toI32(self.bytes[p])
+          if inEscape {
+            inEscape = false
+          } else if ch == 0x5C {
+            inEscape = true
+          } else if ch == 0x5B {
+            characterClassDepth = characterClassDepth + 1
+          } else if ch == 0x5D && characterClassDepth != 0 {
+            characterClassDepth = characterClassDepth - 1
+          } else if characterClassDepth == 0 {
+            if ch == 0x7B {
+              inDecimalQuantifier = true
+            } else if ch == 0x7D && inDecimalQuantifier {
+              inDecimalQuantifier = false
+            } else if !inDecimalQuantifier {
+              if ch == 0x28 {
+                groupDepth = groupDepth + 1
+              } else if ch == 0x29 && groupDepth != 0 {
+                groupDepth = groupDepth - 1
+              } else if ch == 0x29 || ch == 0x5D || ch == 0x7D {
+                // We encountered an unbalanced bracket outside a character class. Treat this
+                // position as the end of regex.
+                break
+              }
+            }
+          }
+          p = p + 1
+        }
+        // Whitespaces and semicolons at the end are not likely to be part of the regex
+        while p > startOfRegExpBody {
+          let last = decodeLastUtf8CodePoint(self.bytes, p)
+          if isWhiteSpaceLike(last.ch) || last.ch == 0x3B {
+            p = p - last.size
+          } else {
+            break
+          }
+        }
+        let errorPos = self.tokenStart
+        let errorLength = p - self.tokenStart
+        self.errorAt(DiagnosticUnterminatedRegularExpressionLiteral, errorPos, errorLength)
+      } else {
+        // Consume the slash character
+        p = p + 1
+        let mut regExpFlags = regularExpressionFlagsNone
+        while p < self.end {
+          let c = decodeUtf8CodePoint(self.bytes, p)
+          if c.ch == RuneError || !isIdentifierPart(c.ch) {
+            break
+          }
+          if reportErrors {
+            let flag = charCodeToRegExpFlag(c.ch)
+            if flag == regularExpressionFlagsNone {
+              self.errorAt(DiagnosticUnknownRegularExpressionFlag, p, c.size)
+            } else if (regExpFlags & flag) != 0 {
+              self.errorAt(DiagnosticDuplicateRegularExpressionFlag, p, c.size)
+            } else if ((regExpFlags | flag) & regularExpressionFlagsAnyUnicodeMode) == regularExpressionFlagsAnyUnicodeMode {
+              self.errorAt(DiagnosticUnicodeAndUnicodeSetsFlagsConflict, p, c.size)
+            } else {
+              regExpFlags = regExpFlags | flag
+              self.checkRegularExpressionFlagAvailability(flag, p, c.size)
+            }
+          }
+          p = p + c.size
+        }
+      }
+
+      self.pos = p
+      let valueStart = self.tokenStart
+      let valueEnd = self.pos
+      self.setTokenValue(TokenValueKindText, valueStart, valueEnd)
+      self.token = KindRegularExpressionLiteral
+    }
+    return self.token
+  }
+
+  fn checkRegularExpressionFlagAvailability(self: &mut Self, flag: RegularExpressionFlags, pos: usize, size: usize) -> () {
+    let availableFrom = regExpFlagToFirstAvailableLanguageVersion(flag)
+    if availableFrom != scriptTargetNone && self.languageVersion() < availableFrom {
+      self.errorAt(DiagnosticRegularExpressionFlagNeedsNewerTarget, pos, size)
+    }
+  }
+
+  /// Rescans from the full start as JSX text or a JSX token (Go's `ReScanJsxToken`).
+  pub fn reScanJsxToken(self: &mut Self, allowMultilineJsxText: bool) -> Kind {
+    self.pos = self.fullStartPos
+    self.tokenStart = self.fullStartPos
+    self.token = self.scanJsxTokenEx(allowMultilineJsxText)
+    return self.token
+  }
+
+  /// Splits a private identifier back into `#` (Go's `ReScanHashToken`).
+  pub fn reScanHashToken(self: &mut Self) -> Kind {
+    if self.token == KindPrivateIdentifier {
+      self.pos = self.tokenStart + 1
+      self.token = KindHashToken
+    }
+    return self.token
+  }
+
+  /// Splits a `??` token into `?` (Go's `ReScanQuestionToken`). Go panics on any other token;
+  /// this leaves it unchanged.
+  pub fn reScanQuestionToken(self: &mut Self) -> Kind {
+    if self.token != KindQuestionQuestionToken {
+      return self.token
+    }
+    self.pos = self.tokenStart + 1
+    self.token = KindQuestionToken
+    return self.token
+  }
+
+  /// Scans a JSX token, allowing multi-line JSX text (Go's `ScanJsxToken`).
+  pub fn scanJsxToken(self: &mut Self) -> Kind {
+    return self.scanJsxTokenEx(true)
+  }
+
+  /// Scans `<`, `</`, `{`, or JSX text (Go's `ScanJsxTokenEx`).
+  pub fn scanJsxTokenEx(self: &mut Self, allowMultilineJsxText: bool) -> Kind {
+    self.fullStartPos = self.pos
+    self.tokenStart = self.pos
+    let ch = self.char()
+    if ch < 0 {
+      self.token = KindEndOfFile
+      return self.token
+    }
+    if ch == 0x3C {
+      if self.charAt(1) == 0x2F {
+        self.pos = self.pos + 2
+        self.token = KindLessThanSlashToken
+      } else {
+        self.pos = self.pos + 1
+        self.token = KindLessThanToken
+      }
+      return self.token
+    }
+    if ch == 0x7B {
+      self.pos = self.pos + 1
+      self.token = KindOpenBraceToken
+      return self.token
+    }
+    // First non-whitespace character on this line. 0 means only whitespace so far; -1 means a
+    // line break was seen while only whitespace had been seen.
+    let mut firstNonWhitespace: i64 = 0
+    while true {
+      let c = self.charAndSize()
+      if c.size == 0 || c.ch == 0x7B {
+        break
+      }
+      if c.ch == 0x3C {
+        if isConflictMarkerTrivia(self.bytes, self.pos) {
+          let markerPos = self.pos
+          self.pos = self.scanConflictMarker(markerPos)
+          self.token = KindConflictMarkerTrivia
+          return self.token
+        }
+        break
+      }
+      if c.ch == 0x3E {
+        let errorPos = self.pos
+        self.errorAt(DiagnosticUnexpectedTokenDidYouMeanGt, errorPos, 1)
+      } else if c.ch == 0x7D {
+        let errorPos = self.pos
+        self.errorAt(DiagnosticUnexpectedTokenDidYouMeanRbrace, errorPos, 1)
+      }
+      // If firstNonWhitespace is 0 we have only seen whitespace; on a line break we ignore it:
+      //      <div>----
+      //      </div> becomes <div></div>
+      //
+      //      <div>----</div> becomes <div>----</div>
+      if isLineBreak(c.ch) && firstNonWhitespace == 0 {
+        firstNonWhitespace = -1
+      } else if !allowMultilineJsxText && isLineBreak(c.ch) && firstNonWhitespace > 0 {
+        // Stop JsxText on each line during formatting. This allows the formatter to indent each
+        // line correctly.
+        break
+      } else if !isWhiteSpaceLike(c.ch) {
+        firstNonWhitespace = usize.toI64(self.pos)
+      }
+      self.pos = self.pos + c.size
+    }
+    let valueStart = self.fullStartPos
+    let valueEnd = self.pos
+    self.setTokenValue(TokenValueKindText, valueStart, valueEnd)
+    self.token = KindJsxText
+    if firstNonWhitespace == -1 {
+      self.token = KindJsxTextAllWhiteSpaces
+    }
+    return self.token
+  }
+
+  /// Extends an identifier or keyword token with `-` and further identifier parts, the JSX
+  /// identifier form (Go's `ScanJsxIdentifier`). The token is mutated in place.
+  pub fn scanJsxIdentifier(self: &mut Self) -> Kind {
+    if tokenIsIdentifierOrKeyword(self.token) {
+      while true {
+        let ch = self.char()
+        if ch < 0 {
+          break
+        }
+        if ch == 0x2D {
+          self.pos = self.pos + 1
+          continue
+        }
+        let oldPos = self.pos
+        // reuse `scanIdentifierParts` so unicode escapes are handled
+        self.scanIdentifierParts()
+        if self.pos == oldPos {
+          break
+        }
+      }
+      self.tokenValueEnd = self.pos
+      if self.tokenValueKind != TokenValueKindIdentifier {
+        let valueStart = self.tokenStart
+        let valueEnd = self.pos
+        self.setTokenValue(TokenValueKindIdentifier, valueStart, valueEnd)
+      }
+      self.token = self.identifierTokenOfValue()
+    }
+    return self.token
+  }
+
+  /// Scans a JSX attribute value: a string literal without escape processing, or any other token
+  /// (Go's `ScanJsxAttributeValue`).
+  pub fn scanJsxAttributeValue(self: &mut Self) -> Kind {
+    self.fullStartPos = self.pos
+    // Skip whitespace between '=' and the value so tokenStart lands on the opening quote.
+    while true {
+      let c = self.charAndSize()
+      if c.size == 0 || !isWhiteSpaceLike(c.ch) {
+        break
+      }
+      self.pos = self.pos + c.size
+    }
+    self.tokenStart = self.pos
+    let ch = self.char()
+    if ch == 0x22 || ch == 0x27 {
+      self.scanString(true)
+      self.token = KindStringLiteral
+      return self.token
+    }
+    // If this scans anything other than `{`, it's a parse error.
+    return self.scan()
+  }
+
+  /// Rescans the JSX attribute value from its full start (Go's `ReScanJsxAttributeValue`).
+  pub fn reScanJsxAttributeValue(self: &mut Self) -> Kind {
+    self.pos = self.fullStartPos
+    self.tokenStart = self.fullStartPos
+    return self.scanJsxAttributeValue()
+  }
+
+  /// Scans JSDoc comment text up to a line break, backtick, `{`, or tag (Go's
+  /// `ScanJSDocCommentTextToken`). Falls back to `scanJSDocToken` when no text is found.
+  pub fn scanJSDocCommentTextToken(self: &mut Self, inBackticks: bool) -> Kind {
+    self.fullStartPos = self.pos
+    self.tokenFlags = TokenFlagsNone
+    if self.pos >= self.bytes.length {
+      self.token = KindEndOfFile
+      return self.token
+    }
+    self.tokenStart = self.pos
+    while true {
+      let c = self.charAndSize()
+      if !(self.pos < self.bytes.length && !isLineBreak(c.ch) && c.ch != 0x60) {
+        break
+      }
+      if !inBackticks {
+        if c.ch == 0x7B {
+          break
+        } else if c.ch == 0x40 {
+          // @ doesn't start a new tag inside ``, and elsewhere, only after whitespace and before
+          // identifier
+          let previous = decodeLastUtf8CodePoint(self.bytes, self.pos)
+          if isWhiteSpaceSingleLine(previous.ch) {
+            let next = decodeUtf8CodePoint(self.bytes, self.pos + c.size)
+            if isIdentifierStart(next.ch) {
+              break
+            }
+          }
+        }
+      }
+      self.pos = self.pos + c.size
+    }
+    if self.pos == self.tokenStart {
+      return self.scanJSDocToken()
+    }
+    let valueStart = self.tokenStart
+    let valueEnd = self.pos
+    self.setTokenValue(TokenValueKindText, valueStart, valueEnd)
+    self.token = KindJSDocCommentTextToken
+    return self.token
+  }
+
+  /// Reports whether a JSDoc tag can follow the `@` just scanned (Go's `CanFollowJSDocAt`).
+  pub fn canFollowJSDocAt(self: &Self) -> bool {
+    if self.pos >= self.bytes.length {
+      return true
+    }
+    let c = decodeUtf8CodePoint(self.bytes, self.pos)
+    return isIdentifierStart(c.ch) || isWhiteSpaceSingleLine(c.ch) || isLineBreak(c.ch)
+  }
+
+  /// Scans one token inside a JSDoc comment (Go's `ScanJSDocToken`).
+  pub fn scanJSDocToken(self: &mut Self) -> Kind {
+    self.fullStartPos = self.pos
+    self.tokenFlags = TokenFlagsNone
+    if self.pos >= self.bytes.length {
+      self.token = KindEndOfFile
+      return self.token
+    }
+    self.tokenStart = self.pos
+    let c = self.charAndSize()
+    let ch = c.ch
+    self.pos = self.pos + c.size
+    if ch == 0x09 || ch == 0x0B || ch == 0x0C || ch == 0x20 {
+      while true {
+        let next = self.charAndSize()
+        if next.size == 0 || !isWhiteSpaceSingleLine(next.ch) {
+          break
+        }
+        self.pos = self.pos + next.size
+      }
+      self.token = KindWhitespaceTrivia
+      return self.token
+    }
+    if ch == 0x40 {
+      self.token = KindAtToken
+      return self.token
+    }
+    if ch == 0x0D || ch == 0x0A {
+      if ch == 0x0D && self.char() == 0x0A {
+        self.pos = self.pos + 1
+      }
+      self.tokenFlags = self.tokenFlags | TokenFlagsPrecedingLineBreak
+      self.token = KindNewLineTrivia
+      return self.token
+    }
+    if ch == 0x2A {
+      self.token = KindAsteriskToken
+      return self.token
+    }
+    if ch == 0x7B {
+      self.token = KindOpenBraceToken
+      return self.token
+    }
+    if ch == 0x7D {
+      self.token = KindCloseBraceToken
+      return self.token
+    }
+    if ch == 0x5B {
+      self.token = KindOpenBracketToken
+      return self.token
+    }
+    if ch == 0x5D {
+      self.token = KindCloseBracketToken
+      return self.token
+    }
+    if ch == 0x28 {
+      self.token = KindOpenParenToken
+      return self.token
+    }
+    if ch == 0x29 {
+      self.token = KindCloseParenToken
+      return self.token
+    }
+    if ch == 0x3C {
+      self.token = KindLessThanToken
+      return self.token
+    }
+    if ch == 0x3E {
+      self.token = KindGreaterThanToken
+      return self.token
+    }
+    if ch == 0x3D {
+      self.token = KindEqualsToken
+      return self.token
+    }
+    if ch == 0x2C {
+      self.token = KindCommaToken
+      return self.token
+    }
+    if ch == 0x2E {
+      self.token = KindDotToken
+      return self.token
+    }
+    if ch == 0x60 {
+      self.token = KindBacktickToken
+      return self.token
+    }
+    if ch == 0x23 {
+      self.token = KindHashToken
+      return self.token
+    }
+    if ch == 0x5C {
+      self.pos = self.pos - 1
+      let cp = self.peekUnicodeEscape()
+      if cp >= 0 && isIdentifierStart(cp) {
+        drop self.scanUnicodeEscape(true)
+        self.scanIdentifierParts()
+        let valueStart = self.tokenStart
+        let valueEnd = self.pos
+        self.setTokenValue(TokenValueKindIdentifier, valueStart, valueEnd)
+        self.token = self.identifierTokenOfValue()
+      } else {
+        self.pos = self.pos + 1
+        self.token = KindUnknown
+      }
+      return self.token
+    }
+
+    if isIdentifierStart(ch) {
+      while self.pos < self.bytes.length {
+        let next = self.charAndSize()
+        if !isIdentifierPart(next.ch) && next.ch != 0x2D {
+          break
+        }
+        self.pos = self.pos + next.size
+      }
+      if self.char() == 0x5C {
+        self.scanIdentifierParts()
+      }
+      let valueStart = self.tokenStart
+      let valueEnd = self.pos
+      self.setTokenValue(TokenValueKindIdentifier, valueStart, valueEnd)
+      self.token = self.identifierTokenOfValue()
+      return self.token
+    }
+    self.token = KindUnknown
+    return self.token
+  }
+
+  fn scanIdentifier(self: &mut Self, prefixLength: usize) -> bool {
+    let start = self.pos
+    self.pos = self.pos + prefixLength
+    let ch = self.char()
+    // Fast path for simple ASCII identifiers
+    if isASCIILetter(ch) || ch == 0x5F || ch == 0x24 {
+      self.pos = self.pos + 1
+      while self.pos < self.end && isASCIIIdentifierPartByte(self.bytes[self.pos]) {
+        self.pos = self.pos + 1
+      }
+      let next = self.char()
+      if next < RuneSelf && next != 0x5C {
+        let valueEnd = self.pos
+        self.setTokenValue(TokenValueKindText, start, valueEnd)
+        return true
+      }
+      self.pos = start + prefixLength
+    }
+    let c = self.charAndSize()
+    if isIdentifierStart(c.ch) {
+      let mut size = c.size
+      while true {
+        self.pos = self.pos + size
+        let next = self.charAndSize()
+        size = next.size
+        if !isIdentifierPart(next.ch) {
+          break
+        }
+      }
+      if self.char() == 0x5C {
+        self.scanIdentifierParts()
+        let valueEnd = self.pos
+        self.setTokenValue(TokenValueKindIdentifier, start, valueEnd)
+      } else {
+        let valueEnd = self.pos
+        self.setTokenValue(TokenValueKindText, start, valueEnd)
+      }
+      return true
+    }
+    return false
+  }
+
+  // Advances over identifier parts, including `\uXXXX` escapes of identifier parts. Go returns
+  // the decoded text; here the caller records the range and `tokenValue` decodes it.
+  fn scanIdentifierParts(self: &mut Self) -> () {
+    while true {
+      let c = self.charAndSize()
+      if isIdentifierPart(c.ch) {
+        self.pos = self.pos + c.size
+        continue
+      }
+      if c.ch == 0x5C {
+        let escaped = self.peekUnicodeEscape()
+        if escaped >= 0 && isIdentifierPart(escaped) {
+          drop self.scanUnicodeEscape(true)
+          continue
+        }
+      }
+      break
+    }
+  }
+
+  fn scanString(self: &mut Self, jsxAttributeString: bool) -> () {
+    let quote = self.char()
+    if quote == 0x27 {
+      self.tokenFlags = self.tokenFlags | TokenFlagsSingleQuote
+    }
+    self.pos = self.pos + 1
+    let start = self.pos
+    // Fast path for simple strings without escape sequences.
+    let mut fastEnd = self.pos
+    while fastEnd < self.end && u8.toI32(self.bytes[fastEnd]) != quote {
+      fastEnd = fastEnd + 1
+    }
+    if fastEnd < self.end {
+      let mut simple = true
+      if !jsxAttributeString {
+        let mut i = start
+        while i < fastEnd {
+          let b = self.bytes[i]
+          if b == 0x5C || b == 0x0D || b == 0x0A {
+            simple = false
+            break
+          }
+          i = i + 1
+        }
+      }
+      if simple {
+        self.pos = fastEnd + 1
+        self.setTokenValue(TokenValueKindText, start, fastEnd)
+        return
+      }
+    }
+    let mut contentEnd = start
+    while true {
+      let ch = self.char()
+      if ch < 0 {
+        contentEnd = self.pos
+        self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+        self.error(DiagnosticUnterminatedStringLiteral)
+        break
+      }
+      if ch == quote {
+        contentEnd = self.pos
+        self.pos = self.pos + 1
+        break
+      }
+      if ch == 0x5C && !jsxAttributeString {
+        drop self.scanEscapeSequence(EscapeSequenceScanningFlagsString | EscapeSequenceScanningFlagsReportErrors)
+        continue
+      }
+      if (ch == 0x0A || ch == 0x0D) && !jsxAttributeString {
+        contentEnd = self.pos
+        self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+        self.error(DiagnosticUnterminatedStringLiteral)
+        break
+      }
+      self.pos = self.pos + 1
+    }
+    if jsxAttributeString {
+      self.setTokenValue(TokenValueKindText, start, contentEnd)
+    } else {
+      self.setTokenValue(TokenValueKindString, start, contentEnd)
+    }
+  }
+
+  fn scanTemplateAndSetTokenValue(self: &mut Self, shouldEmitInvalidEscapeError: bool) -> Kind {
+    let startedWithBacktick = self.char() == 0x60
+    self.pos = self.pos + 1
+    let start = self.pos
+    let mut contentEnd = start
+    let mut token = KindUnknown
+    let mut escapeFlags = EscapeSequenceScanningFlagsString
+    if shouldEmitInvalidEscapeError {
+      escapeFlags = escapeFlags | EscapeSequenceScanningFlagsReportErrors
+    }
+    while true {
+      while self.pos < self.end {
+        let b = self.bytes[self.pos]
+        if b == 0x60 || b == 0x24 || b == 0x5C || b == 0x0D || b >= 0x80 {
+          break
+        }
+        self.pos = self.pos + 1
+      }
+      let ch = self.char()
+      if ch < 0 || ch == 0x60 {
+        contentEnd = self.pos
+        if ch == 0x60 {
+          self.pos = self.pos + 1
+        } else {
+          self.tokenFlags = self.tokenFlags | TokenFlagsUnterminated
+          self.error(DiagnosticUnterminatedTemplateLiteral)
+        }
+        if startedWithBacktick {
+          token = KindNoSubstitutionTemplateLiteral
+        } else {
+          token = KindTemplateTail
+        }
+        break
+      }
+      if ch == 0x24 && self.charAt(1) == 0x7B {
+        contentEnd = self.pos
+        self.pos = self.pos + 2
+        if startedWithBacktick {
+          token = KindTemplateHead
+        } else {
+          token = KindTemplateMiddle
+        }
+        break
+      }
+      if ch == 0x5C {
+        drop self.scanEscapeSequence(escapeFlags)
+        continue
+      }
+      // Speculated ECMAScript 6 Spec 11.8.6.1: <CR><LF> and <CR> LineTerminatorSequences are
+      // normalized to <LF> for Template Values (`tokenValue` does the normalizing).
+      if ch == 0x0D {
+        self.pos = self.pos + 1
+        if self.char() == 0x0A {
+          self.pos = self.pos + 1
+        }
+        continue
+      }
+      self.pos = self.pos + 1
+    }
+    if shouldEmitInvalidEscapeError {
+      self.setTokenValue(TokenValueKindTemplateReportingErrors, start, contentEnd)
+    } else {
+      self.setTokenValue(TokenValueKindTemplate, start, contentEnd)
+    }
+    return token
+  }
+
+  // Scans the escape sequence at `pos` (a backslash). Go returns the decoded text; this returns
+  // what to append, which `tokenValue` writes.
+  fn scanEscapeSequence(self: &mut Self, flags: EscapeSequenceScanningFlags) -> EscapeResult {
+    let start = self.pos
+    self.pos = self.pos + 1
+    let mut ch = self.char()
+    if ch < 0 {
+      self.error(DiagnosticUnexpectedEndOfText)
+      return escapeEmpty()
+    }
+    self.pos = self.pos + 1
+    if ch == 0x30 && !isDigit(self.char()) {
+      // '\0' not followed by a digit. Although '0' preceding any digit is treated as
+      // LegacyOctalEscapeSequence, '\08' should separately be interpreted as '\0' + '8'.
+      return escapeCodePoint(0)
+    }
+    if ch >= 0x30 && ch <= 0x37 {
+      // '\01', '\011', '\1', '\17', '\177', '\4', '\47' but not '\477'
+      if ch <= 0x33 && isOctalDigit(self.char()) {
+        self.pos = self.pos + 1
+      }
+      if isOctalDigit(self.char()) {
+        self.pos = self.pos + 1
+      }
+      self.tokenFlags = self.tokenFlags | TokenFlagsContainsInvalidEscape
+      if (flags & EscapeSequenceScanningFlagsReportInvalidEscapeErrors) != 0 {
+        let code = parseOctalRange(self.bytes, start + 1, self.pos)
+        if (flags & EscapeSequenceScanningFlagsRegularExpression) != 0 && (flags & EscapeSequenceScanningFlagsAtomEscape) == 0 && ch != 0x30 {
+          let errorLength = self.pos - start
+          self.errorAt(DiagnosticOctalEscapeInCharacterClass, start, errorLength)
+        } else {
+          let errorLength = self.pos - start
+          self.errorAt(DiagnosticOctalEscapeSequencesAreNotAllowed, start, errorLength)
+        }
+        return escapeCodePoint(code)
+      }
+      return escapeRaw(start, self.pos)
+    }
+    if ch == 0x38 || ch == 0x39 {
+      // the invalid '\8' and '\9'
+      self.tokenFlags = self.tokenFlags | TokenFlagsContainsInvalidEscape
+      if (flags & EscapeSequenceScanningFlagsReportInvalidEscapeErrors) != 0 {
+        if (flags & EscapeSequenceScanningFlagsRegularExpression) != 0 && (flags & EscapeSequenceScanningFlagsAtomEscape) == 0 {
+          let errorLength = self.pos - start
+          self.errorAt(DiagnosticDecimalEscapeInCharacterClass, start, errorLength)
+        } else {
+          let errorLength = self.pos - start
+          self.errorAt(DiagnosticEscapeSequenceIsNotAllowed, start, errorLength)
+        }
+        return escapeCodePoint(ch)
+      }
+      return escapeRaw(start, self.pos)
+    }
+    if ch == 0x62 { return escapeCodePoint(0x08) } // \b
+    if ch == 0x74 { return escapeCodePoint(0x09) } // \t
+    if ch == 0x6E { return escapeCodePoint(0x0A) } // \n
+    if ch == 0x76 { return escapeCodePoint(0x0B) } // \v
+    if ch == 0x66 { return escapeCodePoint(0x0C) } // \f
+    if ch == 0x72 { return escapeCodePoint(0x0D) } // \r
+    if ch == 0x27 { return escapeCodePoint(0x27) } // \'
+    if ch == 0x22 { return escapeCodePoint(0x22) } // \"
+    if ch == 0x75 {
+      // '\uDDDD' and '\u{DDDDDD}'
+      let extended = self.char() == 0x7B
+      self.pos = self.pos - 2
+      let reportInvalid = (flags & EscapeSequenceScanningFlagsReportInvalidEscapeErrors) != 0
+      let codePoint = self.scanUnicodeEscape(reportInvalid)
+      if extended {
+        if (flags & EscapeSequenceScanningFlagsAllowExtendedUnicodeEscape) == 0 {
+          self.tokenFlags = self.tokenFlags | TokenFlagsContainsInvalidEscape
+          if reportInvalid {
+            let errorLength = self.pos - start
+            self.errorAt(DiagnosticUnicodeEscapeNeedsUnicodeMode, start, errorLength)
+          }
+        }
+        if codePoint < 0 {
+          return escapeRaw(start, self.pos)
+        }
+        // In string literals, a high surrogate \u{...} followed by a low surrogate escape forms a
+        // single code point, exactly as adjacent UTF-16 code units would in a JavaScript string.
+        if (flags & EscapeSequenceScanningFlagsRegularExpression) == 0 && isHighSurrogate(codePoint) {
+          let combined = self.scanLowSurrogateEscape(codePoint)
+          if combined >= 0 {
+            return escapeCodePoint(combined)
+          }
+        }
+        return escapeCodePoint(codePoint)
+      }
+      if codePoint < 0 {
+        return escapeRaw(start, self.pos)
+      }
+      if isHighSurrogate(codePoint) {
+        if (flags & EscapeSequenceScanningFlagsRegularExpression) == 0 {
+          // Combine \uHigh followed by any low surrogate escape (\uLow or \u{Low}) into a single
+          // code point in string literals.
+          let combined = self.scanLowSurrogateEscape(codePoint)
+          if combined >= 0 {
+            return escapeCodePoint(combined)
+          }
+        } else if (flags & EscapeSequenceScanningFlagsAnyUnicodeMode) != 0
+          && self.char() == 0x5C && self.charAt(1) == 0x75 && self.charAt(2) != 0x7B {
+          // In regex AnyUnicodeMode, combine \uHigh\uLow so class ranges compare the pair.
+          let savedPos = self.pos
+          let nextCodePoint = self.scanUnicodeEscape(reportInvalid)
+          if isLowSurrogate(nextCodePoint) {
+            return escapeCodePoint(surrogatePairToCodePoint(codePoint, nextCodePoint))
+          }
+          self.pos = savedPos
+        }
+      }
+      // Lone surrogate: `tokenValueBytes` keeps it as a CESU-8 sentinel, like Go.
+      return escapeCodePoint(codePoint)
+    }
+    if ch == 0x78 {
+      // '\xDD'
+      while self.pos < start + 4 {
+        if !isHexDigit(self.char()) {
+          self.tokenFlags = self.tokenFlags | TokenFlagsContainsInvalidEscape
+          if (flags & EscapeSequenceScanningFlagsReportInvalidEscapeErrors) != 0 {
+            self.error(DiagnosticHexadecimalDigitExpected)
+          }
+          return escapeRaw(start, self.pos)
+        }
+        self.pos = self.pos + 1
+      }
+      self.tokenFlags = self.tokenFlags | TokenFlagsHexEscape
+      return escapeCodePoint(parseHexRange(self.bytes, start + 2, self.pos))
+    }
+    if ch == 0x0D || ch == 0x0A {
+      // A LineContinuation (a backslash and a line terminator sequence) is "the empty code unit
+      // sequence".
+      if ch == 0x0D && self.char() == 0x0A {
+        self.pos = self.pos + 1
+      }
+      return escapeEmpty()
+    }
+    // ch was read as a single byte; for multi-byte UTF-8 characters, decode the full rune and
+    // advance past all its bytes.
+    if ch >= RuneSelf {
+      self.pos = self.pos - 1
+      let c = decodeUtf8CodePoint(self.bytes, self.pos)
+      ch = c.ch
+      self.pos = self.pos + c.size
+    }
+    // LineContinuation: a backslash followed by a line terminator is "the empty code unit sequence".
+    if ch == 0x2028 || ch == 0x2029 {
+      return escapeEmpty()
+    }
+    if (flags & EscapeSequenceScanningFlagsAnyUnicodeMode) != 0
+      || ((flags & EscapeSequenceScanningFlagsRegularExpression) != 0 && (flags & EscapeSequenceScanningFlagsAnnexB) == 0 && isIdentifierPart(ch)) {
+      let errorLength = self.pos - start
+      self.errorAt(DiagnosticCharacterCannotBeEscapedInRegularExpression, start, errorLength)
+    }
+    return escapeCodePoint(ch)
+  }
+
+  // Known to be at \u. Returns the code point, or -1 for an invalid escape.
+  fn scanUnicodeEscape(self: &mut Self, shouldEmitInvalidEscapeError: bool) -> i32 {
+    self.pos = self.pos + 2
+    let start = self.pos
+    let extended = self.char() == 0x7B
+    let mut digits = DigitRun { ok: false, start: 0, end: 0 }
+    if extended {
+      self.pos = self.pos + 1
+      digits = self.scanHexDigits(1, true, false)
+    } else {
+      self.tokenFlags = self.tokenFlags | TokenFlagsUnicodeEscape
+      digits = self.scanHexDigits(4, false, false)
+    }
+    if !digits.ok {
+      self.tokenFlags = self.tokenFlags | TokenFlagsContainsInvalidEscape
+      if shouldEmitInvalidEscapeError {
+        self.error(DiagnosticHexadecimalDigitExpected)
+      }
+      return -1
+    }
+    let hexValue = parseHexRange(self.bytes, digits.start, digits.end)
+    if extended {
+      let mut isInvalidExtendedEscape = false
+      if hexValue > 0x10FFFF {
+        if shouldEmitInvalidEscapeError {
+          let errorLength = self.pos - start - 1
+          self.errorAt(DiagnosticExtendedUnicodeEscapeOutOfRange, start + 1, errorLength)
+        }
+        isInvalidExtendedEscape = true
+      }
+      if self.pos >= self.end {
+        if shouldEmitInvalidEscapeError {
+          self.error(DiagnosticUnexpectedEndOfText)
+        }
+        isInvalidExtendedEscape = true
+      } else if self.char() == 0x7D {
+        self.pos = self.pos + 1
+      } else {
+        if shouldEmitInvalidEscapeError {
+          self.error(DiagnosticUnterminatedUnicodeEscapeSequence)
+        }
+        isInvalidExtendedEscape = true
+      }
+      if isInvalidExtendedEscape {
+        self.tokenFlags = self.tokenFlags | TokenFlagsContainsInvalidEscape
+        return -1
+      }
+      self.tokenFlags = self.tokenFlags | TokenFlagsExtendedUnicodeEscape
+    }
+    return hexValue
+  }
+
+  // Attempts to consume a low-surrogate escape ('\uLow' or '\u{Low}') right after a high surrogate
+  // and returns the combined code point, or -1 after restoring the position and flags.
+  fn scanLowSurrogateEscape(self: &mut Self, high: i32) -> i32 {
+    if self.char() != 0x5C || self.charAt(1) != 0x75 {
+      return -1
+    }
+    let savedPos = self.pos
+    let savedTokenFlags = self.tokenFlags
+    // Speculatively scan the escape with diagnostics suppressed: if it isn't a low surrogate we
+    // rewind, and the caller re-scans the same escape and reports any error then.
+    let low = self.scanUnicodeEscape(false)
+    if isLowSurrogate(low) {
+      return surrogatePairToCodePoint(high, low)
+    }
+    self.pos = savedPos
+    self.tokenFlags = savedTokenFlags
+    return -1
+  }
+
+  // Current character is known to be a backslash. Returns the code point of a valid '\uXXXX' or
+  // '\u{XXXXXX}' escape, or -1.
+  fn peekUnicodeEscape(self: &mut Self) -> i32 {
+    if self.charAt(1) == 0x75 {
+      let savePos = self.pos
+      let saveTokenFlags = self.tokenFlags
+      let codePoint = self.scanUnicodeEscape(false)
+      self.pos = savePos
+      self.tokenFlags = saveTokenFlags
+      return codePoint
+    }
+    return -1
+  }
+
+  fn scanNumber(self: &mut Self) -> Kind {
+    let mut start = self.pos
+    // `fixedPart` is the integer part's value text; only its emptiness matters here, because
+    // `tokenValue` rebuilds the value from the source range.
+    if self.char() == 0x30 {
+      self.pos = self.pos + 1
+      if self.char() == 0x5F {
+        self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator | TokenFlagsContainsInvalidSeparator
+        let errorPos = self.pos
+        self.errorAt(DiagnosticNumericSeparatorsAreNotAllowedHere, errorPos, 1)
+        self.pos = start
+        self.scanNumberFragment()
+      } else {
+        let digitsStart = self.pos
+        let isOctal = self.scanDigits()
+        if self.pos == digitsStart {
+          // fixedPart = "0"
+        } else if !isOctal {
+          self.tokenFlags = self.tokenFlags | TokenFlagsContainsLeadingZero
+        } else {
+          let valueEnd = self.pos
+          self.setTokenValue(TokenValueKindLegacyOctal, digitsStart, valueEnd)
+          self.tokenFlags = self.tokenFlags | TokenFlagsOctal
+          let withMinus = self.token == KindMinusToken
+          if withMinus {
+            start = start - 1
+          }
+          let errorLength = self.pos - start
+          self.errorAt(DiagnosticOctalLiteralsAreNotAllowed, start, errorLength)
+          return KindNumericLiteral
+        }
+      }
+    } else {
+      self.scanNumberFragment()
+    }
+    let fixedPartEnd = self.pos
+    if self.char() == 0x2E {
+      self.pos = self.pos + 1
+      self.scanNumberFragment()
+    }
+    let mut end = self.pos
+    if self.char() == 0x45 || self.char() == 0x65 {
+      self.pos = self.pos + 1
+      self.tokenFlags = self.tokenFlags | TokenFlagsScientific
+      if self.char() == 0x2B || self.char() == 0x2D {
+        self.pos = self.pos + 1
+      }
+      let startNumericPart = self.pos
+      self.scanNumberFragment()
+      if self.pos == startNumericPart || !hasDigitInRange(self.bytes, startNumericPart, self.pos) {
+        self.error(DiagnosticDigitExpected)
+      } else {
+        end = self.pos
+      }
+    }
+    // Go stores `fixedPart [+ "." + fractionalPart] [+ exponentPreamble + exponentPart]` with
+    // separators removed, which is `text[start:end]` without `_`.
+    self.setTokenValue(TokenValueKindNumber, start, end)
+    if (self.tokenFlags & TokenFlagsContainsLeadingZero) != 0 {
+      let errorLength = self.pos - start
+      self.errorAt(DiagnosticDecimalsWithLeadingZerosAreNotAllowed, start, errorLength)
+      return KindNumericLiteral
+    }
+    let mut result = KindNumericLiteral
+    if fixedPartEnd == self.pos {
+      result = self.scanBigIntSuffix()
+    }
+    let c = self.charAndSize()
+    if isIdentifierStart(c.ch) {
+      let idStart = self.pos
+      self.scanIdentifierParts()
+      if result != KindBigIntLiteral && self.pos - idStart == 1 && self.bytes[idStart] == 0x6E {
+        if (self.tokenFlags & TokenFlagsScientific) != 0 {
+          let errorLength = self.pos - start
+          self.errorAt(DiagnosticBigIntCannotUseExponentialNotation, start, errorLength)
+          return result
+        }
+        if fixedPartEnd < idStart {
+          let errorLength = self.pos - start
+          self.errorAt(DiagnosticBigIntMustBeAnInteger, start, errorLength)
+          return result
+        }
+      }
+      let errorLength = self.pos - idStart
+      self.errorAt(DiagnosticIdentifierCannotFollowNumericLiteral, idStart, errorLength)
+      self.pos = idStart
+    }
+    return result
+  }
+
+  fn scanNumberFragment(self: &mut Self) -> () {
+    let mut allowSeparator = false
+    let mut isPreviousTokenSeparator = false
+    while true {
+      let before = self.pos
+      while self.pos < self.end && self.bytes[self.pos] >= 0x30 && self.bytes[self.pos] <= 0x39 {
+        self.pos = self.pos + 1
+      }
+      if self.pos > before {
+        allowSeparator = true
+        isPreviousTokenSeparator = false
+      }
+      if self.char() == 0x5F {
+        self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
+        if allowSeparator {
+          allowSeparator = false
+          isPreviousTokenSeparator = true
+        } else {
+          self.tokenFlags = self.tokenFlags | TokenFlagsContainsInvalidSeparator
+          if isPreviousTokenSeparator {
+            let errorPos = self.pos
+            self.errorAt(DiagnosticMultipleConsecutiveNumericSeparators, errorPos, 1)
+          } else {
+            let errorPos = self.pos
+            self.errorAt(DiagnosticNumericSeparatorsAreNotAllowedHere, errorPos, 1)
+          }
+        }
+        self.pos = self.pos + 1
+        continue
+      }
+      break
+    }
+    if isPreviousTokenSeparator {
+      self.tokenFlags = self.tokenFlags | TokenFlagsContainsInvalidSeparator
+      let errorPos = self.pos - 1
+      self.errorAt(DiagnosticNumericSeparatorsAreNotAllowedHere, errorPos, 1)
+    }
+  }
+
+  // Advances over decimal digits and reports whether all of them are octal.
+  fn scanDigits(self: &mut Self) -> bool {
+    let mut isOctal = true
+    while isDigit(self.char()) {
+      if !isOctalDigit(self.char()) {
+        isOctal = false
+      }
+      self.pos = self.pos + 1
+    }
+    return isOctal
+  }
+
+  fn scanHexDigits(self: &mut Self, minCount: usize, scanAsManyAsPossible: bool, canHaveSeparators: bool) -> DigitRun {
+    let mut digitCount: usize = 0
+    let start = self.pos
+    let mut allowSeparator = false
+    let mut isPreviousTokenSeparator = false
+    while digitCount < minCount || scanAsManyAsPossible {
+      let ch = self.char()
+      if isHexDigit(ch) {
+        allowSeparator = canHaveSeparators
+        isPreviousTokenSeparator = false
+        digitCount = digitCount + 1
+      } else if canHaveSeparators && ch == 0x5F {
+        self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
+        if allowSeparator {
+          allowSeparator = false
+          isPreviousTokenSeparator = true
+        } else if isPreviousTokenSeparator {
+          let errorPos = self.pos
+          self.errorAt(DiagnosticMultipleConsecutiveNumericSeparators, errorPos, 1)
+        } else {
+          let errorPos = self.pos
+          self.errorAt(DiagnosticNumericSeparatorsAreNotAllowedHere, errorPos, 1)
+        }
+      } else {
+        break
+      }
+      self.pos = self.pos + 1
+    }
+    if isPreviousTokenSeparator {
+      let errorPos = self.pos - 1
+      self.errorAt(DiagnosticNumericSeparatorsAreNotAllowedHere, errorPos, 1)
+    }
+    return DigitRun { ok: digitCount >= minCount, start: start, end: self.pos }
+  }
+
+  fn scanBinaryOrOctalDigits(self: &mut Self, base: i32) -> DigitRun {
+    let start = self.pos
+    let mut digitCount: usize = 0
+    let mut allowSeparator = false
+    let mut isPreviousTokenSeparator = false
+    while true {
+      let ch = self.char()
+      if isDigit(ch) && ch - 0x30 < base {
+        digitCount = digitCount + 1
+        allowSeparator = true
+        isPreviousTokenSeparator = false
+      } else if ch == 0x5F {
+        self.tokenFlags = self.tokenFlags | TokenFlagsContainsSeparator
+        if allowSeparator {
+          allowSeparator = false
+          isPreviousTokenSeparator = true
+        } else if isPreviousTokenSeparator {
+          let errorPos = self.pos
+          self.errorAt(DiagnosticMultipleConsecutiveNumericSeparators, errorPos, 1)
+        } else {
+          let errorPos = self.pos
+          self.errorAt(DiagnosticNumericSeparatorsAreNotAllowedHere, errorPos, 1)
+        }
+      } else {
+        break
+      }
+      self.pos = self.pos + 1
+    }
+    if isPreviousTokenSeparator {
+      let errorPos = self.pos - 1
+      self.errorAt(DiagnosticNumericSeparatorsAreNotAllowedHere, errorPos, 1)
+    }
+    return DigitRun { ok: digitCount > 0, start: start, end: self.pos }
+  }
+
+  // Consumes a bigint `n` suffix. The value kind set by the caller becomes its bigint form.
+  fn scanBigIntSuffix(self: &mut Self) -> Kind {
+    if self.char() == 0x6E {
+      if self.tokenValueKind == TokenValueKindNumber {
+        self.tokenValueKind = TokenValueKindBigInt
+      } else if self.tokenValueKind == TokenValueKindHex {
+        self.tokenValueKind = TokenValueKindHexBigInt
+      } else if self.tokenValueKind == TokenValueKindBinary {
+        self.tokenValueKind = TokenValueKindBinaryBigInt
+      } else if self.tokenValueKind == TokenValueKindOctal {
+        self.tokenValueKind = TokenValueKindOctalBigInt
+      }
+      self.pos = self.pos + 1
+      return KindBigIntLiteral
+    }
+    return KindNumericLiteral
+  }
+
+  fn scanInvalidCharacter(self: &mut Self) -> () {
+    let c = self.charAndSize()
+    let errorPos = self.pos
+    self.errorAt(DiagnosticInvalidCharacter, errorPos, c.size)
+    self.pos = self.pos + c.size
+    self.token = KindUnknown
+  }
+
+  // Go's `GetIdentifierToken(s.tokenValue)` for the value range just recorded. Escaped identifiers
+  // are decoded into a small buffer: no keyword is longer than 12 bytes.
+  fn identifierTokenOfValue(self: &Self) -> Kind {
+    let start = self.tokenValueStart
+    let end = self.tokenValueEnd
+    let mut hasEscape = false
+    let mut i = start
+    while i < end {
+      if self.bytes[i] == 0x5C {
+        hasEscape = true
+        break
+      }
+      i = i + 1
+    }
+    if !hasEscape {
+      return getIdentifierToken(String.slice(self.text, start, end - start))
+    }
+    let mut buffer: [u8; 16] = [0; 16]
+    let mut length: usize = 0
+    let mut scratch = self.*
+    scratch.reportErrors = false
+    i = start
+    while i < end {
+      let mut ch = u8.toI32(self.bytes[i])
+      if ch == 0x5C {
+        scratch.pos = i
+        ch = scratch.scanUnicodeEscape(false)
+        i = scratch.pos
+        if ch < 0 || isSurrogate(ch) {
+          ch = RuneError
+        }
+      } else {
+        i = i + 1
+      }
+      if length + 4 > 16 {
+        return KindIdentifier
+      }
+      length = length + encodeJSStringRuneInto(ch, &mut buffer, length)
+    }
+    if length > 12 {
+      return KindIdentifier
+    }
+    return match String.fromUtf8(Slice.view<u8>(&buffer, 0, length)) {
+      Result<string, InvalidUtf8>.Success { value } => getIdentifierToken(value)
+      Result<string, InvalidUtf8>.Failure { error: _ } => KindIdentifier
+    }
+  }
+
+  /// Returns the current token's value as Go's `TokenValue()` would, as WTF-8 bytes: a lone
+  /// surrogate from an escape stays the 3-byte CESU-8 sentinel Go stores.
+  pub effect fn tokenValueBytes(self: &Self) -> List<u8>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut out = List<u8>.make()
+    run self.appendTokenValue(&mut out)
+    return move out
+  }
+
+  /// Returns the current token's value: the cooked text of a string or template, the decoded name
+  /// of an identifier, the normalized text of a number or bigint, or the source text otherwise
+  /// (Go's `TokenValue()`). A lone surrogate becomes U+FFFD, because a Silk `string` is always
+  /// valid UTF-8; use `tokenValueBytes` to keep it.
+  pub effect fn tokenValue(self: &Self) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let bytes = run self.tokenValueBytes()
+    return run wtf8ToString(bytes.asSlice())
+  }
+
+  effect fn appendTokenValue(self: &Self, out: &mut List<u8>) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let kind = self.tokenValueKind
+    let start = self.tokenValueStart
+    let end = self.tokenValueEnd
+    if kind == TokenValueKindNone {
+      return
+    }
+    if kind == TokenValueKindText {
+      run out.appendBytes(Slice.view<u8>(self.bytes, start, end - start))
+      return
+    }
+    if kind == TokenValueKindString {
+      run self.appendCookedText(&mut out, start, end, EscapeSequenceScanningFlagsString | EscapeSequenceScanningFlagsReportErrors, false)
+      return
+    }
+    if kind == TokenValueKindTemplate {
+      run self.appendCookedText(&mut out, start, end, EscapeSequenceScanningFlagsString, true)
+      return
+    }
+    if kind == TokenValueKindTemplateReportingErrors {
+      run self.appendCookedText(&mut out, start, end, EscapeSequenceScanningFlagsString | EscapeSequenceScanningFlagsReportErrors, true)
+      return
+    }
+    if kind == TokenValueKindIdentifier {
+      run self.appendIdentifierText(&mut out, start, end)
+      return
+    }
+    if kind == TokenValueKindLegacyOctal {
+      let mut text = emptyDigitBuffer()
+      appendUnsignedDecimal(&mut text, parseLegacyOctalRange(self.bytes, start, end))
+      run out.appendBytes(Slice.view<u8>(&text.bytes, 0, text.length))
+      return
+    }
+
+    // Numeric kinds: build the literal text Go stores before normalizing.
+    let mut literal = List<u8>.make()
+    if kind == TokenValueKindHex || kind == TokenValueKindHexBigInt {
+      run literal.appendBytes(b"0x")
+    } else if kind == TokenValueKindBinary || kind == TokenValueKindBinaryBigInt {
+      run literal.appendBytes(b"0b")
+    } else if kind == TokenValueKindOctal || kind == TokenValueKindOctalBigInt {
+      run literal.appendBytes(b"0o")
+    }
+    let digitsStart = literal.length()
+    let mut i = start
+    while i < end {
+      let b = self.bytes[i]
+      if b != 0x5F {
+        if kind == TokenValueKindHex || kind == TokenValueKindHexBigInt {
+          // standardize hex literals to lowercase
+          if b >= 0x41 && b <= 0x46 {
+            run literal.append(b + 0x20)
+          } else {
+            run literal.append(b)
+          }
+        } else {
+          run literal.append(b)
+        }
+      }
+      i = i + 1
+    }
+    if literal.length() == digitsStart && kind != TokenValueKindNumber && kind != TokenValueKindBigInt {
+      // No digits after the prefix: Go uses "0" after reporting the error.
+      run literal.append(0x30)
+    }
+    if kind == TokenValueKindBigInt || kind == TokenValueKindHexBigInt {
+      run out.appendBytes(literal.asSlice())
+      run out.append(0x6E)
+      return
+    }
+    let literalText = asciiView(literal.asSlice())
+    if kind == TokenValueKindBinaryBigInt || kind == TokenValueKindOctalBigInt {
+      let decimal = run parsePseudoBigInt(literalText)
+      run out.appendBytes(decimal.ownedUtf8Bytes())
+      run out.append(0x6E)
+      return
+    }
+    let number = toString(fromString(literalText))
+    run out.appendBytes(String.utf8Bytes(number.text()))
+  }
+
+  // Appends a string or template body with escapes decoded. Escapes are re-scanned on a copy of
+  // the scanner with error reporting off, so the bytes match what `scan` decoded.
+  effect fn appendCookedText(self: &Self, out: &mut List<u8>, start: usize, end: usize, flags: EscapeSequenceScanningFlags, template: bool) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut scratch = self.*
+    scratch.reportErrors = false
+    let mut runStart = start
+    let mut i = start
+    while i < end {
+      let b = self.bytes[i]
+      if b == 0x5C {
+        run out.appendBytes(Slice.view<u8>(self.bytes, runStart, i - runStart))
+        scratch.pos = i
+        let escape = scratch.scanEscapeSequence(flags)
+        if escape.kind == escapeResultCodePoint {
+          run encodeJSStringRune(escape.ch, &mut out)
+        } else if escape.kind == escapeResultRaw {
+          run out.appendBytes(Slice.view<u8>(self.bytes, escape.rawStart, escape.rawEnd - escape.rawStart))
+        }
+        i = scratch.pos
+        runStart = i
+        continue
+      }
+      if template && b == 0x0D {
+        run out.appendBytes(Slice.view<u8>(self.bytes, runStart, i - runStart))
+        run out.append(0x0A)
+        i = i + 1
+        if i < end && self.bytes[i] == 0x0A {
+          i = i + 1
+        }
+        runStart = i
+        continue
+      }
+      i = i + 1
+    }
+    run out.appendBytes(Slice.view<u8>(self.bytes, runStart, end - runStart))
+  }
+
+  // Appends identifier text with `\u` escapes decoded (Go's `string(rune)` maps a surrogate or an
+  // invalid escape to U+FFFD).
+  effect fn appendIdentifierText(self: &Self, out: &mut List<u8>, start: usize, end: usize) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut scratch = self.*
+    scratch.reportErrors = false
+    let mut runStart = start
+    let mut i = start
+    while i < end {
+      if self.bytes[i] == 0x5C {
+        run out.appendBytes(Slice.view<u8>(self.bytes, runStart, i - runStart))
+        scratch.pos = i
+        let mut ch = scratch.scanUnicodeEscape(false)
+        if ch < 0 || isSurrogate(ch) {
+          ch = RuneError
+        }
+        run encodeJSStringRune(ch, &mut out)
+        i = scratch.pos
+        runStart = i
+        continue
+      }
+      i = i + 1
+    }
+    run out.appendBytes(Slice.view<u8>(self.bytes, runStart, end - runStart))
+  }
+}
+
+// A small fixed buffer for decimal digits.
+struct DigitBuffer {
+  bytes: [u8; 24],
+  length: usize,
+}
+
+fn emptyDigitBuffer() -> DigitBuffer {
+  return DigitBuffer { bytes: [0; 24], length: 0 }
+}
+
+fn appendUnsignedDecimal(buffer: &mut DigitBuffer, value: u64) -> () {
+  let mut digits: [u8; 20] = [0; 20]
+  let mut count: usize = 0
+  let mut v = value
+  while true {
+    digits[count] = u64.toU8(v % 10) + 0x30
+    count = count + 1
+    v = v / 10
+    if v == 0 {
+      break
+    }
+  }
+  while count > 0 {
+    count = count - 1
+    buffer.bytes[buffer.length] = digits[count]
+    buffer.length = buffer.length + 1
+  }
+}
+
+// Views ASCII bytes as a string.
+fn asciiView(bytes: &[u8]) -> string {
+  return match String.fromUtf8(bytes) {
+    Result<string, InvalidUtf8>.Success { value } => value
+    Result<string, InvalidUtf8>.Failure { error: _ } => ""
+  }
+}
+
+fn hasDigitInRange(bytes: &[u8], start: usize, end: usize) -> bool {
+  let mut i = start
+  while i < end {
+    if bytes[i] >= 0x30 && bytes[i] <= 0x39 {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+// `strconv.ParseInt(text[start:end], 16, 32)` with the error ignored: overflow saturates at the
+// largest int32, which every caller treats as out of range. Separators are skipped.
+fn parseHexRange(bytes: &[u8], start: usize, end: usize) -> i32 {
+  let mut value: i64 = 0
+  let mut i = start
+  while i < end {
+    let b = bytes[i]
+    i = i + 1
+    let mut digit: i64 = -1
+    if b >= 0x30 && b <= 0x39 {
+      digit = u8.toI64(b - 0x30)
+    } else if b >= 0x41 && b <= 0x46 {
+      digit = u8.toI64(b - 0x41 + 10)
+    } else if b >= 0x61 && b <= 0x66 {
+      digit = u8.toI64(b - 0x61 + 10)
+    }
+    if digit < 0 {
+      continue
+    }
+    value = value * 16 + digit
+    if value > 2147483647 {
+      return 2147483647
+    }
+  }
+  return i64.toI32(value)
+}
+
+// `strconv.ParseInt(text[start:end], 8, 32)` for at most three octal digits.
+fn parseOctalRange(bytes: &[u8], start: usize, end: usize) -> i32 {
+  let mut value: i32 = 0
+  let mut i = start
+  while i < end {
+    value = value * 8 + u8.toI32(bytes[i] - 0x30)
+    i = i + 1
+  }
+  return value
+}
+
+// `strconv.ParseInt(digits, 8, 64)` with the error ignored: overflow saturates at the largest int64.
+fn parseLegacyOctalRange(bytes: &[u8], start: usize, end: usize) -> u64 {
+  let max: u64 = 9223372036854775807
+  let mut value: u64 = 0
+  let mut i = start
+  while i < end {
+    let digit = u8.toU64(bytes[i] - 0x30)
+    if value > (max - digit) / 8 {
+      return max
+    }
+    value = value * 8 + digit
+    i = i + 1
+  }
+  return value
+}
+
+fn isASCIIIdentifierPartByte(b: u8) -> bool {
+  return (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x24
+}
+
+// Reports whether text[pos..end] starts with `tag` followed by a JSDoc tag terminator (whitespace,
+// '}', '*', or the end of the comment text).
+fn hasJSDocTag(bytes: &[u8], pos: usize, end: usize, tag: string) -> bool {
+  let tagBytes = String.utf8Bytes(tag)
+  if pos + tagBytes.length > end {
+    return false
+  }
+  let mut i: usize = 0
+  while i < tagBytes.length {
+    if bytes[pos + i] != tagBytes[i] {
+      return false
+    }
+    i = i + 1
+  }
+  if pos + tagBytes.length == end {
+    return true
+  }
+  let ch = bytes[pos + tagBytes.length]
+  return ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x7D || ch == 0x2A
+}
+
+fn tokenIsIdentifierOrKeyword(token: Kind) -> bool {
+  return token >= KindIdentifier
+}
+
+/// Returns the keyword kind of `str`, or `KindIdentifier` (Go's `GetIdentifierToken`).
+pub fn getIdentifierToken(str: string) -> Kind {
+  let bytes = String.utf8Bytes(str)
+  if bytes.length >= 2 && bytes.length <= 12 && bytes[0] >= 0x61 && bytes[0] <= 0x7A {
+    return textToKeyword(str)
+  }
+  return KindIdentifier
+}
+
+/// Reports whether `s` is a non-empty identifier (Go's `IsValidIdentifier`).
+pub fn isValidIdentifier(s: string) -> bool {
+  let bytes = String.utf8Bytes(s)
+  if bytes.length == 0 {
+    return false
+  }
+  let mut i: usize = 0
+  while i < bytes.length {
+    let c = decodeUtf8CodePoint(bytes, i)
+    if (i == 0 && !isIdentifierStart(c.ch)) || (i != 0 && !isIdentifierPart(c.ch)) {
+      return false
+    }
+    i = i + c.size
+  }
+  return true
+}
+
+/// Section 6.1.4: ASCII letters, digits, and `_`.
+pub fn isWordCharacter(ch: i32) -> bool {
+  return isASCIILetter(ch) || isDigit(ch) || ch == 0x5F
+}
+
+/// Reports whether `ch` may continue an identifier; JSX identifiers also allow `-` and `:`.
+pub fn isIdentifierPartEx(ch: i32, languageVariant: LanguageVariant) -> bool {
+  return isWordCharacter(ch) || ch == 0x24
+    || (ch >= RuneSelf && isUnicodeIdentifierPart(ch))
+    || (languageVariant == LanguageVariantJSX && (ch == 0x2D || ch == 0x3A))
+}
+
+/// Reports whether `name` is an identifier in `languageVariant` (Go's `IsIdentifierText`).
+pub fn isIdentifierText(name: string, languageVariant: LanguageVariant) -> bool {
+  let bytes = String.utf8Bytes(name)
+  let first = decodeUtf8CodePoint(bytes, 0)
+  if !isIdentifierStart(first.ch) {
+    return false
+  }
+  let mut i = first.size
+  while i < bytes.length {
+    let c = decodeUtf8CodePoint(bytes, i)
+    if !isIdentifierPartEx(c.ch, languageVariant) {
+      return false
+    }
+    i = i + c.size
+  }
+  return true
+}
+
+/// Reports whether a JSX tag name is intrinsic: lowercase first letter or contains `-`.
+pub fn isIntrinsicJsxName(name: string) -> bool {
+  let bytes = String.utf8Bytes(name)
+  return bytes.length != 0 && ((bytes[0] >= 0x61 && bytes[0] <= 0x7A) || String.contains(name, "-"))
+}
+
+/// Returns the source text of a punctuation or keyword token, or the empty string (Go's
+/// `TokenToString`).
+pub fn tokenToString(token: Kind) -> string<'static> {
+  if token == KindOpenBraceToken { return "{" }
+  if token == KindCloseBraceToken { return "}" }
+  if token == KindOpenParenToken { return "(" }
+  if token == KindCloseParenToken { return ")" }
+  if token == KindOpenBracketToken { return "[" }
+  if token == KindCloseBracketToken { return "]" }
+  if token == KindDotToken { return "." }
+  if token == KindDotDotDotToken { return "..." }
+  if token == KindSemicolonToken { return ";" }
+  if token == KindCommaToken { return "," }
+  if token == KindLessThanToken { return "<" }
+  if token == KindGreaterThanToken { return ">" }
+  if token == KindLessThanEqualsToken { return "<=" }
+  if token == KindGreaterThanEqualsToken { return ">=" }
+  if token == KindEqualsEqualsToken { return "==" }
+  if token == KindExclamationEqualsToken { return "!=" }
+  if token == KindEqualsEqualsEqualsToken { return "===" }
+  if token == KindExclamationEqualsEqualsToken { return "!==" }
+  if token == KindEqualsGreaterThanToken { return "=>" }
+  if token == KindPlusToken { return "+" }
+  if token == KindMinusToken { return "-" }
+  if token == KindAsteriskAsteriskToken { return "**" }
+  if token == KindAsteriskToken { return "*" }
+  if token == KindSlashToken { return "/" }
+  if token == KindPercentToken { return "%" }
+  if token == KindPlusPlusToken { return "++" }
+  if token == KindMinusMinusToken { return "--" }
+  if token == KindLessThanLessThanToken { return "<<" }
+  if token == KindLessThanSlashToken { return "</" }
+  if token == KindGreaterThanGreaterThanToken { return ">>" }
+  if token == KindGreaterThanGreaterThanGreaterThanToken { return ">>>" }
+  if token == KindAmpersandToken { return "&" }
+  if token == KindBarToken { return "|" }
+  if token == KindCaretToken { return "^" }
+  if token == KindExclamationToken { return "!" }
+  if token == KindTildeToken { return "~" }
+  if token == KindAmpersandAmpersandToken { return "&&" }
+  if token == KindBarBarToken { return "||" }
+  if token == KindQuestionToken { return "?" }
+  if token == KindQuestionQuestionToken { return "??" }
+  if token == KindQuestionDotToken { return "?." }
+  if token == KindColonToken { return ":" }
+  if token == KindEqualsToken { return "=" }
+  if token == KindPlusEqualsToken { return "+=" }
+  if token == KindMinusEqualsToken { return "-=" }
+  if token == KindAsteriskEqualsToken { return "*=" }
+  if token == KindAsteriskAsteriskEqualsToken { return "**=" }
+  if token == KindSlashEqualsToken { return "/=" }
+  if token == KindPercentEqualsToken { return "%=" }
+  if token == KindLessThanLessThanEqualsToken { return "<<=" }
+  if token == KindGreaterThanGreaterThanEqualsToken { return ">>=" }
+  if token == KindGreaterThanGreaterThanGreaterThanEqualsToken { return ">>>=" }
+  if token == KindAmpersandEqualsToken { return "&=" }
+  if token == KindBarEqualsToken { return "|=" }
+  if token == KindCaretEqualsToken { return "^=" }
+  if token == KindBarBarEqualsToken { return "||=" }
+  if token == KindAmpersandAmpersandEqualsToken { return "&&=" }
+  if token == KindQuestionQuestionEqualsToken { return "??=" }
+  if token == KindAtToken { return "@" }
+  if token == KindHashToken { return "#" }
+  if token == KindBacktickToken { return "`" }
+  return keywordToText(token)
+}
+
+/// Returns the token kind whose text is `s`, or `KindUnknown` (Go's `StringToToken`).
+pub fn stringToToken(s: string) -> Kind {
+  let keyword = textToKeyword(s)
+  if keyword != KindIdentifier {
+    return keyword
+  }
+  let mut kind = KindFirstPunctuation
+  while kind <= KindLastPunctuation {
+    let text = tokenToString(kind)
+    if text != "" && text == s {
+      return kind
+    }
+    kind = kind + 1
+  }
+  if s == "@" { return KindAtToken }
+  if s == "#" { return KindHashToken }
+  if s == "`" { return KindBacktickToken }
+  return KindUnknown
+}
+
+// Keep in sync with skipTrivia.
+fn couldStartTrivia(bytes: &[u8], pos: usize) -> bool {
+  let ch = u8.toI32(bytes[pos])
+  // Characters that could start normal trivia
+  if ch == 0x0D || ch == 0x0A || ch == 0x09 || ch == 0x0B || ch == 0x0C || ch == 0x20 || ch == 0x2F
+    // Characters that could start conflict marker trivia
+    || ch == 0x3C || ch == 0x7C || ch == 0x3D || ch == 0x3E {
+    return true
+  }
+  if ch == 0x23 {
+    // Only if its the beginning can we have #! trivia
+    return pos == 0
+  }
+  return ch > maxAsciiCharacter
+}
+
+/// Reports whether trivia could start at `pos` of `text` (Go's `couldStartTrivia`).
+pub fn couldStartTriviaAt(text: string, pos: usize) -> bool {
+  return couldStartTrivia(String.utf8Bytes(text), pos)
+}
+
+/// Options for `skipTriviaEx` (Go's `SkipTriviaOptions`).
+pub struct SkipTriviaOptions {
+  pub stopAfterLineBreak: bool,
+  pub stopAtComments: bool,
+  pub inJSDoc: bool,
+}
+
+impl Copy for SkipTriviaOptions {}
+
+/// Returns the position after the trivia (whitespace, comments, conflict markers, shebang) at
+/// `pos` (Go's `SkipTrivia`).
+pub fn skipTrivia(text: string, pos: usize) -> usize {
+  return skipTriviaEx(text, pos, SkipTriviaOptions { stopAfterLineBreak: false, stopAtComments: false, inJSDoc: false })
+}
+
+/// `skipTrivia` with options (Go's `SkipTriviaEx`).
+pub fn skipTriviaEx(text: string, start: usize, options: SkipTriviaOptions) -> usize {
+  let bytes = String.utf8Bytes(text)
+  let textLen = bytes.length
+  let mut pos = start
+  let mut canConsumeStar = false
+  // Keep in sync with couldStartTrivia
+  while true {
+    if pos >= textLen {
+      return pos
+    }
+    let c = decodeUtf8CodePoint(bytes, pos)
+    let ch = c.ch
+    if ch == 0x0D || ch == 0x0A {
+      if ch == 0x0D && pos + 1 < textLen && bytes[pos + 1] == 0x0A {
+        pos = pos + 1
+      }
+      pos = pos + 1
+      if options.stopAfterLineBreak {
+        return pos
+      }
+      canConsumeStar = options.inJSDoc
+      continue
+    }
+    if ch == 0x09 || ch == 0x0B || ch == 0x0C || ch == 0x20 {
+      pos = pos + 1
+      continue
+    }
+    if ch == 0x2F {
+      if options.stopAtComments {
+        return pos
+      }
+      if pos + 1 < textLen {
+        if bytes[pos + 1] == 0x2F {
+          pos = pos + 2
+          while pos < textLen {
+            let next = decodeUtf8CodePoint(bytes, pos)
+            if isLineBreak(next.ch) {
+              break
+            }
+            pos = pos + next.size
+          }
+          canConsumeStar = false
+          continue
+        }
+        if bytes[pos + 1] == 0x2A {
+          pos = pos + 2
+          while pos < textLen {
+            if bytes[pos] == 0x2A && pos + 1 < textLen && bytes[pos + 1] == 0x2F {
+              pos = pos + 2
+              break
+            }
+            pos = pos + decodeUtf8CodePoint(bytes, pos).size
+          }
+          canConsumeStar = false
+          continue
+        }
+      }
+      return pos
+    }
+    if ch == 0x3C || ch == 0x7C || ch == 0x3D || ch == 0x3E {
+      if isConflictMarkerTrivia(bytes, pos) {
+        pos = scanConflictMarkerTrivia(bytes, pos)
+        canConsumeStar = false
+        continue
+      }
+      return pos
+    }
+    if ch == 0x23 {
+      if pos == 0 && isShebangTrivia(bytes, pos) {
+        pos = scanShebangTrivia(bytes, pos)
+        canConsumeStar = false
+        continue
+      }
+      return pos
+    }
+    if ch == 0x2A {
+      if canConsumeStar {
+        pos = pos + 1
+        canConsumeStar = false
+        continue
+      }
+      return pos
+    }
+    if ch > maxAsciiCharacter && isWhiteSpaceLike(ch) {
+      pos = pos + c.size
+      continue
+    }
+    return pos
+  }
+  return pos
+}
+
+/// Reports whether a merge conflict marker (`<<<<<<< `, `|||||||`, `=======`, `>>>>>>> `) starts
+/// at `pos`, at the start of a line (Go's `isConflictMarkerTrivia`).
+pub fn isConflictMarkerTrivia(bytes: &[u8], pos: usize) -> bool {
+  // Fast reject: a conflict marker is the same byte repeated seven times.
+  if pos + 1 >= bytes.length || bytes[pos + 1] != bytes[pos] {
+    return false
+  }
+  // Conflict markers must be at the start of a line.
+  let mut atLineStart = pos == 0 || isLineBreak(u8.toI32(bytes[pos - 1]))
+  if !atLineStart && pos >= 2 {
+    let prev = decodeLastUtf8CodePoint(bytes, pos - 2)
+    atLineStart = isLineBreak(prev.ch)
+  }
+  if atLineStart {
+    let ch = bytes[pos]
+    if pos + mergeConflictMarkerLength < bytes.length {
+      let mut i: usize = 0
+      while i < mergeConflictMarkerLength {
+        if bytes[pos + i] != ch {
+          return false
+        }
+        i = i + 1
+      }
+      return ch == 0x3D || bytes[pos + mergeConflictMarkerLength] == 0x20
+    }
+  }
+  return false
+}
+
+/// Returns the position after the conflict marker at `pos`: the end of the line for `<<<<<<<` and
+/// `>>>>>>>`, or the start of the next `=======`/`>>>>>>>` marker for `|||||||` and `=======` (Go's
+/// `scanConflictMarkerTrivia` without its error callback).
+pub fn scanConflictMarkerTrivia(bytes: &[u8], start: usize) -> usize {
+  let mut pos = start
+  let first = decodeUtf8CodePoint(bytes, pos)
+  let mut ch = first.ch
+  let mut size = first.size
+  let length = bytes.length
+  if ch == 0x3C || ch == 0x3E {
+    while pos < length && !isLineBreak(ch) {
+      pos = pos + size
+      let next = decodeUtf8CodePoint(bytes, pos)
+      ch = next.ch
+      size = next.size
+    }
+  } else {
+    // Consume everything from the start of a ||||||| or ======= marker to the start of the next
+    // ======= or >>>>>>> marker.
+    while pos < length {
+      let currentChar = u8.toI32(bytes[pos])
+      if (currentChar == 0x3D || currentChar == 0x3E) && currentChar != ch && isConflictMarkerTrivia(bytes, pos) {
+        break
+      }
+      pos = pos + 1
+    }
+  }
+  return pos
+}
+
+fn isShebangTrivia(bytes: &[u8], pos: usize) -> bool {
+  if bytes.length < 2 {
+    return false
+  }
+  return pos == 0 && bytes[0] == 0x23 && bytes[1] == 0x21
+}
+
+fn scanShebangTrivia(bytes: &[u8], start: usize) -> usize {
+  let mut pos = start + 2
+  while pos < bytes.length {
+    let c = decodeUtf8CodePoint(bytes, pos)
+    if isLineBreak(c.ch) {
+      break
+    }
+    pos = pos + c.size
+  }
+  return pos
+}
+
+/// Returns the `#!` line at the start of `text`, without its line break, or the empty string.
+pub fn getShebang<'a>(text: string<'a>) -> string<'a> {
+  let bytes = String.utf8Bytes(text)
+  if !isShebangTrivia(bytes, 0) {
+    return ""
+  }
+  let end = scanShebangTrivia(bytes, 0)
+  return String.slice(text, 0, end)
+}
+
+/// Returns every `@ts-expect-error` and `@ts-ignore` comment directive in `text`, in order (Go
+/// collects `CommentDirectives()` while parsing; scanning the whole text once finds the same
+/// comments).
+pub effect fn collectCommentDirectives(text: string) -> List<CommentDirective>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut result = List<CommentDirective>.make()
+  let mut scanner = Scanner.make(text, false)
+  scanner.reportErrors = false
+  while true {
+    let before = scanner.commentDirectiveCount
+    let token = scanner.scan()
+    if scanner.commentDirectiveCount != before {
+      run result.append(scanner.lastCommentDirective)
+    }
+    if token == KindEndOfFile {
+      break
+    }
+  }
+  return move result
+}
+
+/// Returns the source text of a keyword `kind`, or the empty string (the keyword half of Go's
+/// `tokenToText` table).
+fn keywordToText(kind: Kind) -> string<'static> {
+  if kind == KindAbstractKeyword { return "abstract" }
+  if kind == KindAccessorKeyword { return "accessor" }
+  if kind == KindAnyKeyword { return "any" }
+  if kind == KindAsKeyword { return "as" }
+  if kind == KindAssertsKeyword { return "asserts" }
+  if kind == KindAssertKeyword { return "assert" }
+  if kind == KindAsyncKeyword { return "async" }
+  if kind == KindAwaitKeyword { return "await" }
+  if kind == KindBigIntKeyword { return "bigint" }
+  if kind == KindBooleanKeyword { return "boolean" }
+  if kind == KindBreakKeyword { return "break" }
+  if kind == KindCaseKeyword { return "case" }
+  if kind == KindCatchKeyword { return "catch" }
+  if kind == KindClassKeyword { return "class" }
+  if kind == KindConstKeyword { return "const" }
+  if kind == KindConstructorKeyword { return "constructor" }
+  if kind == KindContinueKeyword { return "continue" }
+  if kind == KindDebuggerKeyword { return "debugger" }
+  if kind == KindDeclareKeyword { return "declare" }
+  if kind == KindDefaultKeyword { return "default" }
+  if kind == KindDeferKeyword { return "defer" }
+  if kind == KindDeleteKeyword { return "delete" }
+  if kind == KindDoKeyword { return "do" }
+  if kind == KindElseKeyword { return "else" }
+  if kind == KindEnumKeyword { return "enum" }
+  if kind == KindExportKeyword { return "export" }
+  if kind == KindExtendsKeyword { return "extends" }
+  if kind == KindFalseKeyword { return "false" }
+  if kind == KindFinallyKeyword { return "finally" }
+  if kind == KindForKeyword { return "for" }
+  if kind == KindFromKeyword { return "from" }
+  if kind == KindFunctionKeyword { return "function" }
+  if kind == KindGetKeyword { return "get" }
+  if kind == KindGlobalKeyword { return "global" }
+  if kind == KindIfKeyword { return "if" }
+  if kind == KindImmediateKeyword { return "immediate" }
+  if kind == KindImplementsKeyword { return "implements" }
+  if kind == KindImportKeyword { return "import" }
+  if kind == KindInKeyword { return "in" }
+  if kind == KindInferKeyword { return "infer" }
+  if kind == KindInstanceOfKeyword { return "instanceof" }
+  if kind == KindInterfaceKeyword { return "interface" }
+  if kind == KindIntrinsicKeyword { return "intrinsic" }
+  if kind == KindIsKeyword { return "is" }
+  if kind == KindKeyOfKeyword { return "keyof" }
+  if kind == KindLetKeyword { return "let" }
+  if kind == KindModuleKeyword { return "module" }
+  if kind == KindNamespaceKeyword { return "namespace" }
+  if kind == KindNeverKeyword { return "never" }
+  if kind == KindNewKeyword { return "new" }
+  if kind == KindNullKeyword { return "null" }
+  if kind == KindNumberKeyword { return "number" }
+  if kind == KindObjectKeyword { return "object" }
+  if kind == KindOfKeyword { return "of" }
+  if kind == KindOutKeyword { return "out" }
+  if kind == KindOverrideKeyword { return "override" }
+  if kind == KindPackageKeyword { return "package" }
+  if kind == KindPrivateKeyword { return "private" }
+  if kind == KindProtectedKeyword { return "protected" }
+  if kind == KindPublicKeyword { return "public" }
+  if kind == KindReadonlyKeyword { return "readonly" }
+  if kind == KindRequireKeyword { return "require" }
+  if kind == KindReturnKeyword { return "return" }
+  if kind == KindSatisfiesKeyword { return "satisfies" }
+  if kind == KindSetKeyword { return "set" }
+  if kind == KindStaticKeyword { return "static" }
+  if kind == KindStringKeyword { return "string" }
+  if kind == KindSuperKeyword { return "super" }
+  if kind == KindSwitchKeyword { return "switch" }
+  if kind == KindSymbolKeyword { return "symbol" }
+  if kind == KindThisKeyword { return "this" }
+  if kind == KindThrowKeyword { return "throw" }
+  if kind == KindTrueKeyword { return "true" }
+  if kind == KindTryKeyword { return "try" }
+  if kind == KindTypeKeyword { return "type" }
+  if kind == KindTypeOfKeyword { return "typeof" }
+  if kind == KindUndefinedKeyword { return "undefined" }
+  if kind == KindUniqueKeyword { return "unique" }
+  if kind == KindUnknownKeyword { return "unknown" }
+  if kind == KindUsingKeyword { return "using" }
+  if kind == KindVarKeyword { return "var" }
+  if kind == KindVoidKeyword { return "void" }
+  if kind == KindWhileKeyword { return "while" }
+  if kind == KindWithKeyword { return "with" }
+  if kind == KindYieldKeyword { return "yield" }
+  return ""
+}
+
+/// Returns every keyword longer than two characters (Go's `GetViableKeywordSuggestions`), in
+/// `textToKeyword` order.
+pub effect fn getViableKeywordSuggestions() -> List<string<'static>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut result = List<string<'static>>.make()
+  run result.append("abstract")
+  run result.append("accessor")
+  run result.append("any")
+  run result.append("asserts")
+  run result.append("assert")
+  run result.append("async")
+  run result.append("await")
+  run result.append("bigint")
+  run result.append("boolean")
+  run result.append("break")
+  run result.append("case")
+  run result.append("catch")
+  run result.append("class")
+  run result.append("const")
+  run result.append("constructor")
+  run result.append("continue")
+  run result.append("debugger")
+  run result.append("declare")
+  run result.append("default")
+  run result.append("defer")
+  run result.append("delete")
+  run result.append("else")
+  run result.append("enum")
+  run result.append("export")
+  run result.append("extends")
+  run result.append("false")
+  run result.append("finally")
+  run result.append("for")
+  run result.append("from")
+  run result.append("function")
+  run result.append("get")
+  run result.append("global")
+  run result.append("immediate")
+  run result.append("implements")
+  run result.append("import")
+  run result.append("infer")
+  run result.append("instanceof")
+  run result.append("interface")
+  run result.append("intrinsic")
+  run result.append("keyof")
+  run result.append("let")
+  run result.append("module")
+  run result.append("namespace")
+  run result.append("never")
+  run result.append("new")
+  run result.append("null")
+  run result.append("number")
+  run result.append("object")
+  run result.append("out")
+  run result.append("override")
+  run result.append("package")
+  run result.append("private")
+  run result.append("protected")
+  run result.append("public")
+  run result.append("readonly")
+  run result.append("require")
+  run result.append("return")
+  run result.append("satisfies")
+  run result.append("set")
+  run result.append("static")
+  run result.append("string")
+  run result.append("super")
+  run result.append("switch")
+  run result.append("symbol")
+  run result.append("this")
+  run result.append("throw")
+  run result.append("true")
+  run result.append("try")
+  run result.append("type")
+  run result.append("typeof")
+  run result.append("undefined")
+  run result.append("unique")
+  run result.append("unknown")
+  run result.append("using")
+  run result.append("var")
+  run result.append("void")
+  run result.append("while")
+  run result.append("with")
+  run result.append("yield")
+  return move result
+}
+
+// Tests (Go's `scanner_test.go`, extended to cover every scanning mode).
+
+effect fn expectValue(s: &Scanner<'_>, expected: string, message: string<'static>) -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let value = run s.tokenValue()
+  run Testing.expect(value.view() == expected, message)
+}
+
+fn lastErrorIs(s: &Scanner<'_>, code: i32) -> bool {
+  return s.errorCount > 0 && s.lastError.code == code
 }
 
 test effect fn scanBasicTypeScript() -> ()
@@ -1014,6 +3748,7 @@ test effect fn scanBasicTypeScript() -> ()
   run Testing.expect(s.scan() == KindIdentifier, "b")
   run Testing.expect(s.scan() == KindSemicolonToken, ";")
   run Testing.expect(s.scan() == KindEndOfFile, "eof")
+  run Testing.expect(s.errorCount == 0, "no errors")
 }
 
 test effect fn scanLiteralsCommentsAndEffectGen() -> ()
@@ -1057,4 +3792,666 @@ test effect fn scanLiteralsCommentsAndEffectGen() -> ()
   run Testing.expect(s.scan() == KindCloseBraceToken, "}")
   run Testing.expect(s.scan() == KindCloseParenToken, ")")
   run Testing.expect(s.scan() == KindEndOfFile, "eof")
+}
+
+test effect fn triviaTokensWhenNotSkipping() -> ()
+  ! AssertionError<'static> {
+  let mut s = Scanner.make("a \t/* c */\r\n// d\nb", false)
+  run Testing.expect(s.scan() == KindIdentifier, "a")
+  run Testing.expect(s.scan() == KindWhitespaceTrivia && s.tokenText() == " \t", "whitespace run")
+  run Testing.expect(s.scan() == KindMultiLineCommentTrivia && s.tokenText() == "/* c */", "block comment")
+  run Testing.expect(s.scan() == KindNewLineTrivia && s.tokenText() == "\r\n", "CRLF is one newline token")
+  run Testing.expect(s.scan() == KindSingleLineCommentTrivia && s.tokenText() == "// d", "line comment")
+  run Testing.expect(s.scan() == KindNewLineTrivia, "LF")
+  run Testing.expect(s.scan() == KindIdentifier && s.tokenText() == "b", "b")
+  let mut unterminated = Scanner.make("/* open", false)
+  run Testing.expect(unterminated.scan() == KindMultiLineCommentTrivia, "unterminated comment")
+  run Testing.expect((unterminated.tokenFlags & TokenFlagsUnterminated) != 0, "unterminated flag")
+  run Testing.expect(lastErrorIs(&unterminated, DiagnosticAsteriskSlashExpected), "*/ expected")
+}
+
+test effect fn unicodeTextAndWhitespace() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run unicodeTextAndWhitespaceBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn unicodeTextAndWhitespaceBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut s = Scanner.make("let café\u{3000}= 日本;\u{2028}π", true)
+  run Testing.expect(s.scan() == KindLetKeyword, "let")
+  run Testing.expect(s.scan() == KindIdentifier && s.tokenText() == "café", "café is one identifier")
+  run expectValue(&s, "café", "identifier value")
+  run Testing.expect(s.scan() == KindEqualsToken, "ideographic space is skipped")
+  run Testing.expect(s.scan() == KindIdentifier && s.tokenText() == "日本", "CJK identifier")
+  run Testing.expect(s.scan() == KindSemicolonToken, ";")
+  run Testing.expect(s.scan() == KindIdentifier && s.tokenText() == "π", "π")
+  run Testing.expect(s.hasPrecedingLineBreak(), "U+2028 is a line break")
+  run Testing.expect(s.errorCount == 0, "no errors")
+
+  let mut notSkipping = Scanner.make("\u{00A0}\u{2003}x", false)
+  run Testing.expect(notSkipping.scan() == KindWhitespaceTrivia, "non-ASCII whitespace token")
+  run Testing.expect(notSkipping.tokenText() == "\u{00A0}\u{2003}", "whitespace run spans both")
+
+  let mut invalid = Scanner.make("a ¬ b", true)
+  run Testing.expect(invalid.scan() == KindIdentifier, "a")
+  run Testing.expect(invalid.scan() == KindUnknown && invalid.tokenText() == "¬", "¬ is invalid")
+  run Testing.expect(lastErrorIs(&invalid, DiagnosticInvalidCharacter) && invalid.lastError.length == 2, "invalid character spans the code point")
+  run Testing.expect(invalid.scan() == KindIdentifier, "b")
+
+  let mut binary = Scanner.make("x \u{FFFD} y", true)
+  run Testing.expect(binary.scan() == KindIdentifier, "x")
+  run Testing.expect(binary.scan() == KindNonTextFileMarkerTrivia, "U+FFFD marks a binary file")
+  run Testing.expect(lastErrorIs(&binary, DiagnosticFileAppearsToBeBinary), "binary file error")
+  run Testing.expect(binary.scan() == KindEndOfFile, "rest of the file is skipped")
+}
+
+test effect fn stringLiteralsAndEscapes() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run stringLiteralsAndEscapesBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn stringLiteralsAndEscapesBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut simple = Scanner.make("'it' \"x\"", true)
+  run Testing.expect(simple.scan() == KindStringLiteral, "single-quoted string")
+  run Testing.expect((simple.tokenFlags & TokenFlagsSingleQuote) != 0, "single quote flag")
+  run expectValue(&simple, "it", "simple value")
+  run Testing.expect(simple.scan() == KindStringLiteral && (simple.tokenFlags & TokenFlagsSingleQuote) == 0, "double-quoted string")
+
+  let mut escapes = Scanner.make("\"a\\nb\\t\\b\\f\\v\\r\\0\\'\\\"\\\\\"", true)
+  run Testing.expect(escapes.scan() == KindStringLiteral, "escaped string")
+  run expectValue(&escapes, "a\nb\t\u{8}\u{C}\u{B}\r\u{0}'\"\\", "simple escapes decode")
+
+  let mut hex = Scanner.make("'\\x41\\u0042\\u{43}\\u{1F600}'", true)
+  run Testing.expect(hex.scan() == KindStringLiteral, "hex and unicode escapes")
+  run expectValue(&hex, "ABC😀", "hex and unicode escapes decode")
+  run Testing.expect((hex.tokenFlags & TokenFlagsHexEscape) != 0, "hex escape flag")
+  run Testing.expect((hex.tokenFlags & TokenFlagsUnicodeEscape) != 0, "unicode escape flag")
+  run Testing.expect((hex.tokenFlags & TokenFlagsExtendedUnicodeEscape) != 0, "extended unicode escape flag")
+  run Testing.expect(hex.errorCount == 0, "valid escapes report nothing")
+
+  let mut pair = Scanner.make("'\\uD83D\\uDE00' '\\u{D83D}\\uDE00' '\\uD800x'", true)
+  run Testing.expect(pair.scan() == KindStringLiteral, "surrogate pair string")
+  run expectValue(&pair, "😀", "\\uHigh\\uLow combines")
+  run Testing.expect(pair.scan() == KindStringLiteral, "mixed surrogate pair string")
+  run expectValue(&pair, "😀", "\\u{High}\\uLow combines")
+  run Testing.expect(pair.scan() == KindStringLiteral, "lone surrogate string")
+  run expectValue(&pair, "\u{FFFD}x", "a lone surrogate becomes U+FFFD in a Silk string")
+  let wtf8 = run pair.tokenValueBytes()
+  run Testing.expect(wtf8.length() == 4 && wtf8.get(0) == 0xED && wtf8.get(1) == 0xA0 && wtf8.get(2) == 0x80, "tokenValueBytes keeps the CESU-8 sentinel")
+
+  let mut continuation = Scanner.make("'a\\\r\nb\\\nc\\\u{2028}d'", true)
+  run Testing.expect(continuation.scan() == KindStringLiteral, "line continuations")
+  run expectValue(&continuation, "abcd", "line continuations are empty")
+
+  let mut octal = Scanner.make("'\\101'", true)
+  run Testing.expect(octal.scan() == KindStringLiteral, "octal escape")
+  run Testing.expect((octal.tokenFlags & TokenFlagsContainsInvalidEscape) != 0, "octal escape is invalid")
+  run Testing.expect(lastErrorIs(&octal, DiagnosticOctalEscapeSequencesAreNotAllowed), "octal escape error")
+  run Testing.expect(octal.lastError.pos == 1 && octal.lastError.length == 4, "octal escape span")
+  run expectValue(&octal, "A", "octal escape decodes in strings")
+
+  let mut eight = Scanner.make("'\\8'", true)
+  run Testing.expect(eight.scan() == KindStringLiteral, "\\8")
+  run Testing.expect(lastErrorIs(&eight, DiagnosticEscapeSequenceIsNotAllowed), "\\8 is not allowed")
+  run expectValue(&eight, "8", "\\8 decodes to 8")
+
+  let mut zeroEight = Scanner.make("'\\08'", true)
+  run Testing.expect(zeroEight.scan() == KindStringLiteral, "\\08")
+  run Testing.expect(lastErrorIs(&zeroEight, DiagnosticOctalEscapeSequencesAreNotAllowed) && zeroEight.lastError.length == 2, "\\0 before a digit is a legacy octal escape")
+  run expectValue(&zeroEight, "\u{0}8", "\\08 is NUL then 8")
+
+  let mut badHex = Scanner.make("'\\xZ'", true)
+  run Testing.expect(badHex.scan() == KindStringLiteral, "bad hex escape")
+  run Testing.expect(lastErrorIs(&badHex, DiagnosticHexadecimalDigitExpected), "hex digit expected")
+  run expectValue(&badHex, "\\xZ", "bad hex escape keeps its raw text")
+
+  let mut badExtended = Scanner.make("'\\u{110000}'", true)
+  run Testing.expect(badExtended.scan() == KindStringLiteral, "out of range extended escape")
+  run Testing.expect(lastErrorIs(&badExtended, DiagnosticExtendedUnicodeEscapeOutOfRange), "extended escape out of range")
+
+  let mut unterminated = Scanner.make("'abc\nnext", true)
+  run Testing.expect(unterminated.scan() == KindStringLiteral, "unterminated string")
+  run Testing.expect((unterminated.tokenFlags & TokenFlagsUnterminated) != 0, "unterminated flag")
+  run Testing.expect(lastErrorIs(&unterminated, DiagnosticUnterminatedStringLiteral), "unterminated error")
+  run expectValue(&unterminated, "abc", "value stops at the line break")
+  run Testing.expect(unterminated.scan() == KindIdentifier && unterminated.hasPrecedingLineBreak(), "next line scans")
+
+  let mut atEof = Scanner.make("\"abc\\", true)
+  run Testing.expect(atEof.scan() == KindStringLiteral, "string ending in a backslash")
+  run Testing.expect(atEof.errorCount == 2, "unexpected end of text, then unterminated")
+}
+
+test effect fn templateLiterals() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run templateLiteralsBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn templateLiteralsBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut plain = Scanner.make("`a\\tb\r\nc\rd`", true)
+  run Testing.expect(plain.scan() == KindNoSubstitutionTemplateLiteral, "no-substitution template")
+  run expectValue(&plain, "a\tb\nc\nd", "escapes decode and CR/CRLF become LF")
+
+  let mut parts = Scanner.make("`head ${a} mid ${b} tail`", true)
+  run Testing.expect(parts.scan() == KindTemplateHead, "template head")
+  run expectValue(&parts, "head ", "head value")
+  run Testing.expect(parts.scan() == KindIdentifier, "a")
+  run Testing.expect(parts.scan() == KindCloseBraceToken, "} before rescan")
+  run Testing.expect(parts.reScanTemplateToken(false) == KindTemplateMiddle, "template middle")
+  run expectValue(&parts, " mid ", "middle value")
+  run Testing.expect(parts.scan() == KindIdentifier, "b")
+  run Testing.expect(parts.scan() == KindCloseBraceToken, "} before tail")
+  run Testing.expect(parts.rescanTemplateToken() == KindTemplateTail, "template tail via the legacy name")
+  run expectValue(&parts, " tail", "tail value")
+  run Testing.expect(parts.scan() == KindEndOfFile, "eof")
+
+  // Tagged templates allow invalid escapes: no error, raw text kept as the cooked value.
+  let mut tagged = Scanner.make("`\\u{` `\\01`", true)
+  run Testing.expect(tagged.scan() == KindNoSubstitutionTemplateLiteral, "template with invalid escape")
+  run Testing.expect(tagged.errorCount == 0, "first scan does not report invalid escapes")
+  run Testing.expect((tagged.tokenFlags & TokenFlagsContainsInvalidEscape) != 0, "invalid escape flag")
+  run expectValue(&tagged, "\\u{", "invalid escape keeps raw text")
+  run Testing.expect(tagged.scan() == KindNoSubstitutionTemplateLiteral, "octal escape template")
+  run expectValue(&tagged, "\\01", "octal escape keeps raw text without reporting")
+
+  let mut untagged = Scanner.make("`${x}\\01`", true)
+  run Testing.expect(untagged.scan() == KindTemplateHead, "head")
+  run Testing.expect(untagged.scan() == KindIdentifier, "x")
+  run Testing.expect(untagged.scan() == KindCloseBraceToken, "}")
+  run Testing.expect(untagged.reScanTemplateToken(false) == KindTemplateTail, "untagged rescan")
+  run Testing.expect(lastErrorIs(&untagged, DiagnosticOctalEscapeSequencesAreNotAllowed), "untagged rescan reports octal escapes")
+  run expectValue(&untagged, "\u{1}", "reported octal escape decodes")
+
+  let mut open = Scanner.make("`abc", true)
+  run Testing.expect(open.scan() == KindNoSubstitutionTemplateLiteral, "unterminated template")
+  run Testing.expect(lastErrorIs(&open, DiagnosticUnterminatedTemplateLiteral), "unterminated template error")
+  run expectValue(&open, "abc", "unterminated value")
+}
+
+test effect fn numericLiterals() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run numericLiteralsBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn numericLiteralsBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut s = Scanner.make("1_000 1.50 1e3 .5 2E-3 1e21 123n 0XFF 0xFFn 0b101 0b101n 0o17 0o17n 0.0", true)
+  run Testing.expect(s.scan() == KindNumericLiteral, "1_000")
+  run Testing.expect((s.tokenFlags & TokenFlagsContainsSeparator) != 0, "separator flag")
+  run expectValue(&s, "1000", "separators are removed")
+  run Testing.expect(s.scan() == KindNumericLiteral, "1.50")
+  run expectValue(&s, "1.5", "decimals are normalized")
+  run Testing.expect(s.scan() == KindNumericLiteral && (s.tokenFlags & TokenFlagsScientific) != 0, "1e3 is scientific")
+  run expectValue(&s, "1000", "1e3 normalizes")
+  run Testing.expect(s.scan() == KindNumericLiteral && s.tokenText() == ".5", ".5")
+  run expectValue(&s, "0.5", ".5 normalizes")
+  run Testing.expect(s.scan() == KindNumericLiteral, "2E-3")
+  run expectValue(&s, "0.002", "2E-3 normalizes")
+  run Testing.expect(s.scan() == KindNumericLiteral, "1e21")
+  run expectValue(&s, "1e+21", "1e21 prints in exponent form")
+  run Testing.expect(s.scan() == KindBigIntLiteral, "123n")
+  run expectValue(&s, "123n", "decimal bigint keeps n")
+  run Testing.expect(s.scan() == KindNumericLiteral && (s.tokenFlags & TokenFlagsHexSpecifier) != 0, "0XFF")
+  run expectValue(&s, "255", "hex number value")
+  run Testing.expect(s.scan() == KindBigIntLiteral, "0xFFn")
+  run expectValue(&s, "0xffn", "hex bigint is lowercased, not converted")
+  run Testing.expect(s.scan() == KindNumericLiteral && (s.tokenFlags & TokenFlagsBinarySpecifier) != 0, "0b101")
+  run expectValue(&s, "5", "binary number value")
+  run Testing.expect(s.scan() == KindBigIntLiteral, "0b101n")
+  run expectValue(&s, "5n", "binary bigint converts to base 10")
+  run Testing.expect(s.scan() == KindNumericLiteral && (s.tokenFlags & TokenFlagsOctalSpecifier) != 0, "0o17")
+  run expectValue(&s, "15", "octal number value")
+  run Testing.expect(s.scan() == KindBigIntLiteral, "0o17n")
+  run expectValue(&s, "15n", "octal bigint converts to base 10")
+  run Testing.expect(s.scan() == KindNumericLiteral, "0.0")
+  run expectValue(&s, "0", "0.0 normalizes to 0")
+  run Testing.expect(s.scan() == KindEndOfFile, "eof")
+  run Testing.expect(s.errorCount == 0, "valid numbers report nothing")
+
+  let mut big = Scanner.make("0x1_0000_0000_0000_0000_0000n", true)
+  run Testing.expect(big.scan() == KindBigIntLiteral, "large hex bigint")
+  run expectValue(&big, "0x100000000000000000000n", "hex bigint drops separators")
+
+  let mut legacy = Scanner.make("017", true)
+  run Testing.expect(legacy.scan() == KindNumericLiteral && (legacy.tokenFlags & TokenFlagsOctal) != 0, "legacy octal")
+  run Testing.expect(lastErrorIs(&legacy, DiagnosticOctalLiteralsAreNotAllowed), "legacy octal error")
+  run expectValue(&legacy, "15", "legacy octal value")
+
+  let mut negativeLegacy = Scanner.make("-017", true)
+  run Testing.expect(negativeLegacy.scan() == KindMinusToken, "-")
+  run Testing.expect(negativeLegacy.scan() == KindNumericLiteral, "017 after minus")
+  run Testing.expect(negativeLegacy.lastError.pos == 0 && negativeLegacy.lastError.length == 4, "the error covers the minus")
+
+  let mut leading = Scanner.make("08.5", true)
+  run Testing.expect(leading.scan() == KindNumericLiteral && (leading.tokenFlags & TokenFlagsContainsLeadingZero) != 0, "leading zero")
+  run Testing.expect(lastErrorIs(&leading, DiagnosticDecimalsWithLeadingZerosAreNotAllowed), "leading zero error")
+  run expectValue(&leading, "8.5", "leading zero value")
+
+  let mut doubled = Scanner.make("1__0", true)
+  run Testing.expect(doubled.scan() == KindNumericLiteral, "1__0")
+  run Testing.expect(lastErrorIs(&doubled, DiagnosticMultipleConsecutiveNumericSeparators), "consecutive separators")
+  run Testing.expect((doubled.tokenFlags & TokenFlagsContainsInvalidSeparator) != 0, "invalid separator flag")
+
+  let mut trailing = Scanner.make("1_", true)
+  run Testing.expect(trailing.scan() == KindNumericLiteral, "1_")
+  run Testing.expect(lastErrorIs(&trailing, DiagnosticNumericSeparatorsAreNotAllowedHere) && trailing.lastError.pos == 1, "trailing separator")
+
+  let mut zeroSeparator = Scanner.make("0_1", true)
+  run Testing.expect(zeroSeparator.scan() == KindNumericLiteral, "0_1")
+  run Testing.expect(zeroSeparator.firstError.code == DiagnosticNumericSeparatorsAreNotAllowedHere && zeroSeparator.firstError.pos == 1, "separator after leading 0")
+
+  let mut noExponent = Scanner.make("1e;", true)
+  run Testing.expect(noExponent.scan() == KindNumericLiteral, "1e")
+  run Testing.expect(lastErrorIs(&noExponent, DiagnosticDigitExpected), "digit expected")
+  run expectValue(&noExponent, "1", "value excludes the empty exponent")
+
+  let mut noHex = Scanner.make("0x;", true)
+  run Testing.expect(noHex.scan() == KindNumericLiteral, "0x")
+  run Testing.expect(lastErrorIs(&noHex, DiagnosticHexadecimalDigitExpected), "hex digit expected")
+  run expectValue(&noHex, "0", "missing hex digits are 0")
+
+  let mut fractionBigInt = Scanner.make("1.5n", true)
+  run Testing.expect(fractionBigInt.scan() == KindNumericLiteral, "1.5n is a number")
+  run Testing.expect(lastErrorIs(&fractionBigInt, DiagnosticBigIntMustBeAnInteger), "bigint must be an integer")
+
+  let mut exponentBigInt = Scanner.make("1e5n", true)
+  run Testing.expect(exponentBigInt.scan() == KindNumericLiteral, "1e5n is a number")
+  run Testing.expect(lastErrorIs(&exponentBigInt, DiagnosticBigIntCannotUseExponentialNotation), "bigint cannot use exponent")
+
+  let mut followed = Scanner.make("3in", true)
+  run Testing.expect(followed.scan() == KindNumericLiteral && followed.tokenText() == "3", "3")
+  run Testing.expect(lastErrorIs(&followed, DiagnosticIdentifierCannotFollowNumericLiteral), "identifier after number")
+  run Testing.expect(followed.scan() == KindInKeyword, "in scans next")
+
+  let mut dotDigit = Scanner.make("a?.5:b", true)
+  run Testing.expect(dotDigit.scan() == KindIdentifier, "a")
+  run Testing.expect(dotDigit.scan() == KindQuestionToken, "?. before a digit is ?")
+  run Testing.expect(dotDigit.scan() == KindNumericLiteral && dotDigit.tokenText() == ".5", ".5")
+}
+
+test effect fn identifiersAndKeywords() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run identifiersAndKeywordsBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn identifiersAndKeywordsBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut s = Scanner.make("\\u0061bc a\\u{62}c \\u0069f #priv #\\u0061b # $_x1", true)
+  run Testing.expect(s.scan() == KindIdentifier, "escaped identifier start")
+  run Testing.expect(s.hasUnicodeEscape(), "unicode escape flag")
+  run expectValue(&s, "abc", "escaped start decodes")
+  run Testing.expect(s.scan() == KindIdentifier, "escaped identifier part")
+  run Testing.expect(s.hasExtendedUnicodeEscape(), "extended escape flag")
+  run expectValue(&s, "abc", "escaped part decodes")
+  run Testing.expect(s.scan() == KindIfKeyword, "an escaped keyword is still the keyword kind")
+  run Testing.expect(s.scan() == KindPrivateIdentifier && s.tokenText() == "#priv", "private identifier")
+  run expectValue(&s, "#priv", "private identifier value")
+  run Testing.expect(s.scan() == KindPrivateIdentifier, "escaped private identifier")
+  run expectValue(&s, "#ab", "escaped private identifier value")
+  run Testing.expect(s.scan() == KindPrivateIdentifier && s.tokenText() == "#", "lone #")
+  run Testing.expect(lastErrorIs(&s, DiagnosticInvalidCharacter), "lone # is invalid")
+  run expectValue(&s, "#", "lone # value")
+  run Testing.expect(s.scan() == KindIdentifier && s.tokenText() == "$_x1", "$_x1")
+  run Testing.expect(s.reScanHashToken() == KindIdentifier, "reScanHashToken ignores identifiers")
+
+  let mut hash = Scanner.make("#x", true)
+  run Testing.expect(hash.scan() == KindPrivateIdentifier, "#x")
+  run Testing.expect(hash.reScanHashToken() == KindHashToken && hash.pos == 1, "reScanHashToken splits #")
+
+  run Testing.expect(textToKeyword("typeof") == KindTypeOfKeyword, "textToKeyword")
+  run Testing.expect(textToKeyword("Typeof") == KindIdentifier, "keywords are case-sensitive")
+  run Testing.expect(getIdentifierToken("constructor") == textToKeyword("constructor"), "12-byte keyword")
+  run Testing.expect(getIdentifierToken("x") == KindIdentifier, "short names are identifiers")
+  run Testing.expect(isValidIdentifier("café") && !isValidIdentifier("1a") && !isValidIdentifier(""), "isValidIdentifier")
+  run Testing.expect(isIdentifierText("data-x", LanguageVariantJSX) && !isIdentifierText("data-x", LanguageVariantStandard), "JSX identifiers allow -")
+  run Testing.expect(isIntrinsicJsxName("div") && isIntrinsicJsxName("My-el") && !isIntrinsicJsxName("Comp"), "isIntrinsicJsxName")
+  run Testing.expect(tokenToString(KindGreaterThanGreaterThanGreaterThanEqualsToken) == ">>>=", "tokenToString punctuation")
+  run Testing.expect(tokenToString(KindTypeOfKeyword) == "typeof", "tokenToString keyword")
+  run Testing.expect(stringToToken("??") == KindQuestionQuestionToken && stringToToken("#") == KindHashToken, "stringToToken punctuation")
+  run Testing.expect(stringToToken("return") == KindReturnKeyword && stringToToken("nope") == KindUnknown, "stringToToken keyword")
+  let suggestions = run getViableKeywordSuggestions()
+  run Testing.expect(suggestions.length() > 60, "keyword suggestions")
+}
+
+test effect fn regularExpressions() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run regularExpressionsBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn regularExpressionsBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut s = Scanner.make("x = /[/\\]]+\\/(?<name>a)/gimsuyd;", true)
+  run Testing.expect(s.scan() == KindIdentifier, "x")
+  run Testing.expect(s.scan() == KindEqualsToken, "=")
+  run Testing.expect(s.scan() == KindSlashToken, "/ before rescan")
+  run Testing.expect(s.reScanSlashToken(true) == KindRegularExpressionLiteral, "regex literal")
+  run Testing.expect(s.tokenText() == "/[/\\]]+\\/(?<name>a)/gimsuyd", "slash inside a class and escaped slash do not end it")
+  run expectValue(&s, "/[/\\]]+\\/(?<name>a)/gimsuyd", "regex value is its text")
+  run Testing.expect(s.errorCount == 0, "valid flags report nothing")
+  run Testing.expect(s.scan() == KindSemicolonToken, ";")
+
+  let mut slashEquals = Scanner.make("/=a/", true)
+  run Testing.expect(slashEquals.scan() == KindSlashEqualsToken, "/=")
+  run Testing.expect(slashEquals.reScanSlashToken(false) == KindRegularExpressionLiteral && slashEquals.tokenText() == "/=a/", "/= rescans as a regex")
+
+  let mut duplicate = Scanner.make("/a/gg", true)
+  drop duplicate.scan()
+  drop duplicate.reScanSlashToken(true)
+  run Testing.expect(lastErrorIs(&duplicate, DiagnosticDuplicateRegularExpressionFlag) && duplicate.lastError.pos == 4, "duplicate flag")
+
+  let mut unknown = Scanner.make("/a/q", true)
+  drop unknown.scan()
+  drop unknown.reScanSlashToken(true)
+  run Testing.expect(lastErrorIs(&unknown, DiagnosticUnknownRegularExpressionFlag), "unknown flag")
+
+  let mut quiet = Scanner.make("/a/q", true)
+  drop quiet.scan()
+  drop quiet.reScanSlashToken(false)
+  run Testing.expect(quiet.errorCount == 0 && quiet.tokenText() == "/a/q", "flags are not checked without reportErrors")
+
+  let mut both = Scanner.make("/a/uv", true)
+  drop both.scan()
+  drop both.reScanSlashToken(true)
+  run Testing.expect(lastErrorIs(&both, DiagnosticUnicodeAndUnicodeSetsFlagsConflict), "u and v conflict")
+
+  let mut old = Scanner.make("/a/sd", true)
+  old.setScriptTarget(ScriptTargetES2018)
+  drop old.scan()
+  drop old.reScanSlashToken(true)
+  run Testing.expect(old.errorCount == 1 && lastErrorIs(&old, DiagnosticRegularExpressionFlagNeedsNewerTarget) && old.lastError.pos == 4, "d needs ES2022, s is fine on ES2018")
+
+  let mut unterminated = Scanner.make("/abc)def ;\nx", true)
+  drop unterminated.scan()
+  run Testing.expect(unterminated.reScanSlashToken(true) == KindRegularExpressionLiteral, "unterminated regex")
+  run Testing.expect((unterminated.tokenFlags & TokenFlagsUnterminated) != 0, "unterminated flag")
+  run Testing.expect(lastErrorIs(&unterminated, DiagnosticUnterminatedRegularExpressionLiteral), "unterminated error")
+  run Testing.expect(unterminated.lastError.length == 4, "error stops at the unbalanced )")
+  run Testing.expect(unterminated.tokenText() == "/abc", "recovery ends the literal at the unbalanced )")
+
+  let mut notSlash = Scanner.make("a", true)
+  drop notSlash.scan()
+  run Testing.expect(notSlash.reScanSlashToken(true) == KindIdentifier, "only / and /= rescan")
+}
+
+test effect fn genericsAndRescans() -> ()
+  ! AssertionError<'static> {
+  let mut s = Scanner.make("Map<string, Array<number>>", true)
+  run Testing.expect(s.scan() == KindIdentifier, "Map")
+  run Testing.expect(s.scan() == KindLessThanToken, "<")
+  run Testing.expect(s.scan() == KindStringKeyword, "string")
+  run Testing.expect(s.scan() == KindCommaToken, ",")
+  run Testing.expect(s.scan() == KindIdentifier, "Array")
+  run Testing.expect(s.scan() == KindLessThanToken, "<")
+  run Testing.expect(s.scan() == KindNumberKeyword, "number")
+  run Testing.expect(s.scan() == KindGreaterThanToken, "first > is single")
+  run Testing.expect(s.scan() == KindGreaterThanToken, "second > is single")
+  run Testing.expect(s.scan() == KindEndOfFile, "eof")
+
+  let mut shifts = Scanner.make("a >>>= b >> c >= d >>= e >>> f > g", true)
+  drop shifts.scan()
+  run Testing.expect(shifts.scan() == KindGreaterThanToken, "> before rescan")
+  run Testing.expect(shifts.reScanGreaterThanToken() == KindGreaterThanGreaterThanGreaterThanEqualsToken, ">>>=")
+  drop shifts.scan()
+  drop shifts.scan()
+  run Testing.expect(shifts.reScanGreaterThanToken() == KindGreaterThanGreaterThanToken, ">>")
+  drop shifts.scan()
+  drop shifts.scan()
+  run Testing.expect(shifts.reScanGreaterThanToken() == KindGreaterThanEqualsToken, ">=")
+  drop shifts.scan()
+  drop shifts.scan()
+  run Testing.expect(shifts.reScanGreaterThanToken() == KindGreaterThanGreaterThanEqualsToken, ">>=")
+  drop shifts.scan()
+  drop shifts.scan()
+  run Testing.expect(shifts.reScanGreaterThanToken() == KindGreaterThanGreaterThanGreaterThanToken, ">>>")
+  drop shifts.scan()
+  drop shifts.scan()
+  run Testing.expect(shifts.reScanGreaterThanToken() == KindGreaterThanToken, "> stays >")
+  run Testing.expect(shifts.scan() == KindIdentifier, "g")
+
+  let mut lessLess = Scanner.make("f<<T>(x: T) => T>(y)", true)
+  drop lessLess.scan()
+  run Testing.expect(lessLess.scan() == KindLessThanLessThanToken, "<<")
+  run Testing.expect(lessLess.reScanLessThanToken() == KindLessThanToken && lessLess.pos == 2, "<< splits into <")
+  run Testing.expect(lessLess.scan() == KindLessThanToken, "second <")
+
+  let mut question = Scanner.make("a ?? b", true)
+  drop question.scan()
+  run Testing.expect(question.scan() == KindQuestionQuestionToken, "??")
+  run Testing.expect(question.reScanQuestionToken() == KindQuestionToken && question.pos == 3, "?? splits into ?")
+
+  let mut asterisk = Scanner.make("a *= b", true)
+  drop asterisk.scan()
+  run Testing.expect(asterisk.scan() == KindAsteriskEqualsToken, "*=")
+  run Testing.expect(asterisk.reScanAsteriskEqualsToken() == KindEqualsToken && asterisk.pos == 3, "*= rescans to =, ending after the *")
+}
+
+test effect fn jsxScanning() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run jsxScanningBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn jsxScanningBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let src = "<my-el data-x = 'a\\nb' on:click={f}>Hi {name}!</my-el>"
+  let mut s = Scanner.make(src, true)
+  s.setLanguageVariant(LanguageVariantJSX)
+  run Testing.expect(s.scan() == KindLessThanToken, "<")
+  run Testing.expect(s.scan() == KindIdentifier, "my")
+  run Testing.expect(s.scanJsxIdentifier() == KindIdentifier && s.tokenText() == "my-el", "JSX identifier with -")
+  run expectValue(&s, "my-el", "JSX identifier value")
+  run Testing.expect(s.scan() == KindIdentifier, "data")
+  run Testing.expect(s.scanJsxIdentifier() == KindIdentifier, "data-x")
+  run expectValue(&s, "data-x", "data-x value")
+  run Testing.expect(s.scan() == KindEqualsToken, "=")
+  run Testing.expect(s.scanJsxAttributeValue() == KindStringLiteral, "attribute string")
+  run Testing.expect(s.tokenStart == 16, "tokenStart skips whitespace before the quote")
+  run expectValue(&s, "a\\nb", "JSX attribute strings keep backslashes")
+  run Testing.expect(s.scan() == KindIdentifier, "on")
+  run Testing.expect(s.scan() == KindColonToken, "JSX namespaces are separate tokens")
+  run Testing.expect(s.scan() == KindIdentifier, "click")
+  run Testing.expect(s.scan() == KindEqualsToken, "=")
+  run Testing.expect(s.scanJsxAttributeValue() == KindOpenBraceToken, "expression attribute")
+  run Testing.expect(s.scan() == KindIdentifier, "f")
+  run Testing.expect(s.scan() == KindCloseBraceToken, "}")
+  run Testing.expect(s.scan() == KindGreaterThanToken, ">")
+  run Testing.expect(s.scanJsxToken() == KindJsxText, "JSX text")
+  run expectValue(&s, "Hi ", "JSX text value")
+  run Testing.expect(s.scanJsxToken() == KindOpenBraceToken, "{")
+  run Testing.expect(s.scan() == KindIdentifier, "name")
+  run Testing.expect(s.scan() == KindCloseBraceToken, "}")
+  run Testing.expect(s.scanJsxToken() == KindJsxText && s.tokenText() == "!", "!")
+  run Testing.expect(s.scanJsxToken() == KindLessThanSlashToken, "</")
+  run Testing.expect(s.scan() == KindIdentifier, "my")
+  run Testing.expect(s.scanJsxIdentifier() == KindIdentifier, "my-el")
+  run Testing.expect(s.scan() == KindGreaterThanToken, ">")
+  run Testing.expect(s.scanJsxToken() == KindEndOfFile, "eof")
+  run Testing.expect(s.errorCount == 0, "valid JSX reports nothing")
+
+  let mut whitespace = Scanner.make("  \n  <", true)
+  whitespace.setLanguageVariant(LanguageVariantJSX)
+  run Testing.expect(whitespace.scanJsxToken() == KindJsxTextAllWhiteSpaces, "whitespace-only JSX text with a line break")
+
+  let mut sameLine = Scanner.make("  <", true)
+  run Testing.expect(sameLine.scanJsxToken() == KindJsxText, "whitespace without a line break is JSX text")
+
+  let mut lines = Scanner.make(" a\nb", true)
+  run Testing.expect(lines.scanJsxTokenEx(false) == KindJsxText && lines.tokenText() == " a", "formatting mode stops at each line")
+  // Go uses firstNonWhitespace == 0 as "only whitespace so far", so text starting at offset 0
+  // does not stop at the line break.
+  let mut atZero = Scanner.make("a\nb", true)
+  run Testing.expect(atZero.scanJsxTokenEx(false) == KindJsxText && atZero.tokenText() == "a\nb", "Go's offset-0 sentinel quirk is kept")
+
+  let mut gt = Scanner.make("a > b<", true)
+  run Testing.expect(gt.scanJsxToken() == KindJsxText, "text with >")
+  run Testing.expect(lastErrorIs(&gt, DiagnosticUnexpectedTokenDidYouMeanGt), "> in JSX text")
+
+  let mut rescan = Scanner.make("x</a>", true)
+  rescan.setLanguageVariant(LanguageVariantJSX)
+  run Testing.expect(rescan.scan() == KindIdentifier, "x")
+  run Testing.expect(rescan.reScanJsxToken(true) == KindJsxText && rescan.tokenText() == "x", "rescan as JSX text")
+  run Testing.expect(rescan.scan() == KindLessThanSlashToken, "</ in JSX variant")
+
+  let mut standard = Scanner.make("a</b", true)
+  drop standard.scan()
+  run Testing.expect(standard.scan() == KindLessThanToken, "</ is < outside JSX")
+
+  let mut keyword = Scanner.make("class-name", true)
+  run Testing.expect(keyword.scan() == KindClassKeyword, "class")
+  run Testing.expect(keyword.scanJsxIdentifier() == KindIdentifier, "class-name is an identifier")
+}
+
+test effect fn shebangAndConflictMarkers() -> ()
+  ! AssertionError<'static> {
+  let mut s = Scanner.make("#!/usr/bin/env node\nlet x", true)
+  run Testing.expect(s.scan() == KindLetKeyword && s.hasPrecedingLineBreak(), "shebang is skipped")
+  run Testing.expect(getShebang("#!/bin/sh\nx") == "#!/bin/sh", "getShebang")
+  run Testing.expect(getShebang("x") == "", "no shebang")
+
+  let mut late = Scanner.make("a #!", true)
+  drop late.scan()
+  run Testing.expect(late.scan() == KindUnknown, "#! after the start")
+  run Testing.expect(lastErrorIs(&late, DiagnosticShebangOnlyAtStartOfFile) && late.lastError.length == 2, "#! error")
+
+  let src = "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> branch\nz"
+  let mut skipping = Scanner.make(src, true)
+  run Testing.expect(skipping.scan() == KindIdentifier && skipping.tokenText() == "x", "x after <<<<<<<")
+  run Testing.expect(skipping.scan() == KindIdentifier && skipping.tokenText() == "z", "======= through >>>>>>> is skipped")
+  run Testing.expect(skipping.errorCount == 3 && lastErrorIs(&skipping, DiagnosticMergeConflictMarkerEncountered), "three markers")
+
+  let mut trivia = Scanner.make(src, false)
+  run Testing.expect(trivia.scan() == KindConflictMarkerTrivia && trivia.tokenText() == "<<<<<<< HEAD", "<<<<<<< marker")
+  run Testing.expect(trivia.scan() == KindNewLineTrivia, "newline")
+  run Testing.expect(trivia.scan() == KindIdentifier, "x")
+  run Testing.expect(trivia.scan() == KindNewLineTrivia, "newline")
+  run Testing.expect(trivia.scan() == KindConflictMarkerTrivia && trivia.tokenText() == "=======\ny\n", "======= marker runs to the next marker")
+  run Testing.expect(trivia.scan() == KindConflictMarkerTrivia && trivia.tokenText() == ">>>>>>> branch", ">>>>>>> marker")
+
+  let mut notMarker = Scanner.make("a <<<<<<< b", true)
+  drop notMarker.scan()
+  run Testing.expect(notMarker.scan() == KindLessThanLessThanToken, "markers must start a line")
+
+  run Testing.expect(skipTrivia(src, 0) == 13, "skipTrivia skips the <<<<<<< marker and newline")
+  run Testing.expect(skipTrivia("  /* a */ // b\n  x", 0) == 17, "skipTrivia skips whitespace and comments")
+  run Testing.expect(skipTriviaEx("  \n  x", 0, SkipTriviaOptions { stopAfterLineBreak: true, stopAtComments: false, inJSDoc: false }) == 3, "stopAfterLineBreak")
+  run Testing.expect(skipTriviaEx("  /* a */", 0, SkipTriviaOptions { stopAfterLineBreak: false, stopAtComments: true, inJSDoc: false }) == 2, "stopAtComments")
+  run Testing.expect(skipTriviaEx("\n * x", 0, SkipTriviaOptions { stopAfterLineBreak: false, stopAtComments: false, inJSDoc: true }) == 4, "inJSDoc consumes one leading *")
+  run Testing.expect(skipTrivia("#!x\ny", 0) == 4, "skipTrivia skips a shebang")
+  run Testing.expect(couldStartTriviaAt(" x", 0) && !couldStartTriviaAt(" x", 1) && couldStartTriviaAt("#!", 0), "couldStartTrivia")
+}
+
+test effect fn jsdocCommentsAndDirectives() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run jsdocCommentsAndDirectivesBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn jsdocCommentsAndDirectivesBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut s = Scanner.make("/** @deprecated use y */ a /** see {@link B} */ b /* @deprecated */ c /** @deprecatedish */ d", true)
+  run Testing.expect(s.scan() == KindIdentifier && s.hasPrecedingJSDocComment(), "JSDoc precedes a")
+  run Testing.expect(s.hasPrecedingJSDocWithDeprecatedTag() && !s.hasPrecedingJSDocWithSeeOrLink(), "@deprecated")
+  run Testing.expect(s.scan() == KindIdentifier && s.hasPrecedingJSDocWithSeeOrLink(), "@link")
+  run Testing.expect(!s.hasPrecedingJSDocWithDeprecatedTag(), "flags reset per token")
+  run Testing.expect(s.scan() == KindIdentifier && !s.hasPrecedingJSDocComment(), "/* */ is not JSDoc")
+  run Testing.expect(!s.hasPrecedingJSDocWithDeprecatedTag(), "plain comments are not scanned for tags")
+  run Testing.expect(s.scan() == KindIdentifier && !s.hasPrecedingJSDocWithDeprecatedTag(), "@deprecatedish is not @deprecated")
+
+  let src = "// @ts-ignore\nx;\n/* @ts-expect-error */ y;\n/// @ts-ignore extra\n// not @ts-ignore\n"
+  let directives = run collectCommentDirectives(src)
+  run Testing.expect(directives.length() == 3, "three directives")
+  run Testing.expect(directives.get(0).kind == CommentDirectiveKindIgnore && directives.get(0).loc.pos == 0 && directives.get(0).loc.end == 13, "@ts-ignore range")
+  run Testing.expect(directives.get(1).kind == CommentDirectiveKindExpectError, "@ts-expect-error")
+  run Testing.expect(directives.get(2).kind == CommentDirectiveKindIgnore, "/// @ts-ignore")
+
+  let mut counting = Scanner.make(src, true)
+  while counting.scan() != KindEndOfFile {}
+  run Testing.expect(counting.commentDirectiveCount == 3, "scan counts directives while skipping trivia")
+
+  let mut doc = Scanner.make("@param {string} name - the name\n * next", true)
+  run Testing.expect(doc.scanJSDocToken() == KindAtToken, "@")
+  run Testing.expect(doc.canFollowJSDocAt(), "a tag name can follow @")
+  run Testing.expect(doc.scanJSDocToken() == KindIdentifier && doc.tokenText() == "param", "param")
+  run Testing.expect(doc.scanJSDocToken() == KindWhitespaceTrivia, "space")
+  run Testing.expect(doc.scanJSDocToken() == KindOpenBraceToken, "{")
+  run Testing.expect(doc.scanJSDocToken() == KindStringKeyword, "string")
+  run Testing.expect(doc.scanJSDocToken() == KindCloseBraceToken, "}")
+  drop doc.scanJSDocToken()
+  run Testing.expect(doc.scanJSDocToken() == KindIdentifier, "name")
+  run Testing.expect(doc.scanJSDocCommentTextToken(false) == KindJSDocCommentTextToken && doc.tokenText() == " - the name", "comment text runs to the line break")
+  run expectValue(&doc, " - the name", "comment text value")
+  let mut docEmpty = Scanner.make("\nx", true)
+  run Testing.expect(docEmpty.scanJSDocCommentTextToken(false) == KindNewLineTrivia, "no text falls back to scanJSDocToken")
+  run Testing.expect(doc.scanJSDocToken() == KindNewLineTrivia && doc.hasPrecedingLineBreak(), "newline")
+
+  let mut dashed = Scanner.make("foo-bar", true)
+  run Testing.expect(dashed.scanJSDocToken() == KindIdentifier && dashed.tokenText() == "foo-bar", "JSDoc identifiers allow -")
+
+  let mut tagStop = Scanner.make("text @tag", true)
+  run Testing.expect(tagStop.scanJSDocCommentTextToken(false) == KindJSDocCommentTextToken && tagStop.tokenText() == "text ", "text stops before @tag")
+  let mut email = Scanner.make("a@b c", true)
+  run Testing.expect(email.scanJSDocCommentTextToken(false) == KindJSDocCommentTextToken && email.tokenText() == "a@b c", "@ inside a word is text")
+
+  let mut asterisks = Scanner.make("a\n * b", true)
+  asterisks.setSkipJSDocLeadingAsterisks(true)
+  drop asterisks.scan()
+  run Testing.expect(asterisks.scan() == KindIdentifier && asterisks.hasPrecedingJSDocLeadingAsterisks(), "leading * is skipped in JSDoc types")
+}
+
+test effect fn markRewindAndReset() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run markRewindAndResetBody() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn markRewindAndResetBody() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut s = Scanner.make("'one' two three", true)
+  run Testing.expect(s.scan() == KindStringLiteral, "'one'")
+  let state = s.mark()
+  run Testing.expect(s.scan() == KindIdentifier, "two")
+  run Testing.expect(s.scan() == KindIdentifier, "three")
+  s.rewind(state)
+  run Testing.expect(s.token == KindStringLiteral && s.tokenText() == "'one'", "rewind restores the token")
+  run expectValue(&s, "one", "rewind restores the value")
+  run Testing.expect(s.scan() == KindIdentifier && s.tokenText() == "two", "scanning resumes after the mark")
+  run Testing.expect(s.tokenFullStart() == 5 && s.tokenStart == 6 && s.tokenEnd() == 9, "positions")
+  let range = s.tokenRange()
+  run Testing.expect(range.pos == 6 && range.end == 9, "tokenRange")
+
+  // Go keeps the previous value for punctuation tokens.
+  let mut sticky = Scanner.make("'v' ;", true)
+  drop sticky.scan()
+  drop sticky.scan()
+  run expectValue(&sticky, "v", "punctuation does not replace the token value")
+
+  s.resetTokenState(0)
+  run Testing.expect(s.token == KindUnknown && s.pos == 0, "resetTokenState")
+  run expectValue(&s, "", "resetTokenState clears the value")
+  run Testing.expect(s.scan() == KindStringLiteral, "scan again from 0")
+
+  s.setText("next")
+  run Testing.expect(s.scan() == KindIdentifier && s.tokenText() == "next", "setText")
+
+  let mut quiet = Scanner.make("'open", true)
+  quiet.reportErrors = false
+  drop quiet.scan()
+  run Testing.expect(quiet.errorCount == 0, "reportErrors false records nothing")
+  run Testing.expect(diagnosticMessage(DiagnosticUnterminatedStringLiteral) == "Unterminated string literal.", "diagnosticMessage")
 }

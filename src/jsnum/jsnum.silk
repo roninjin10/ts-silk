@@ -1,12 +1,350 @@
-//! Port of `typescript-go/internal/jsnum/` (Phase 1 verbatim Go-style port).
+//! Port of `typescript-go/internal/jsnum/jsnum.go` (Phase 1 verbatim Go-style port).
+//!
+//! Go's `type Number float64` with methods becomes `pub type Number = f64` with free functions:
+//! `x.SignedRightShift(y)` is `signedRightShift(x, y)`, and so on. Every operation behaves as it
+//! does in JavaScript.
 
+import silk.core.ownership { Copy }
+import silk.num.f64
+import silk.num.i32
+import silk.num.i64
 import silk.num.u8
 import silk.num.u32
-import silk.num.i64
+import silk.num.u64
+import silk.num.usize
 import silk.testing.testing { AssertionError, Testing }
 import silk.text.string { String }
 
-/// Parses an integer literal (`42`, `0xff`, `0b1010`, `0o77`, with `_` separators) into `i64`.
+/// A JavaScript number (an IEEE 754 binary64 value).
+pub type Number = f64
+
+/// `2^53 - 1`, the largest integer `n` such that `n` and `n + 1` are both exact.
+pub const MaxSafeInteger: Number = 9007199254740991.0
+
+/// `-(2^53 - 1)`.
+pub const MinSafeInteger: Number = -9007199254740991.0
+
+const nanBits: u64 = 0x7FF8000000000000
+const positiveInfinityBits: u64 = 0x7FF0000000000000
+const negativeInfinityBits: u64 = 0xFFF0000000000000
+const nonFiniteMask: u64 = 0x7FF0000000000000
+const twoTo31: f64 = 2147483648.0
+const twoTo32: f64 = 4294967296.0
+
+/// Returns NaN.
+pub fn nan() -> Number {
+  return f64.fromBits(nanBits)
+}
+
+/// Reports whether `n` is NaN.
+pub fn isNaN(n: Number) -> bool {
+  return f64.isNaN(n)
+}
+
+/// Returns positive infinity when `sign >= 0`, negative infinity otherwise.
+pub fn inf(sign: i32) -> Number {
+  if sign >= 0 {
+    return f64.fromBits(positiveInfinityBits)
+  }
+  return f64.fromBits(negativeInfinityBits)
+}
+
+/// Reports whether `n` is positive or negative infinity.
+pub fn isInf(n: Number) -> bool {
+  return f64.isInfinite(n)
+}
+
+/// Reports whether `x` is NaN or infinite in one bit test.
+fn isNonFinite(x: f64) -> bool {
+  return (f64.toBits(x) & nonFiniteMask) == nonFiniteMask
+}
+
+/// ECMAScript `ToUint32`: the bits of `ToInt32` read as unsigned.
+pub fn toUint32(x: Number) -> u32 {
+  return i32.wrappingToU32(toInt32(x))
+}
+
+/// ECMAScript `ToInt32`: truncates, then wraps modulo `2^32` into the signed range.
+pub fn toInt32(n: Number) -> i32 {
+  let x = n
+  // Fast path: if the number is in the range (-2^31, 2^31) and integral, map it directly.
+  if x > 0.0 - twoTo31 && x < twoTo31 {
+    let t = f64.trunc(x)
+    if t == x {
+      return f64.toI32(t)
+    }
+  }
+  // 2. If number is not finite or number is either +0 or -0, return +0.
+  if isNonFinite(x) {
+    return 0
+  }
+  // Let int be truncate(number); let int32bit be int modulo 2^32.
+  let int32bit = f64.remainder(f64.trunc(x), twoTo32)
+  // `int32(int64(x))` in Go: wrap the (-2^32, 2^32) value into i32.
+  return i64.wrappingToI32(f64.toI64(int32bit))
+}
+
+fn toShiftCount(x: Number) -> u32 {
+  return toUint32(x) & 31
+}
+
+/// JavaScript `x >> y`.
+pub fn signedRightShift(x: Number, y: Number) -> Number {
+  return i32.toF64(i32.shiftRight(toInt32(x), u32.toI32(toShiftCount(y))))
+}
+
+/// JavaScript `x >>> y`.
+pub fn unsignedRightShift(x: Number, y: Number) -> Number {
+  return u32.toF64(u32.shiftRight(toUint32(x), toShiftCount(y)))
+}
+
+/// JavaScript `x << y`.
+pub fn leftShift(x: Number, y: Number) -> Number {
+  return i32.toF64(i32.shiftLeft(toInt32(x), u32.toI32(toShiftCount(y))))
+}
+
+/// JavaScript `~x`.
+pub fn bitwiseNOT(x: Number) -> Number {
+  return i32.toF64(i32.bitNot(toInt32(x)))
+}
+
+/// JavaScript `x | y`.
+pub fn bitwiseOR(x: Number, y: Number) -> Number {
+  return i32.toF64(toInt32(x) | toInt32(y))
+}
+
+/// JavaScript `x & y`.
+pub fn bitwiseAND(x: Number, y: Number) -> Number {
+  return i32.toF64(toInt32(x) & toInt32(y))
+}
+
+/// JavaScript `x ^ y`.
+pub fn bitwiseXOR(x: Number, y: Number) -> Number {
+  return i32.toF64(i32.bitXor(toInt32(x), toInt32(y)))
+}
+
+/// Rounds toward zero.
+pub fn trunc(x: Number) -> Number {
+  return f64.trunc(x)
+}
+
+/// Rounds toward negative infinity.
+pub fn floor(x: Number) -> Number {
+  return f64.floor(x)
+}
+
+/// Returns the absolute value.
+pub fn abs(x: Number) -> Number {
+  return f64.abs(x)
+}
+
+/// JavaScript `n % d`.
+pub fn remainder(n: Number, d: Number) -> Number {
+  if isNaN(n) || isNaN(d) {
+    return nan()
+  }
+  if isInf(n) {
+    return nan()
+  }
+  if isInf(d) {
+    return n
+  }
+  if d == 0.0 {
+    return nan()
+  }
+  if n == 0.0 {
+    return n
+  }
+  return f64.remainder(n, d)
+}
+
+/// JavaScript `base ** exponent`.
+///
+/// Like Go, an integer base raised to a non-negative integer exponent whose result needs more than
+/// 53 bits is computed exactly and rounded (first to 256 bits, as Go's `big.Float` does, then to
+/// binary64), because `pow` can be off by several ULPs there.
+pub fn exponentiate(base: Number, exponent: Number) -> Number {
+  if (base == 1.0 || base == -1.0) && isInf(exponent) {
+    return nan()
+  }
+  if base == 1.0 && isNaN(exponent) {
+    return nan()
+  }
+  let b = base
+  let e = exponent
+  // `math.MinInt64 <= b <= math.MaxInt64` with float64 bounds: [-2^63, 2^63].
+  if b >= -9223372036854775808.0 && b < 9223372036854775808.0 && b == f64.trunc(b)
+    && e >= 0.0 && e < 9223372036854775808.0 && e == f64.trunc(e) && !isInf(e) {
+    let magnitude = e * f64.log2(f64.abs(b))
+    // log2(MaxFloat64) is just below 1024.
+    if magnitude > 53.0 && magnitude <= 1023.9999999999999 {
+      return exactIntegerPower(b, e)
+    }
+  }
+  return f64.pow(b, e)
+}
+
+// A fixed-width unsigned big integer of 40 little-endian 32-bit limbs (1280 bits); every exact
+// power `exponentiate` takes is below 2^1024.
+struct Limbs {
+  words: [u32; 40],
+  length: usize,
+}
+
+impl Copy for Limbs {}
+
+fn limbsFromU64(value: u64) -> Limbs {
+  let mut out = Limbs { words: [0; 40], length: 0 }
+  out.words[0] = u64.wrappingToU32(value)
+  out.words[1] = u64.wrappingToU32(u64.shiftRight(value, 32))
+  out.length = 2
+  trimLimbs(&mut out)
+  return out
+}
+
+fn trimLimbs(value: &mut Limbs) -> () {
+  while value.length > 0 && value.words[value.length - 1] == 0 {
+    value.length = value.length - 1
+  }
+}
+
+fn multiplyLimbs(a: &Limbs, b: &Limbs) -> Limbs {
+  let mut out = Limbs { words: [0; 40], length: 0 }
+  let mut i: usize = 0
+  while i < a.length {
+    let mut carry: u64 = 0
+    let mut j: usize = 0
+    while j < b.length {
+      if i + j < 40 {
+        let product = u32.toU64(a.words[i]) * u32.toU64(b.words[j]) + u32.toU64(out.words[i + j]) + carry
+        out.words[i + j] = u64.wrappingToU32(product)
+        carry = u64.shiftRight(product, 32)
+      }
+      j = j + 1
+    }
+    if i + b.length < 40 {
+      out.words[i + b.length] = u64.wrappingToU32(carry)
+    }
+    i = i + 1
+  }
+  out.length = a.length + b.length
+  if out.length > 40 {
+    out.length = 40
+  }
+  trimLimbs(&mut out)
+  return out
+}
+
+fn limbsBitLength(value: &Limbs) -> usize {
+  if value.length == 0 {
+    return 0
+  }
+  return (value.length - 1) * 32 + (32 - u32.toUsize(u32.leadingZeros(value.words[value.length - 1])))
+}
+
+fn limbsBit(value: &Limbs, index: usize) -> bool {
+  let word = index / 32
+  if word >= value.length {
+    return false
+  }
+  return (u32.shiftRight(value.words[word], usize.toU32(index % 32)) & 1) == 1
+}
+
+fn limbsAnyBitBelow(value: &Limbs, index: usize) -> bool {
+  let mut i: usize = 0
+  while i < index {
+    if limbsBit(value, i) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn clearLimbsBitsBelow(value: &mut Limbs, index: usize) -> () {
+  let mut i: usize = 0
+  while i < index {
+    let word = i / 32
+    if word < value.length {
+      value.words[word] = value.words[word] & u32.bitNot(u32.shiftLeft(1, usize.toU32(i % 32)))
+    }
+    i = i + 1
+  }
+}
+
+fn addLimbsBit(value: &mut Limbs, index: usize) -> () {
+  let mut word = index / 32
+  let mut carry: u64 = u32.toU64(u32.shiftLeft(1, usize.toU32(index % 32)))
+  while carry != 0 && word < 40 {
+    let sum = u32.toU64(value.words[word]) + carry
+    value.words[word] = u64.wrappingToU32(sum)
+    carry = u64.shiftRight(sum, 32)
+    word = word + 1
+    if word > value.length {
+      value.length = word
+    }
+  }
+}
+
+// Rounds `value` to `precision` significant bits, ties to even (`big.Float` rounding mode).
+fn roundLimbsToPrecision(value: &mut Limbs, precision: usize) -> () {
+  let bits = limbsBitLength(&value.*)
+  if bits <= precision {
+    return
+  }
+  let dropped = bits - precision
+  let roundBit = limbsBit(&value.*, dropped - 1)
+  let sticky = limbsAnyBitBelow(&value.*, dropped - 1)
+  let lsb = limbsBit(&value.*, dropped)
+  clearLimbsBitsBelow(&mut value, dropped)
+  if roundBit && (sticky || lsb) {
+    addLimbsBit(&mut value, dropped)
+  }
+}
+
+fn exactIntegerPower(b: f64, e: f64) -> f64 {
+  let negative = b < 0.0
+  let magnitude = f64.abs(b)
+  let mut base = limbsFromU64(f64.toU64(magnitude))
+  let mut power = f64.toU64(e)
+  let odd = (power & 1) == 1
+  let mut result = limbsFromU64(1)
+  while power > 0 {
+    if (power & 1) == 1 {
+      result = multiplyLimbs(&result, &base)
+    }
+    power = u64.shiftRight(power, 1)
+    if power > 0 {
+      base = multiplyLimbs(&base, &base)
+    }
+  }
+  // `new(big.Float).SetPrec(256).SetInt(ri).Float64()`.
+  roundLimbsToPrecision(&mut result, 256)
+  roundLimbsToPrecision(&mut result, 53)
+  let bits = limbsBitLength(&result)
+  let mut value = 0.0
+  if bits > 1024 {
+    value = inf(1)
+  } else {
+    // At most 53 significant bits remain: read them, then scale by 2^(bits - 53).
+    let mut mantissa: u64 = 0
+    let mut i = bits
+    while i > 0 && bits - i < 53 {
+      i = i - 1
+      mantissa = u64.shiftLeft(mantissa, 1)
+      if limbsBit(&result, i) {
+        mantissa = mantissa | 1
+      }
+    }
+    value = u64.toF64(mantissa) * f64.pow(2.0, usize.toF64(i))
+  }
+  if negative && odd {
+    return 0.0 - value
+  }
+  return value
+}
+
+/// Parses an integer literal (not part of `typescript-go`; kept for `main.silk`) (`42`, `0xff`, `0b1010`, `0o77`, with `_` separators) into `i64`.
 pub fn parseIntegerLiteral(text: string) -> i64 {
   let bytes = String.utf8Bytes(text)
   if bytes.length == 0 {
@@ -56,6 +394,45 @@ pub fn parseIntegerLiteral(text: string) -> i64 {
     return 0 - acc
   }
   return acc
+}
+
+test effect fn int32Conversions() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(toInt32(1.0) == 1, "1")
+  run Testing.expect(toInt32(-1.5) == -1, "-1.5 truncates")
+  run Testing.expect(toInt32(2147483648.0) == -2147483648, "2^31 wraps")
+  run Testing.expect(toInt32(4294967296.0) == 0, "2^32 wraps to 0")
+  run Testing.expect(toInt32(4294967297.0) == 1, "2^32+1 wraps to 1")
+  run Testing.expect(toInt32(-4294967297.0) == -1, "-(2^32+1) wraps to -1")
+  run Testing.expect(toInt32(nan()) == 0, "NaN is 0")
+  run Testing.expect(toInt32(inf(1)) == 0, "Infinity is 0")
+  run Testing.expect(toUint32(-1.0) == 4294967295, "-1 >>> 0")
+  run Testing.expect(signedRightShift(-16.0, 2.0) == -4.0, "-16 >> 2")
+  run Testing.expect(unsignedRightShift(-1.0, 28.0) == 15.0, "-1 >>> 28")
+  run Testing.expect(leftShift(1.0, 33.0) == 2.0, "shift count masks to 5 bits")
+  run Testing.expect(leftShift(1.0, 31.0) == -2147483648.0, "1 << 31")
+  run Testing.expect(bitwiseNOT(5.0) == -6.0, "~5")
+  run Testing.expect(bitwiseOR(5.0, 2.0) == 7.0 && bitwiseAND(6.0, 3.0) == 2.0 && bitwiseXOR(6.0, 3.0) == 5.0, "| & ^")
+}
+
+test effect fn arithmetic() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(isNaN(remainder(1.0, 0.0)), "1 % 0 is NaN")
+  run Testing.expect(isNaN(remainder(inf(1), 2.0)), "Infinity % 2 is NaN")
+  run Testing.expect(remainder(5.0, inf(1)) == 5.0, "5 % Infinity is 5")
+  run Testing.expect(remainder(-7.0, 3.0) == -1.0, "-7 % 3 is -1")
+  run Testing.expect(remainder(5.5, 2.0) == 1.5, "5.5 % 2")
+  run Testing.expect(isNaN(exponentiate(1.0, inf(1))), "1 ** Infinity is NaN")
+  run Testing.expect(isNaN(exponentiate(-1.0, inf(-1))), "-1 ** -Infinity is NaN")
+  run Testing.expect(isNaN(exponentiate(1.0, nan())), "1 ** NaN is NaN")
+  run Testing.expect(exponentiate(2.0, 10.0) == 1024.0, "2 ** 10")
+  run Testing.expect(exponentiate(2.0, 100.0) == 1267650600228229401496703205376.0, "2 ** 100 exactly")
+  run Testing.expect(exponentiate(3.0, 40.0) == 12157665459056928801.0, "3 ** 40 rounds exactly")
+  run Testing.expect(exponentiate(-3.0, 41.0) == -36472996377170786403.0, "-3 ** 41 is negative")
+  run Testing.expect(exponentiate(10.0, 22.0) == 1e22, "10 ** 22")
+  run Testing.expect(exponentiate(10.0, 308.0) == 1e308, "10 ** 308 exactly")
+  run Testing.expect(exponentiate(2.0, 0.5) == f64.sqrt(2.0), "2 ** 0.5 uses pow")
+  run Testing.expect(trunc(-2.5) == -2.0 && floor(-2.5) == -3.0 && abs(-2.5) == 2.5, "trunc floor abs")
 }
 
 test effect fn parseIntLiterals() -> ()
