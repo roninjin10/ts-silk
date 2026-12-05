@@ -2909,8 +2909,12 @@ impl AotCompiler {
       let moduleCtx = run FnCtx.make(TY_I64, patch.lambda)
       let mut captures = List<Capture>.make()
       let slot = run c.liftLambda(sf, patch.lambda, &moduleCtx, -1, &mut captures)
-      let ptr = run c.staticClosure(slot)
-      c.facts.staticWrite64(patch.slotAddr, u32.toU64(ptr))
+      if patch.isRecord {
+        c.facts.staticWrite64(patch.slotAddr, u32.toU64(slot))
+      } else {
+        let ptr = run c.staticClosure(slot)
+        c.facts.staticWrite64(patch.slotAddr, u32.toU64(ptr))
+      }
       pi = pi + 1
     }
     fi = 0

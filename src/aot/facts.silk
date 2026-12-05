@@ -275,10 +275,13 @@ pub struct StaticString {
   pub ptr: u32,
 }
 
-/// A module-level object slot that must hold a closure pointer once the walker lifts the lambda.
+/// A module-level lambda the walker must lift. With `isRecord`, `slotAddr` is the closure record
+/// itself and receives the table slot. Otherwise `slotAddr` is an object field and receives the
+/// address of a new closure record.
 pub struct ClosurePatch {
   pub slotAddr: u32,
   pub lambda: NodeId,
+  pub isRecord: bool,
 }
 
 impl Copy for ClosurePatch {}
@@ -1800,6 +1803,12 @@ impl ProgramFacts {
         if init.isSome() && sf.arena.get(init).kind == KindObjectLiteralExpression {
           shape = self.shapeOfLiteral(sf, init)
           value = ConstVal.int(u32.toI64(run self.staticObject(sf, init)))
+        } else if isLambda(sf, init) {
+          // Module-level closure: a static record whose table slot the walker fills in.
+          let record = run self.staticAlloc(8)
+          run List<ClosurePatch>.append(&mut self.patches, ClosurePatch { slotAddr: record, lambda: init, isRecord: true })
+          value = ConstVal.int(u32.toI64(record))
+          constKnown = isConst
         } else if init.isSome() && isStringLiteralKind(sf, init) {
           value = ConstVal.int(u32.toI64(run self.internString(stringLiteralText(sf, init))))
           constKnown = isConst
@@ -1880,7 +1889,7 @@ impl ProgramFacts {
       } else {
         let value = unwrapParens(sf, prop.b)
         if isLambda(sf, value) {
-          run List<ClosurePatch>.append(&mut self.patches, ClosurePatch { slotAddr: slotAddr, lambda: value })
+          run List<ClosurePatch>.append(&mut self.patches, ClosurePatch { slotAddr: slotAddr, lambda: value, isRecord: false })
         } else if sf.arena.get(value).kind == KindObjectLiteralExpression {
           let nested = run self.staticObject(sf, value)
           self.staticWrite64(slotAddr, u32.toU64(nested))

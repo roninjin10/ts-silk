@@ -348,6 +348,8 @@ const cases = [
   ["rethrowCaught", [4n], 8n, 0, 0n],
   ["scopedViaMap", [6n], 6006n, 0, 6n],
   ["floatField", [3n], 6.5, 0, 0n],
+  // module-level closures
+  ["moduleClosures", [4n], 113n, 0, 0n],
 ];
 for (const [name, args, want, tag, log] of cases) {
   e.reset();

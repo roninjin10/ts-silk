@@ -181,3 +181,12 @@ export function floatField(n: number): f64 {
   const b = { rate: 0.25 };
   return ratio(a) + ratio(b);
 }
+
+// Module-level closures: a static closure record, called with call_indirect.
+const triple = (v) => v * 3;
+const addBase = function (a: number, b: number): number {
+  return a + b + BASE;
+};
+export function moduleClosures(x: number): number {
+  return addBase(triple(x), 1);
+}
