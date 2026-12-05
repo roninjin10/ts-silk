@@ -1,0 +1,126 @@
+# ts-silk AOT examples
+
+`ts-silk aot <file> -o <out.wasm>` compiles Effect.ts and VibeLang-style programs to a standalone
+WebAssembly module with no runtime library and no imports.
+
+```sh
+silk build --release && bun examples/run-examples.mjs
+```
+
+| Example | Covers |
+| --- | --- |
+| `effect-pricing/pricing.ts` | `Effect.gen`, services, `catchAll`, `catchTag`, `provideService`, structs, `acquireRelease` + `scoped`, closures, `f64`, strings, benchmarks B1b, B1c, B2, B3, B4 |
+| `vibelang-fib/fib.vibe` | `error` declarations, `effect function`, `throw`, `try`/`catch`, rethrow, `provideService`, `scoped`, `while`/`break`/`continue`, recursion |
+| `effect-edge-cases/edge.ts` | failing handlers and finalizers, scopes in loops and across recursion, traps, Link soundness regressions |
+
+`run-examples.mjs` asserts every result, the pending error tag, and the finalizer-stack depth. Each
+benchmark checksum must equal a plain-JavaScript reference.
+
+## Pipeline
+
+```
+Scan ──► Link ──► Plan ──► Walk ──► Emit ──► Image
+facts    facts    compiler compiler encoder  compiler
+```
+
+| Stage | Module | Work |
+| --- | --- | --- |
+| Scan | `src/aot/facts.silk` | Function summaries, error tags, service slots, struct layouts, module globals, static data, call edges |
+| Link | `src/aot/facts.silk` | Fixed point over call edges: escaping error tags (`CanFail`), required services (`UsesEnv`), `UsesScope`, `Pure` / `SyncFail` tier |
+| Plan | `src/aot/compiler.silk` | Globals, memory layout, function indices, closure table |
+| Walk | `src/aot/compiler.silk` | AST to Wasm instructions; folding, dead branches, scalar replacement, check elision |
+| Emit | `src/aot/wasm_encoder.silk` | Binary sections: Type, Function, Table, Memory, Global, Export, Element, Code, Data, `name` |
+| Image | `src/aot/compiler.silk` | Tag and service name tables, runtime helpers, ABI exports |
+
+Each call edge carries the error tags and services that escape the caller at that call site.
+`catchAll` and `try`/`catch` clear every tag, `catchTag` clears one, `provideService` clears one
+service, and `scoped` clears scope use. Link uses the result three ways:
+
+- A call to a function that cannot fail gets no `$err_tag` test.
+- A `catchTag` for a tag the callee cannot raise is removed; so is a `provideService` for a service
+  the callee never reads, and a `scoped` around code that registers no finalizer.
+- An exported function that can leave finalizers pending is exported through a root-scope wrapper.
+
+## Runtime ABI v2
+
+Values are `i64` (integers, booleans, pointers) or `f64`. A value is `f64` when it is annotated
+`f64`, comes from a float literal, or is arithmetic on one. Integer `/` truncates and traps on zero.
+
+| Global | Type | Meaning |
+| --- | --- | --- |
+| `$err_tag` | `i32` | `0`, or the tag id `1..N` of the pending typed failure |
+| `$err_val` | `i64` | Failure payload; defined only while `$err_tag != 0` |
+| `$heap_ptr` | `i32` | Bump allocator cursor |
+| `$scope_sp` | `i32` | Top of the finalizer stack |
+| one per service | `i64` | Promoted `Layer.succeed` value (`$AppEnv`) |
+| one per module `let` / `const` | `i64` or `f64` | Module state |
+
+Linear memory:
+
+```
+0        16                 scopeBase                4096 (heap base)
+├────────┼──────────────────┼────────────────────────┼──────────────────────►
+│ null   │ static data      │ finalizer stack        │ bump heap
+│ guard  │ strings, service │ [closure i64][res i64] │ structs, closure records
+│        │ objects, closure │ grows up, 16 B / entry │ grows with memory.grow
+│        │ records, names   │                        │
+```
+
+The heap base is 4096. It moves up in 4096-byte steps only when static data leaves less than 2048
+bytes for the finalizer stack.
+
+| Record | Layout |
+| --- | --- |
+| Struct | 8 bytes per field at `index * 8`; `i64` or `f64` |
+| String | `[u32 byteLength][utf8 bytes]`; equal literals share one record |
+| Closure | `[i64 tableSlot][captured values...]`; called as `(closure, args...) -> i64` with `call_indirect` |
+
+Exports:
+
+| Export | Result |
+| --- | --- |
+| `memory` | Linear memory |
+| `__ts_silk_err_tag()` / `__ts_silk_err_val()` | Pending failure after a call |
+| `__ts_silk_err_tag_count()` / `__ts_silk_err_tag_name(id)` | Tag registry; the name is a string record address |
+| `__ts_silk_service_count()` / `__ts_silk_service_name(slot)` | Service registry |
+| `__ts_silk_scope_depth()` | Pending finalizers; `0` between calls |
+| `__ts_silk_alloc(size)` | Bump allocation, 8-byte aligned |
+| `__ts_silk_heap_base()` / `__ts_silk_heap_ptr()` / `__ts_silk_heap_reset()` | Heap bounds; reset frees every heap object |
+
+A construct the compiler cannot lower becomes an `unreachable` trap, and its message is written to
+the `ts-silk.diagnostics` custom section. `run-examples.mjs` fails when that section is present.
+
+## Lowering
+
+| Source | Wasm |
+| --- | --- |
+| `Effect.gen(function* () { ... })`, `yield*`, `Effect.succeed`, `Effect.sync` | The body, inline |
+| `yield* Service` | `global.get` |
+| `Effect.fail(x)`, `throw x` | Set `$err_val` and `$err_tag`, branch to the nearest handler or return |
+| `Effect.catchTag(eff, "Tag", h)` | `global.get $err_tag; i32.const id; i32.eq; if`; other tags keep propagating |
+| `Effect.catchAll(eff, h)`, `try { } catch (e) { }` | `global.get $err_tag; if` |
+| `Effect.provideService(eff, S, v)` | Save the global, set it, run, restore on both paths |
+| `Effect.acquireRelease(acquire, release)` | Push `[release closure][resource]` on the finalizer stack |
+| `Effect.scoped(eff)` | Mark `$scope_sp`, run, then pop and `call_indirect` each finalizer, newest first, on success and on failure |
+| `{ a: 1, b: 2 }` | Bump allocation + one store per field; locals when the object does not escape |
+| `obj.field` | `i64.load` / `f64.load` at a fixed offset |
+| `(x) => ...` | Lifted function + closure record; captures are copied by value |
+
+Fail sites pick the tag: `new Tag(payload)`, `Tag(payload)` for a declared `error Tag`,
+`{ _tag: "Tag", ... }`, or `"Tag"`. Any other operand uses the `Error` tag with the value as payload.
+
+## Limits
+
+- The Phase 1 parser decides what parses. `for`, classes, template substitutions, postfix `++`,
+  typed arrow parameters, and VibeLang's `try f()`, `catch (e) => match`, and `service` blocks do
+  not parse yet.
+- Effects run eagerly in direct style. An effect stored in a variable has already run.
+- Closures capture by value. An assignment to a captured variable inside a closure is not visible
+  outside it.
+- A struct field is `f64` only when an interface declares it `f64` or a literal initializes it with
+  a float constant.
+- A field access on a value of unknown layout compiles only when every layout that has the field
+  agrees on its offset and type.
+- A failure raised by a finalizer is discarded.
+- The finalizer stack holds at least 128 entries and traps on overflow.
+- The heap is a bump allocator. The host frees it with `__ts_silk_heap_reset()`.

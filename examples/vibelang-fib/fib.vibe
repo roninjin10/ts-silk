@@ -1,25 +1,107 @@
-// VibeLang-style Effect program compiled AOT to WebAssembly by ts-silk
-const MultiplierLayer = Layer.succeed(Scale, 3);
+// VibeLang-style Effect program compiled AOT to WebAssembly by ts-silk.
+// Covers the VibeLang lowering set: error declarations, effect functions, throw, try/catch,
+// provideService, scoped + acquireRelease, while / break / continue, and recursion.
+
+error Negative
+error TooLarge
+
+const MultiplierLayer = Layer.succeed(Scale, 3)
+
+let cleanups = 0
+
+export function getCleanups(): number { return cleanups }
 
 export function fib(n: number): number {
-  let a = 0;
-  let b = 1;
-  let i = 0;
+  let a = 0
+  let b = 1
+  let i = 0
   while (i < n) {
-    const next = a + b;
-    a = b;
-    b = next;
-    i = i + 1;
+    const next = a + b
+    a = b
+    b = next
+    i = i + 1
   }
-  return a;
+  return a
 }
 
 export function scaledFib(n: number): Effect<number, number, Scale> {
   return Effect.gen(function* () {
     if (n < 0) {
-      throw 422;
+      throw 422
     }
-    const k = yield* Scale;
-    return fib(n) * k;
-  });
+    const k = yield* Scale
+    return fib(n) * k
+  })
+}
+
+// `throw Tag(payload)` and `throw new Tag({ ... })` raise typed errors with integer tag ids.
+export effect function checked(n: number): number {
+  if (n < 0) throw Negative(n)
+  if (n > 90) throw new TooLarge({ limit: 90, got: n })
+  return fib(n)
+}
+
+// Recursion: a failure deep in the call tree propagates through every plain call.
+export effect function recFib(n: number): number {
+  if (n < 0) throw Negative(n)
+  if (n < 2) return n
+  return recFib(n - 1) + recFib(n - 2)
+}
+
+export effect function recFibFrom(n: number): number {
+  return recFib(n) + recFib(0 - n)
+}
+
+// try / catch: `e` is the payload, `e._tag` the tag.
+export function safeFib(n: number): number {
+  try {
+    return checked(n)
+  } catch (e) {
+    if (e._tag === "Negative") {
+      return 0 - 1
+    }
+    return 0 - e.got
+  }
+}
+
+// Re-throwing a caught error keeps its tag and payload.
+export function onlyNegative(n: number): number {
+  try {
+    return checked(n)
+  } catch (e) {
+    if (e._tag === "TooLarge") {
+      throw e
+    }
+    return 0
+  }
+}
+
+// provide: override the Scale service for one call, restored afterwards.
+export function withScale(n: number, k: number): number {
+  return provideService(scaledFib(n), Scale, k)
+}
+
+// scoped + acquireRelease: cleanup runs when `checked` returns and when it throws.
+export function scopedFib(n: number): number {
+  return scoped(gen(function* () {
+    const r = yield* acquireRelease(succeed(n), (x) => { cleanups = cleanups + 1 })
+    return checked(r)
+  }))
+}
+
+// while + break + continue: sum of the odd numbers up to `limit`.
+export function sumOdd(limit: number): number {
+  let i = 0
+  let acc = 0
+  while (true) {
+    i = i + 1
+    if (i > limit) {
+      break
+    }
+    if (i % 2 === 0) {
+      continue
+    }
+    acc += i
+  }
+  return acc
 }
