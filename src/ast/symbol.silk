@@ -1,6 +1,7 @@
 //! Port of `typescript-go/internal/ast/symbolflags.go` and `symbol.go` (Phase 1 verbatim Go-style port).
 
 import ast.ast { NodeId }
+import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.num.u32
 import silk.text.string { String }
@@ -33,9 +34,15 @@ pub const SymbolFlagsAlias: SymbolFlags = 0x0020_0000
 pub const SymbolFlagsPrototype: SymbolFlags = 0x0040_0000
 pub const SymbolFlagsExportStar: SymbolFlags = 0x0080_0000
 pub const SymbolFlagsOptional: SymbolFlags = 0x0100_0000
-pub const SymbolFlagsService: SymbolFlags = 0x1000_0000
-pub const SymbolFlagsErrorDecl: SymbolFlags = 0x2000_0000
+pub const SymbolFlagsTransient: SymbolFlags = 0x0200_0000
+pub const SymbolFlagsAssignment: SymbolFlags = 0x0400_0000
+pub const SymbolFlagsModuleExports: SymbolFlags = 0x0800_0000
+pub const SymbolFlagsConstEnumOnlyModule: SymbolFlags = 0x1000_0000
+pub const SymbolFlagsReplaceableByMethod: SymbolFlags = 0x2000_0000
+pub const SymbolFlagsGlobalLookup: SymbolFlags = 0x4000_0000
+pub const SymbolFlagsAll: SymbolFlags = 0x3FFF_FFFF
 
+pub const SymbolFlagsEnum: SymbolFlags = SymbolFlagsRegularEnum | SymbolFlagsConstEnum
 pub const SymbolFlagsVariable: SymbolFlags =
   SymbolFlagsFunctionScopedVariable | SymbolFlagsBlockScopedVariable
 pub const SymbolFlagsValue: SymbolFlags =
@@ -45,25 +52,102 @@ pub const SymbolFlagsValue: SymbolFlags =
     | SymbolFlagsObjectLiteral
     | SymbolFlagsFunction
     | SymbolFlagsClass
-    | SymbolFlagsRegularEnum
+    | SymbolFlagsEnum
     | SymbolFlagsValueModule
     | SymbolFlagsMethod
     | SymbolFlagsGetAccessor
     | SymbolFlagsSetAccessor
-    | SymbolFlagsService
-    | SymbolFlagsErrorDecl
 pub const SymbolFlagsType: SymbolFlags =
   SymbolFlagsClass
     | SymbolFlagsInterface
-    | SymbolFlagsRegularEnum
-    | SymbolFlagsConstEnum
+    | SymbolFlagsEnum
+    | SymbolFlagsEnumMember
     | SymbolFlagsTypeLiteral
     | SymbolFlagsTypeParameter
     | SymbolFlagsTypeAlias
-    | SymbolFlagsService
-    | SymbolFlagsErrorDecl
+pub const SymbolFlagsNamespace: SymbolFlags =
+  SymbolFlagsValueModule | SymbolFlagsNamespaceModule | SymbolFlagsEnum
+pub const SymbolFlagsModule: SymbolFlags = SymbolFlagsValueModule | SymbolFlagsNamespaceModule
+pub const SymbolFlagsAccessor: SymbolFlags = SymbolFlagsGetAccessor | SymbolFlagsSetAccessor
+
+// Variables can be redeclared, but can not redeclare a block-scoped declaration with the
+// same name, or any other value that is not a variable, e.g. ValueModule or Class.
+pub const SymbolFlagsFunctionScopedVariableExcludes: SymbolFlags =
+  SymbolFlagsValue & ~SymbolFlagsFunctionScopedVariable
+// Block-scoped declarations are not allowed to be re-declared; they can not merge with
+// anything in the value space.
+pub const SymbolFlagsBlockScopedVariableExcludes: SymbolFlags = SymbolFlagsValue
+pub const SymbolFlagsParameterExcludes: SymbolFlags = SymbolFlagsValue
+pub const SymbolFlagsPropertyExcludes: SymbolFlags =
+  SymbolFlagsValue & ~(SymbolFlagsProperty | SymbolFlagsAccessor)
+pub const SymbolFlagsEnumMemberExcludes: SymbolFlags = SymbolFlagsValue | SymbolFlagsType
+pub const SymbolFlagsFunctionExcludes: SymbolFlags =
+  SymbolFlagsValue & ~(SymbolFlagsFunction | SymbolFlagsValueModule | SymbolFlagsClass)
+// Class-interface mergeability is done in the checker.
+pub const SymbolFlagsClassExcludes: SymbolFlags =
+  (SymbolFlagsValue | SymbolFlagsType)
+    & ~(SymbolFlagsValueModule | SymbolFlagsInterface | SymbolFlagsFunction)
+pub const SymbolFlagsInterfaceExcludes: SymbolFlags =
+  SymbolFlagsType & ~(SymbolFlagsInterface | SymbolFlagsClass)
+// Regular enums merge only with regular enums and modules.
+pub const SymbolFlagsRegularEnumExcludes: SymbolFlags =
+  (SymbolFlagsValue | SymbolFlagsType) & ~(SymbolFlagsRegularEnum | SymbolFlagsValueModule)
+// Const enums merge only with const enums.
+pub const SymbolFlagsConstEnumExcludes: SymbolFlags =
+  (SymbolFlagsValue | SymbolFlagsType) & ~SymbolFlagsConstEnum
+pub const SymbolFlagsValueModuleExcludes: SymbolFlags =
+  SymbolFlagsValue
+    & ~(SymbolFlagsFunction | SymbolFlagsClass | SymbolFlagsRegularEnum | SymbolFlagsValueModule)
+pub const SymbolFlagsNamespaceModuleExcludes: SymbolFlags = SymbolFlagsNone
+pub const SymbolFlagsMethodExcludes: SymbolFlags = SymbolFlagsValue & ~SymbolFlagsMethod
+pub const SymbolFlagsGetAccessorExcludes: SymbolFlags =
+  SymbolFlagsValue & ~(SymbolFlagsSetAccessor | SymbolFlagsProperty)
+pub const SymbolFlagsSetAccessorExcludes: SymbolFlags =
+  SymbolFlagsValue & ~(SymbolFlagsGetAccessor | SymbolFlagsProperty)
+pub const SymbolFlagsAccessorExcludes: SymbolFlags = SymbolFlagsValue & ~SymbolFlagsProperty
+pub const SymbolFlagsTypeParameterExcludes: SymbolFlags =
+  SymbolFlagsType & ~SymbolFlagsTypeParameter
+pub const SymbolFlagsTypeAliasExcludes: SymbolFlags = SymbolFlagsType
+pub const SymbolFlagsAliasExcludes: SymbolFlags = SymbolFlagsAlias
+pub const SymbolFlagsModuleMember: SymbolFlags =
+  SymbolFlagsVariable
+    | SymbolFlagsFunction
+    | SymbolFlagsClass
+    | SymbolFlagsInterface
+    | SymbolFlagsEnum
+    | SymbolFlagsModule
+    | SymbolFlagsTypeAlias
+    | SymbolFlagsAlias
+pub const SymbolFlagsExportHasLocal: SymbolFlags =
+  SymbolFlagsFunction | SymbolFlagsClass | SymbolFlagsEnum | SymbolFlagsValueModule
+pub const SymbolFlagsBlockScoped: SymbolFlags =
+  SymbolFlagsBlockScopedVariable | SymbolFlagsClass | SymbolFlagsEnum
+pub const SymbolFlagsPropertyOrAccessor: SymbolFlags = SymbolFlagsProperty | SymbolFlagsAccessor
+pub const SymbolFlagsClassMember: SymbolFlags =
+  SymbolFlagsMethod | SymbolFlagsAccessor | SymbolFlagsProperty
 
 pub const NO_SYMBOL: u32 = u32.MAX
+/// Sentinel for "no scope" (mirrors `binder.NO_SCOPE`).
+pub const NO_SCOPE_ID: u32 = u32.MAX
+/// Sentinel for a symbol without an exports/members table (nil `SymbolTable` in Go).
+pub const NO_TABLE: u32 = u32.MAX
+
+// Internal symbol names. Go prefixes these with the invalid UTF-8 byte `\xFE`; Silk string
+// literals must be valid UTF-8, so Phase 1 uses the classic TypeScript `__` prefix.
+pub const InternalSymbolNameCall: string<'static> = "__call"
+pub const InternalSymbolNameConstructor: string<'static> = "__constructor"
+pub const InternalSymbolNameNew: string<'static> = "__new"
+pub const InternalSymbolNameIndex: string<'static> = "__index"
+pub const InternalSymbolNameExportStar: string<'static> = "__export"
+pub const InternalSymbolNameGlobal: string<'static> = "__global"
+pub const InternalSymbolNameMissing: string<'static> = "__missing"
+pub const InternalSymbolNameType: string<'static> = "__type"
+pub const InternalSymbolNameObject: string<'static> = "__object"
+pub const InternalSymbolNameClass: string<'static> = "__class"
+pub const InternalSymbolNameFunction: string<'static> = "__function"
+pub const InternalSymbolNameComputed: string<'static> = "__computed"
+pub const InternalSymbolNameExportEquals: string<'static> = "export="
+pub const InternalSymbolNameDefault: string<'static> = "default"
 
 pub struct SymbolId {
   pub index: u32,
@@ -79,6 +163,14 @@ impl SymbolId {
   pub fn isSome(self: Self) -> bool {
     return self.index != NO_SYMBOL
   }
+
+  pub fn isNone(self: Self) -> bool {
+    return self.index == NO_SYMBOL
+  }
+
+  pub fn equals(self: Self, other: SymbolId) -> bool {
+    return self.index == other.index
+  }
 }
 
 pub struct Symbol {
@@ -86,6 +178,18 @@ pub struct Symbol {
   pub flags: SymbolFlags,
   pub name: String,
   pub valueDeclaration: NodeId,
+  /// Scope whose locals table holds this symbol, or `NO_SCOPE_ID` when the symbol lives in an
+  /// exports/members table or in no table (anonymous and conflicting declarations).
   pub scopeId: u32,
   pub isExported: bool,
+  /// `Symbol.Declarations`.
+  pub declarations: List<NodeId>,
+  /// `Symbol.Parent`.
+  pub parent: SymbolId,
+  /// `Symbol.ExportSymbol`: the export-table twin of an exported local.
+  pub exportSymbol: SymbolId,
+  /// `Symbol.Exports` table id, or `NO_TABLE`.
+  pub exports: u32,
+  /// `Symbol.Members` table id, or `NO_TABLE`.
+  pub members: u32,
 }

@@ -1,36 +1,306 @@
 //! Port of `typescript-go/internal/binder/binder.go` (Phase 1 verbatim Go-style binder).
+//!
+//! The binder walks a parsed `SourceFile`, creates `Symbol`s in locals / exports / members
+//! symbol tables, merges compatible declarations, reports conflicting ones, and builds the
+//! control-flow graph (`FlowNode`s) the checker uses for narrowing and reachability.
+//!
+//! Phase 1 differences from Go, forced by the `NodeArena` representation:
+//!
+//! - `SourceFile` is immutable while binding, so per-node binder outputs (`node.Symbol`,
+//!   `node.LocalSymbol`, `FlowNode`, `EndFlowNode`, `ReturnFlowNode`, `FallthroughFlowNode`,
+//!   binder-set `NodeFlags`) live in dense side tables on `BoundFile`, indexed by `NodeId`.
+//! - Parent pointers are computed by a pre-pass (`computeParents`).
+//! - Locals tables are `Scope`s; a symbol's `scopeId` names the locals table that owns it.
+//!   Exports and members tables are numbered tables stored in `BoundFile.tableEntries`.
+//! - Strict-mode, JSDoc, JSX, and CommonJS/expando binding are not ported yet.
+//!
+//! Node slot layout contract (what the parser must produce for each kind):
+//!
+//! | Kind | a | b | c | list | list2 |
+//! | --- | --- | --- | --- | --- | --- |
+//! | SourceFile, Block, ModuleBlock | | | | statements | |
+//! | VariableStatement | declarationList | | | | |
+//! | VariableDeclarationList (flags Let/Const/Using) | | | | declarations | |
+//! | VariableDeclaration, Parameter, PropertyDeclaration | name | type | initializer | | |
+//! | BindingElement | name | propertyName | initializer | | |
+//! | Object/ArrayBindingPattern | | | | elements | |
+//! | FunctionDeclaration/Expression, Method, Constructor, Get/SetAccessor, ArrowFunction | name | returnType | body | parameters | typeParameters |
+//! | IfStatement | expression | thenStatement | elseStatement | | |
+//! | WhileStatement | expression | statement | | | |
+//! | DoStatement | statement | expression | | | |
+//! | ForStatement | initializer | condition | incrementor | [statement] | |
+//! | ForIn/ForOfStatement | initializer | expression | statement | | |
+//! | Return/Throw/ExpressionStatement | expression | | | | |
+//! | Break/ContinueStatement | label | | | | |
+//! | LabeledStatement | label | statement | | | |
+//! | TryStatement | tryBlock | catchClause | finallyBlock | | |
+//! | CatchClause | variableDeclaration | block | | | |
+//! | SwitchStatement | expression | caseBlock | | | |
+//! | CaseBlock | | | | clauses | |
+//! | CaseClause / DefaultClause | expression / - | | | statements | |
+//! | BinaryExpression (operatorKind) | left | right | | | |
+//! | Prefix/PostfixUnaryExpression (operatorKind) | operand | | | | |
+//! | ConditionalExpression | condition | whenTrue | whenFalse | | |
+//! | CallExpression | expression | | | arguments | typeArguments |
+//! | PropertyAccess/ElementAccessExpression | expression | name / argument | | | |
+//! | Class/Interface/Enum Declaration | name | | | members | heritage |
+//! | EnumMember, PropertyAssignment, PropertySignature | name | initializer/type | | | |
+//! | ModuleDeclaration | name | body (ModuleBlock or nested ModuleDeclaration) | | | |
+//! | ImportDeclaration | moduleSpecifier | importClause | | | |
+//! | ImportClause | name | namedBindings | | | |
+//! | NamespaceImport, NamespaceExport | name | | | | |
+//! | NamedImports, NamedExports | | | | elements | |
+//! | Import/ExportSpecifier | propertyName | name | | | |
+//! | ExportDeclaration | moduleSpecifier | exportClause | | | |
+//! | ExportAssignment (operatorKind EqualsToken for `export =`) | expression | | | | |
+//! | ImportEqualsDeclaration | name | moduleReference | | | |
+//!
+//! The bootstrap parser emits `ArrowFunction.a` as a bare parameter expression
+//! (`x` or `a, b`); the binder declares those identifiers as parameters.
 
 import ast.ast { Node, NodeId, NodeList, SourceFile }
+import ast.flow {
+  FlowArena,
+  FlowFlags,
+  FlowFlagsArrayMutation,
+  FlowFlagsAssignment,
+  FlowFlagsBranchLabel,
+  FlowFlagsCall,
+  FlowFlagsFalseCondition,
+  FlowFlagsLoopLabel,
+  FlowFlagsReduceLabel,
+  FlowFlagsReferenced,
+  FlowFlagsShared,
+  FlowFlagsStart,
+  FlowFlagsSwitchClause,
+  FlowFlagsTrueCondition,
+  FlowFlagsUnreachable,
+  FlowId,
+  FlowListId,
+}
 import ast.kind {
+  Kind,
+  KindAmpersandAmpersandEqualsToken,
+  KindAmpersandAmpersandToken,
+  KindAmpersandEqualsToken,
+  KindArrayBindingPattern,
+  KindArrayLiteralExpression,
+  KindArrowFunction,
+  KindAsteriskAsteriskEqualsToken,
+  KindAsteriskEqualsToken,
+  KindAsteriskToken,
+  KindBarBarEqualsToken,
+  KindBarBarToken,
+  KindBarEqualsToken,
+  KindBigIntLiteral,
+  KindBinaryExpression,
+  KindBindingElement,
   KindBlock,
+  KindBreakStatement,
+  KindCallExpression,
+  KindCallSignature,
+  KindCaretEqualsToken,
+  KindCaseBlock,
+  KindCaseClause,
+  KindCatchClause,
   KindClassDeclaration,
+  KindClassExpression,
+  KindClassStaticBlockDeclaration,
+  KindCommaToken,
+  KindConditionalExpression,
+  KindConstructSignature,
+  KindConstructor,
+  KindConstructorType,
+  KindContinueStatement,
+  KindDefaultClause,
+  KindDeleteExpression,
+  KindDoStatement,
+  KindElementAccessExpression,
   KindEnumDeclaration,
+  KindEnumMember,
+  KindEqualsEqualsEqualsToken,
+  KindEqualsEqualsToken,
+  KindEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindExclamationToken,
+  KindExportAssignment,
+  KindExportDeclaration,
+  KindExportSpecifier,
+  KindExpressionStatement,
+  KindFalseKeyword,
+  KindFirstStatement,
+  KindForInStatement,
+  KindForOfStatement,
   KindForStatement,
   KindFunctionDeclaration,
   KindFunctionExpression,
-  KindArrowFunction,
+  KindFunctionType,
+  KindGetAccessor,
+  KindGreaterThanGreaterThanEqualsToken,
+  KindGreaterThanGreaterThanGreaterThanEqualsToken,
+  KindIdentifier,
   KindIfStatement,
+  KindImportClause,
+  KindImportDeclaration,
+  KindImportEqualsDeclaration,
+  KindImportSpecifier,
+  KindInKeyword,
+  KindIndexSignature,
+  KindInstanceOfKeyword,
   KindInterfaceDeclaration,
+  KindLabeledStatement,
+  KindLastStatement,
+  KindLastToken,
+  KindLessThanLessThanEqualsToken,
+  KindMappedType,
+  KindMetaProperty,
+  KindMethodDeclaration,
+  KindMethodSignature,
+  KindMinusEqualsToken,
+  KindMinusMinusToken,
+  KindModuleBlock,
+  KindModuleDeclaration,
+  KindNamedImports,
+  KindNamespaceExport,
+  KindNamespaceImport,
+  KindNewExpression,
+  KindNoSubstitutionTemplateLiteral,
+  KindNonNullExpression,
+  KindNullKeyword,
+  KindNumericLiteral,
+  KindObjectBindingPattern,
+  KindObjectLiteralExpression,
+  KindParameter,
+  KindParenthesizedExpression,
+  KindPercentEqualsToken,
+  KindPlusEqualsToken,
+  KindPlusPlusToken,
+  KindPostfixUnaryExpression,
+  KindPrefixUnaryExpression,
+  KindPrivateIdentifier,
+  KindPropertyAccessExpression,
+  KindPropertyAssignment,
+  KindPropertyDeclaration,
+  KindPropertySignature,
+  KindQuestionQuestionEqualsToken,
+  KindQuestionQuestionToken,
+  KindReturnStatement,
+  KindSetAccessor,
+  KindShorthandPropertyAssignment,
+  KindSlashEqualsToken,
   KindSourceFile,
+  KindSpreadAssignment,
+  KindSpreadElement,
+  KindStringLiteral,
+  KindSuperKeyword,
+  KindSwitchStatement,
+  KindThisKeyword,
+  KindThrowStatement,
+  KindTrueKeyword,
   KindTryStatement,
   KindTypeAliasDeclaration,
+  KindTypeLiteral,
+  KindTypeOfExpression,
+  KindUnknown,
+  KindVariableDeclaration,
+  KindVariableDeclarationList,
   KindVariableStatement,
   KindWhileStatement,
 }
-import ast.modifierflags { ModifierFlagsExport }
-import ast.nodeflags { NodeFlagsBlockScoped }
+import ast.modifierflags {
+  ModifierFlags,
+  ModifierFlagsNone,
+  ModifierFlagsAsync,
+  ModifierFlagsConst,
+  ModifierFlagsDefault,
+  ModifierFlagsExport,
+  ModifierFlagsParameterPropertyModifier,
+  ModifierFlagsStatic,
+}
+import ast.nodeflags {
+  NodeFlags,
+  NodeFlagsAmbient,
+  NodeFlagsBlockScoped,
+  NodeFlagsContainsThis,
+  NodeFlagsExportContext,
+  NodeFlagsHasExplicitReturn,
+  NodeFlagsConst,
+  NodeFlagsHasImplicitReturn,
+  NodeFlagsLet,
+  NodeFlagsNone,
+  NodeFlagsOptionalChain,
+  NodeFlagsUnreachable,
+}
 import ast.symbol {
+  InternalSymbolNameClass,
+  InternalSymbolNameConstructor,
+  InternalSymbolNameCall,
+  InternalSymbolNameDefault,
+  InternalSymbolNameExportEquals,
+  InternalSymbolNameExportStar,
+  InternalSymbolNameFunction,
+  InternalSymbolNameIndex,
+  InternalSymbolNameMissing,
+  InternalSymbolNameNew,
+  InternalSymbolNameObject,
+  InternalSymbolNameType,
+  NO_SCOPE_ID,
+  NO_TABLE,
   Symbol,
   SymbolFlags,
+  SymbolFlagsAccessor,
+  SymbolFlagsAlias,
+  SymbolFlagsAliasExcludes,
+  SymbolFlagsAll,
+  SymbolFlagsAssignment,
   SymbolFlagsBlockScopedVariable,
+  SymbolFlagsBlockScopedVariableExcludes,
   SymbolFlagsClass,
+  SymbolFlagsClassExcludes,
+  SymbolFlagsClassMember,
+  SymbolFlagsConstEnum,
+  SymbolFlagsConstEnumExcludes,
+  SymbolFlagsConstEnumOnlyModule,
+  SymbolFlagsConstructor,
+  SymbolFlagsEnum,
+  SymbolFlagsEnumMember,
+  SymbolFlagsEnumMemberExcludes,
+  SymbolFlagsExportStar,
+  SymbolFlagsExportValue,
   SymbolFlagsFunction,
+  SymbolFlagsFunctionExcludes,
   SymbolFlagsFunctionScopedVariable,
+  SymbolFlagsFunctionScopedVariableExcludes,
+  SymbolFlagsGetAccessor,
+  SymbolFlagsGetAccessorExcludes,
   SymbolFlagsInterface,
+  SymbolFlagsInterfaceExcludes,
+  SymbolFlagsMethod,
+  SymbolFlagsMethodExcludes,
+  SymbolFlagsNamespaceModule,
+  SymbolFlagsNamespaceModuleExcludes,
+  SymbolFlagsNone,
+  SymbolFlagsObjectLiteral,
+  SymbolFlagsParameterExcludes,
+  SymbolFlagsProperty,
+  SymbolFlagsPropertyExcludes,
+  SymbolFlagsPrototype,
   SymbolFlagsRegularEnum,
+  SymbolFlagsRegularEnumExcludes,
+  SymbolFlagsSetAccessor,
+  SymbolFlagsSetAccessorExcludes,
+  SymbolFlagsSignature,
   SymbolFlagsTypeAlias,
+  SymbolFlagsTypeAliasExcludes,
+  SymbolFlagsTypeLiteral,
+  SymbolFlagsValue,
+  SymbolFlagsValueModule,
+  SymbolFlagsValueModuleExcludes,
+  SymbolFlagsVariable,
   SymbolId,
 }
+import binder.astbuilder { AstBuilder }
 import core.core { Diagnostic, DiagnosticCategoryError }
 import parser.parser { Parser }
 import silk.collections.list { List }
@@ -44,7 +314,42 @@ import silk.text.string { String }
 
 pub const NO_SCOPE: u32 = u32.MAX
 
-/// Lexical scope holding parent pointer and owning AST container node.
+// ---- ContainerFlags ----
+
+pub type ContainerFlags = u32
+
+pub const ContainerFlagsNone: ContainerFlags = 0
+/// The node is a container (classes, object literals, type literals, interfaces, ...).
+pub const ContainerFlagsIsContainer: ContainerFlags = 0x0001
+/// The node is a block-scoped container (blocks not parented by functions, catch, for, case block).
+pub const ContainerFlagsIsBlockScopedContainer: ContainerFlags = 0x0002
+/// The node starts a fresh control-flow graph.
+pub const ContainerFlagsIsControlFlowContainer: ContainerFlags = 0x0004
+pub const ContainerFlagsIsFunctionLike: ContainerFlags = 0x0008
+pub const ContainerFlagsIsFunctionExpression: ContainerFlags = 0x0010
+pub const ContainerFlagsHasLocals: ContainerFlags = 0x0020
+pub const ContainerFlagsIsInterface: ContainerFlags = 0x0040
+pub const ContainerFlagsIsObjectLiteralOrClassExpressionMethodOrAccessor: ContainerFlags = 0x0080
+pub const ContainerFlagsIsThisContainer: ContainerFlags = 0x0100
+pub const ContainerFlagsPropagatesThisKeyword: ContainerFlags = 0x0200
+
+// ---- ModuleInstanceState ----
+
+pub type ModuleInstanceState = u32
+
+pub const ModuleInstanceStateUnknown: ModuleInstanceState = 0
+pub const ModuleInstanceStateNonInstantiated: ModuleInstanceState = 1
+pub const ModuleInstanceStateInstantiated: ModuleInstanceState = 2
+pub const ModuleInstanceStateConstEnumOnly: ModuleInstanceState = 3
+
+// ---- Diagnostics reported by the binder ----
+
+pub const DiagCannotRedeclareBlockScopedVariable: u32 = 2451
+pub const DiagDuplicateIdentifier: u32 = 2300
+pub const DiagEnumDeclarationsCanOnlyMerge: u32 = 2567
+pub const DiagModuleCannotHaveMultipleDefaultExports: u32 = 2528
+
+/// Lexical scope: one locals symbol table, its parent scope, and the AST container that owns it.
 pub struct Scope {
   pub id: u32,
   pub parent: u32,
@@ -53,33 +358,70 @@ pub struct Scope {
 
 impl Copy for Scope {}
 
-/// Result of binding a `SourceFile`: symbols, lexical scopes, and binding diagnostics.
+/// One entry of an exports or members symbol table.
+pub struct SymbolTableEntry {
+  pub table: u32,
+  pub symbol: SymbolId,
+}
+
+impl Copy for SymbolTableEntry {}
+
+/// Addresses a symbol table: a scope's locals (`isLocals`) or a numbered exports/members table.
+pub struct TableRef {
+  pub isLocals: bool,
+  pub id: u32,
+}
+
+impl Copy for TableRef {}
+
+/// `binder.ActiveLabel`; the label name is read from `labelNode`.
+pub struct ActiveLabel {
+  pub labelNode: NodeId,
+  pub breakTarget: FlowId,
+  pub continueTarget: FlowId,
+  pub referenced: bool,
+}
+
+impl Copy for ActiveLabel {}
+
+/// Result of binding a `SourceFile`: symbols, symbol tables, scopes, the control-flow graph,
+/// per-node binder data, and binding diagnostics.
 pub struct BoundFile {
   pub symbols: List<Symbol>,
   pub scopes: List<Scope>,
   pub diagnostics: List<Diagnostic>,
+  pub tableEntries: List<SymbolTableEntry>,
+  pub flow: FlowArena,
+  pub unreachableFlow: FlowId,
+  pub parents: List<NodeId>,
+  pub nodeScopes: List<u32>,
+  pub nodeSymbols: List<SymbolId>,
+  pub nodeLocalSymbols: List<SymbolId>,
+  pub nodeFlowNodes: List<FlowId>,
+  pub nodeEndFlowNodes: List<FlowId>,
+  pub nodeReturnFlowNodes: List<FlowId>,
+  pub nodeFallthroughFlowNodes: List<FlowId>,
+  pub nodeFlags: List<NodeFlags>,
+  pub fileSymbol: SymbolId,
+  pub isExternalModule: bool,
 }
 
 impl BoundFile {
   /// Looks up a symbol by name starting from `scopeId` and walking parent scopes.
   pub fn resolveInScope(self: &Self, scopeId: u32, name: string) -> SymbolId {
     let mut cur = scopeId
-    let syms = List<Symbol>.asSlice(&self.symbols)
     let scopes = List<Scope>.asSlice(&self.scopes)
-    while cur != NO_SCOPE {
-      let mut i: usize = 0
-      while i < syms.length {
-        if syms[i].scopeId == cur && String.view(&syms[i].name) == name {
-          return syms[i].id
-        }
-        i = i + 1
+    while cur != NO_SCOPE && u32.toUsize(cur) < scopes.length {
+      let found = self.lookupLocal(cur, name)
+      if found.isSome() {
+        return found
       }
       cur = scopes[u32.toUsize(cur)].parent
     }
     return SymbolId.none()
   }
 
-  /// Looks up a symbol directly in `scopeId` without walking parents.
+  /// Looks up a symbol directly in the locals table of `scopeId` without walking parents.
   pub fn lookupLocal(self: &Self, scopeId: u32, name: string) -> SymbolId {
     let syms = List<Symbol>.asSlice(&self.symbols)
     let mut i: usize = 0
@@ -92,30 +434,686 @@ impl BoundFile {
     return SymbolId.none()
   }
 
-  /// Finds the scope created for a given container AST node.
+  /// Finds the locals scope of a container node. A function body block maps to its function's
+  /// scope. Returns 0 (the file scope) when the node has no scope.
   pub fn scopeForNode(self: &Self, container: NodeId) -> u32 {
-    let scopes = List<Scope>.asSlice(&self.scopes)
-    let mut i: usize = 0
-    while i < scopes.length {
-      if scopes[i].container.index == container.index {
-        return scopes[i].id
+    if container.isSome() && u32.toUsize(container.index) < List<u32>.length(&self.nodeScopes) {
+      let s = List<u32>.get(&self.nodeScopes, u32.toUsize(container.index))
+      if s != NO_SCOPE {
+        return s
       }
-      i = i + 1
     }
     return 0
+  }
+
+  /// Like `scopeForNode` but returns `NO_SCOPE` when the node owns no locals table.
+  pub fn localsScopeOf(self: &Self, container: NodeId) -> u32 {
+    if container.isSome() && u32.toUsize(container.index) < List<u32>.length(&self.nodeScopes) {
+      return List<u32>.get(&self.nodeScopes, u32.toUsize(container.index))
+    }
+    return NO_SCOPE
   }
 
   pub fn symbolCount(self: &Self) -> usize {
     return List<Symbol>.length(&self.symbols)
   }
+
+  pub fn symbol(self: &Self, id: SymbolId) -> &Symbol {
+    return &List<Symbol>.asSlice(&self.symbols)[u32.toUsize(id.index)]
+  }
+
+  pub fn symbolFlags(self: &Self, id: SymbolId) -> SymbolFlags {
+    if id.isNone() {
+      return SymbolFlagsNone
+    }
+    return self.symbol(id).flags
+  }
+
+  pub fn declarationCount(self: &Self, id: SymbolId) -> usize {
+    if id.isNone() {
+      return 0
+    }
+    return List<NodeId>.length(&self.symbol(id).declarations)
+  }
+
+  /// Looks up `name` in a numbered exports/members table.
+  pub fn lookupTable(self: &Self, table: u32, name: string) -> SymbolId {
+    if table == NO_TABLE {
+      return SymbolId.none()
+    }
+    let entries = List<SymbolTableEntry>.asSlice(&self.tableEntries)
+    let mut i: usize = 0
+    while i < entries.length {
+      if entries[i].table == table && String.view(&self.symbol(entries[i].symbol).name) == name {
+        return entries[i].symbol
+      }
+      i = i + 1
+    }
+    return SymbolId.none()
+  }
+
+  /// `ast.GetExports(symbol)[name]`.
+  pub fn getExport(self: &Self, sym: SymbolId, name: string) -> SymbolId {
+    if sym.isNone() {
+      return SymbolId.none()
+    }
+    return self.lookupTable(self.symbol(sym).exports, name)
+  }
+
+  /// `ast.GetMembers(symbol)[name]`.
+  pub fn getMember(self: &Self, sym: SymbolId, name: string) -> SymbolId {
+    if sym.isNone() {
+      return SymbolId.none()
+    }
+    return self.lookupTable(self.symbol(sym).members, name)
+  }
+
+  /// Number of entries in a symbol's exports table.
+  pub fn exportCount(self: &Self, sym: SymbolId) -> usize {
+    if sym.isNone() {
+      return 0
+    }
+    return self.tableSize(self.symbol(sym).exports)
+  }
+
+  /// Number of entries in a symbol's members table.
+  pub fn memberCount(self: &Self, sym: SymbolId) -> usize {
+    if sym.isNone() {
+      return 0
+    }
+    return self.tableSize(self.symbol(sym).members)
+  }
+
+  fn tableSize(self: &Self, table: u32) -> usize {
+    if table == NO_TABLE {
+      return 0
+    }
+    let entries = List<SymbolTableEntry>.asSlice(&self.tableEntries)
+    let mut n: usize = 0
+    let mut i: usize = 0
+    while i < entries.length {
+      if entries[i].table == table {
+        n = n + 1
+      }
+      i = i + 1
+    }
+    return n
+  }
+
+  /// `node.Symbol()`.
+  pub fn getSymbolOfNode(self: &Self, node: NodeId) -> SymbolId {
+    return self.denseSymbol(&self.nodeSymbols, node)
+  }
+
+  /// `node.LocalSymbol()` (set for exported module members).
+  pub fn getLocalSymbolOfNode(self: &Self, node: NodeId) -> SymbolId {
+    return self.denseSymbol(&self.nodeLocalSymbols, node)
+  }
+
+  fn denseSymbol(self: &Self, table: &List<SymbolId>, node: NodeId) -> SymbolId {
+    if node.isNone() || u32.toUsize(node.index) >= List<SymbolId>.length(table) {
+      return SymbolId.none()
+    }
+    return List<SymbolId>.get(table, u32.toUsize(node.index))
+  }
+
+  fn denseFlow(self: &Self, table: &List<FlowId>, node: NodeId) -> FlowId {
+    if node.isNone() || u32.toUsize(node.index) >= List<FlowId>.length(table) {
+      return FlowId.none()
+    }
+    return List<FlowId>.get(table, u32.toUsize(node.index))
+  }
+
+  /// `FlowNodeData.FlowNode` of a statement, identifier, or flow-carrying expression.
+  pub fn getFlowNodeOfNode(self: &Self, node: NodeId) -> FlowId {
+    return self.denseFlow(&self.nodeFlowNodes, node)
+  }
+
+  /// `BodyData.EndFlowNode` of a function-like node.
+  pub fn getEndFlowNode(self: &Self, node: NodeId) -> FlowId {
+    return self.denseFlow(&self.nodeEndFlowNodes, node)
+  }
+
+  /// `ReturnFlowNode` of a constructor, class static block, or IIFE.
+  pub fn getReturnFlowNode(self: &Self, node: NodeId) -> FlowId {
+    return self.denseFlow(&self.nodeReturnFlowNodes, node)
+  }
+
+  /// `CaseOrDefaultClause.FallthroughFlowNode`.
+  pub fn getFallthroughFlowNode(self: &Self, node: NodeId) -> FlowId {
+    return self.denseFlow(&self.nodeFallthroughFlowNodes, node)
+  }
+
+  /// Binder-computed node flags (HasImplicitReturn, HasExplicitReturn, Unreachable, ContainsThis, ExportContext).
+  pub fn getNodeFlags(self: &Self, node: NodeId) -> NodeFlags {
+    if node.isNone() || u32.toUsize(node.index) >= List<NodeFlags>.length(&self.nodeFlags) {
+      return NodeFlagsNone
+    }
+    return List<NodeFlags>.get(&self.nodeFlags, u32.toUsize(node.index))
+  }
+
+  pub fn isUnreachable(self: &Self, node: NodeId) -> bool {
+    return (self.getNodeFlags(node) & NodeFlagsUnreachable) != 0
+  }
+
+  pub fn hasImplicitReturn(self: &Self, node: NodeId) -> bool {
+    return (self.getNodeFlags(node) & NodeFlagsHasImplicitReturn) != 0
+  }
+
+  pub fn hasExplicitReturn(self: &Self, node: NodeId) -> bool {
+    return (self.getNodeFlags(node) & NodeFlagsHasExplicitReturn) != 0
+  }
+
+  pub fn getParent(self: &Self, node: NodeId) -> NodeId {
+    if node.isNone() || u32.toUsize(node.index) >= List<NodeId>.length(&self.parents) {
+      return NodeId.none()
+    }
+    return List<NodeId>.get(&self.parents, u32.toUsize(node.index))
+  }
 }
 
-/// Phase 1 Go-style Binder walking a `SourceFile` to populate scopes and symbols.
+// ---- Free AST helpers (Go `ast` package utilities used by the binder) ----
+
+fn kindOf<'src>(sf: &SourceFile<'src>, id: NodeId) -> Kind {
+  if id.isNone() {
+    return KindUnknown
+  }
+  return sf.arena.get(id).kind
+}
+
+fn isFunctionLikeDeclarationKind(kind: Kind) -> bool {
+  return kind == KindFunctionDeclaration || kind == KindMethodDeclaration || kind == KindConstructor
+    || kind == KindGetAccessor || kind == KindSetAccessor || kind == KindFunctionExpression
+    || kind == KindArrowFunction
+}
+
+fn isFunctionLikeKind(kind: Kind) -> bool {
+  return kind == KindMethodSignature || kind == KindCallSignature || kind == KindConstructSignature
+    || kind == KindIndexSignature || kind == KindFunctionType || kind == KindConstructorType
+    || isFunctionLikeDeclarationKind(kind)
+}
+
+fn isAssignmentOperator(kind: Kind) -> bool {
+  return kind == KindEqualsToken || kind == KindPlusEqualsToken || kind == KindMinusEqualsToken
+    || kind == KindAsteriskAsteriskEqualsToken || kind == KindAsteriskEqualsToken
+    || kind == KindSlashEqualsToken || kind == KindPercentEqualsToken || kind == KindAmpersandEqualsToken
+    || kind == KindBarEqualsToken || kind == KindCaretEqualsToken || kind == KindLessThanLessThanEqualsToken
+    || kind == KindGreaterThanGreaterThanGreaterThanEqualsToken
+    || kind == KindGreaterThanGreaterThanEqualsToken || kind == KindBarBarEqualsToken
+    || kind == KindAmpersandAmpersandEqualsToken || kind == KindQuestionQuestionEqualsToken
+}
+
+fn isLogicalOrCoalescingAssignmentOperator(kind: Kind) -> bool {
+  return kind == KindAmpersandAmpersandEqualsToken || kind == KindBarBarEqualsToken
+    || kind == KindQuestionQuestionEqualsToken
+}
+
+fn isLogicalOrCoalescingBinaryOperator(kind: Kind) -> bool {
+  return kind == KindBarBarToken || kind == KindAmpersandAmpersandToken || kind == KindQuestionQuestionToken
+}
+
+fn isStringLiteralLikeKind(kind: Kind) -> bool {
+  return kind == KindStringLiteral || kind == KindNoSubstitutionTemplateLiteral
+}
+
+fn isStringOrNumericLiteralLike<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  return isStringLiteralLikeKind(k) || k == KindNumericLiteral
+}
+
+fn isBooleanLiteral<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  return k == KindTrueKeyword || k == KindFalseKeyword
+}
+
+fn isOptionalChain<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  if id.isNone() {
+    return false
+  }
+  let n = sf.arena.get(id)
+  let k = n.kind
+  return (n.flags & NodeFlagsOptionalChain) != 0
+    && (k == KindPropertyAccessExpression || k == KindElementAccessExpression || k == KindCallExpression
+      || k == KindNonNullExpression)
+}
+
+fn skipParentheses<'src>(sf: &SourceFile<'src>, id: NodeId) -> NodeId {
+  let mut cur = id
+  while kindOf(sf, cur) == KindParenthesizedExpression {
+    cur = sf.arena.get(cur).a
+  }
+  return cur
+}
+
+/// `ast.IsEntityNameExpression`.
+fn isEntityNameExpression<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  if k == KindIdentifier {
+    return true
+  }
+  if k == KindPropertyAccessExpression {
+    let n = sf.arena.get(id)
+    return kindOf(sf, n.b) == KindIdentifier && isEntityNameExpression(sf, n.a)
+  }
+  return false
+}
+
+/// `ast.IsDottedName`.
+fn isDottedName<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  if k == KindIdentifier || k == KindThisKeyword || k == KindSuperKeyword || k == KindMetaProperty {
+    return true
+  }
+  if k == KindPropertyAccessExpression || k == KindParenthesizedExpression {
+    return isDottedName(sf, sf.arena.get(id).a)
+  }
+  return false
+}
+
+/// `ast.IsLeftHandSideExpression` (kind-based).
+fn isLeftHandSideExpression<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  return k == KindPropertyAccessExpression || k == KindElementAccessExpression || k == KindNewExpression
+    || k == KindCallExpression || k == KindArrayLiteralExpression || k == KindParenthesizedExpression
+    || k == KindObjectLiteralExpression || k == KindClassExpression || k == KindFunctionExpression
+    || k == KindIdentifier || k == KindPrivateIdentifier || k == KindNumericLiteral
+    || k == KindBigIntLiteral || k == KindStringLiteral || k == KindNoSubstitutionTemplateLiteral
+    || k == KindFalseKeyword || k == KindNullKeyword || k == KindThisKeyword || k == KindTrueKeyword
+    || k == KindSuperKeyword || k == KindNonNullExpression || k == KindMetaProperty
+}
+
+/// `ast.IsLogicalExpression`.
+fn isLogicalExpression<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let mut cur = id
+  while true {
+    let k = kindOf(sf, cur)
+    if k == KindParenthesizedExpression {
+      cur = sf.arena.get(cur).a
+    } else if k == KindPrefixUnaryExpression && sf.arena.get(cur).operatorKind == KindExclamationToken {
+      cur = sf.arena.get(cur).a
+    } else {
+      return k == KindBinaryExpression && isLogicalOrCoalescingBinaryOperator(sf.arena.get(cur).operatorKind)
+    }
+  }
+  return false
+}
+
+fn isLogicalAssignmentExpression<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let e = skipParentheses(sf, id)
+  return kindOf(sf, e) == KindBinaryExpression
+    && isLogicalOrCoalescingAssignmentOperator(sf.arena.get(e).operatorKind)
+}
+
+fn isNarrowableReference<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  if k == KindIdentifier || k == KindThisKeyword || k == KindSuperKeyword || k == KindMetaProperty {
+    return true
+  }
+  if k == KindPropertyAccessExpression || k == KindParenthesizedExpression || k == KindNonNullExpression {
+    return isNarrowableReference(sf, sf.arena.get(id).a)
+  }
+  if k == KindElementAccessExpression {
+    let n = sf.arena.get(id)
+    return isStringOrNumericLiteralLike(sf, n.b)
+      || isEntityNameExpression(sf, n.b) && isNarrowableReference(sf, n.a)
+  }
+  if k == KindBinaryExpression {
+    let n = sf.arena.get(id)
+    return n.operatorKind == KindCommaToken && isNarrowableReference(sf, n.b)
+      || isAssignmentOperator(n.operatorKind) && isLeftHandSideExpression(sf, n.a)
+  }
+  return false
+}
+
+fn containsNarrowableReference<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  if isNarrowableReference(sf, id) {
+    return true
+  }
+  if isOptionalChain(sf, id) {
+    return containsNarrowableReference(sf, sf.arena.get(id).a)
+  }
+  return false
+}
+
+fn hasNarrowableArgument<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let call = sf.arena.get(id)
+  let mut i: u32 = 0
+  while i < call.list.count {
+    if containsNarrowableReference(sf, sf.arena.listAt(call.list, i)) {
+      return true
+    }
+    i = i + 1
+  }
+  if kindOf(sf, call.a) == KindPropertyAccessExpression {
+    if containsNarrowableReference(sf, sf.arena.get(call.a).a) {
+      return true
+    }
+  }
+  return false
+}
+
+fn isNarrowableOperand<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  if k == KindParenthesizedExpression {
+    return isNarrowableOperand(sf, sf.arena.get(id).a)
+  }
+  if k == KindBinaryExpression {
+    let n = sf.arena.get(id)
+    if n.operatorKind == KindEqualsToken {
+      return isNarrowableOperand(sf, n.a)
+    }
+    if n.operatorKind == KindCommaToken {
+      return isNarrowableOperand(sf, n.b)
+    }
+  }
+  return containsNarrowableReference(sf, id)
+}
+
+fn isNarrowingTypeOfOperands<'src>(sf: &SourceFile<'src>, expr1: NodeId, expr2: NodeId) -> bool {
+  return kindOf(sf, expr1) == KindTypeOfExpression && isNarrowableOperand(sf, sf.arena.get(expr1).a)
+    && isStringLiteralLikeKind(kindOf(sf, expr2))
+}
+
+fn isNarrowingBinaryExpression<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let n = sf.arena.get(id)
+  let op = n.operatorKind
+  if op == KindEqualsToken || op == KindBarBarEqualsToken || op == KindAmpersandAmpersandEqualsToken
+    || op == KindQuestionQuestionEqualsToken {
+    return containsNarrowableReference(sf, n.a)
+  }
+  if op == KindEqualsEqualsToken || op == KindExclamationEqualsToken || op == KindEqualsEqualsEqualsToken
+    || op == KindExclamationEqualsEqualsToken {
+    let left = skipParentheses(sf, n.a)
+    let right = skipParentheses(sf, n.b)
+    return isNarrowableOperand(sf, left) || isNarrowableOperand(sf, right)
+      || isNarrowingTypeOfOperands(sf, right, left) || isNarrowingTypeOfOperands(sf, left, right)
+      || (isBooleanLiteral(sf, right) && isNarrowingExpression(sf, left)
+        || isBooleanLiteral(sf, left) && isNarrowingExpression(sf, right))
+  }
+  if op == KindInstanceOfKeyword {
+    return isNarrowableOperand(sf, n.a)
+  }
+  if op == KindInKeyword || op == KindCommaToken {
+    return isNarrowingExpression(sf, n.b)
+  }
+  return false
+}
+
+/// `binder.isNarrowingExpression`.
+pub fn isNarrowingExpression<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  if k == KindIdentifier || k == KindThisKeyword {
+    return true
+  }
+  if k == KindPropertyAccessExpression || k == KindElementAccessExpression {
+    return containsNarrowableReference(sf, id)
+  }
+  if k == KindCallExpression {
+    return hasNarrowableArgument(sf, id)
+  }
+  if k == KindParenthesizedExpression || k == KindNonNullExpression || k == KindTypeOfExpression {
+    return isNarrowingExpression(sf, sf.arena.get(id).a)
+  }
+  if k == KindBinaryExpression {
+    return isNarrowingBinaryExpression(sf, id)
+  }
+  if k == KindPrefixUnaryExpression {
+    let n = sf.arena.get(id)
+    return n.operatorKind == KindExclamationToken && isNarrowingExpression(sf, n.a)
+  }
+  return false
+}
+
+fn isAssignmentDeclaration<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  return k == KindBinaryExpression || k == KindPropertyAccessExpression || k == KindElementAccessExpression
+    || k == KindIdentifier || k == KindCallExpression
+}
+
+fn isEffectiveModuleDeclaration<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  return k == KindModuleDeclaration || k == KindIdentifier
+}
+
+/// `ast.IsAmbientModule`: a module declaration with a string-literal name.
+fn isAmbientModule<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  return kindOf(sf, id) == KindModuleDeclaration && kindOf(sf, sf.arena.get(id).a) == KindStringLiteral
+}
+
+/// `ast.IsExternalModuleIndicator`.
+fn isExternalModuleIndicator<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let n = sf.arena.get(id)
+  let k = n.kind
+  if k == KindImportDeclaration || k == KindExportDeclaration || k == KindExportAssignment {
+    return true
+  }
+  if k == KindImportEqualsDeclaration && kindOf(sf, n.b) == KindStringLiteral {
+    return true
+  }
+  return (n.modifiers & ModifierFlagsExport) != 0
+}
+
+/// `ast.GetNameOfDeclaration` for the slot layout above.
+fn getNameOfDeclaration<'src>(sf: &SourceFile<'src>, id: NodeId) -> NodeId {
+  let k = kindOf(sf, id)
+  if k == KindIdentifier {
+    return id
+  }
+  if k == KindImportSpecifier || k == KindExportSpecifier {
+    let n = sf.arena.get(id)
+    if n.b.isSome() {
+      return n.b
+    }
+    return n.a
+  }
+  if k == KindVariableDeclaration || k == KindParameter || k == KindBindingElement
+    || k == KindFunctionDeclaration || k == KindFunctionExpression || k == KindClassDeclaration
+    || k == KindClassExpression || k == KindInterfaceDeclaration || k == KindTypeAliasDeclaration
+    || k == KindEnumDeclaration || k == KindEnumMember || k == KindModuleDeclaration
+    || k == KindPropertyDeclaration || k == KindPropertySignature || k == KindPropertyAssignment
+    || k == KindShorthandPropertyAssignment || k == KindMethodDeclaration || k == KindMethodSignature
+    || k == KindGetAccessor || k == KindSetAccessor || k == KindImportClause || k == KindNamespaceImport
+    || k == KindNamespaceExport || k == KindImportEqualsDeclaration {
+    return sf.arena.get(id).a
+  }
+  return NodeId.none()
+}
+
+/// Text of a property-name literal: identifier text, or string literal contents without quotes.
+fn nameText<'src>(sf: &SourceFile<'src>, id: NodeId) -> string<'src> {
+  let text = sf.nodeText(id)
+  if isStringLiteralLikeKind(kindOf(sf, id)) && String.byteLength(text) >= 2 {
+    return String.slice(text, 1, String.byteLength(text) - 2)
+  }
+  return text
+}
+
+fn isBindingPattern<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let k = kindOf(sf, id)
+  return k == KindObjectBindingPattern || k == KindArrayBindingPattern
+}
+
+/// `binder.GetContainerFlags`.
+fn getContainerFlags<'src>(sf: &SourceFile<'src>, parents: &List<NodeId>, id: NodeId) -> ContainerFlags {
+  let node = sf.arena.get(id)
+  let k = node.kind
+  if k == KindClassExpression || k == KindClassDeclaration || k == KindEnumDeclaration
+    || k == KindObjectLiteralExpression || k == KindTypeLiteral {
+    return ContainerFlagsIsContainer
+  }
+  if k == KindInterfaceDeclaration {
+    return ContainerFlagsIsContainer | ContainerFlagsIsInterface
+  }
+  if k == KindModuleDeclaration || k == KindTypeAliasDeclaration || k == KindMappedType
+    || k == KindIndexSignature {
+    return ContainerFlagsIsContainer | ContainerFlagsHasLocals
+  }
+  if k == KindSourceFile {
+    return ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals
+  }
+  let parent = List<NodeId>.get(parents, u32.toUsize(id.index))
+  let parentKind = kindOf(sf, parent)
+  if k == KindGetAccessor || k == KindSetAccessor || k == KindMethodDeclaration {
+    if parentKind == KindObjectLiteralExpression || parentKind == KindClassExpression {
+      return ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals
+        | ContainerFlagsIsFunctionLike | ContainerFlagsIsObjectLiteralOrClassExpressionMethodOrAccessor
+        | ContainerFlagsIsThisContainer
+    }
+  }
+  if k == KindGetAccessor || k == KindSetAccessor || k == KindMethodDeclaration || k == KindConstructor
+    || k == KindFunctionDeclaration || k == KindClassStaticBlockDeclaration {
+    return ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals
+      | ContainerFlagsIsFunctionLike | ContainerFlagsIsThisContainer
+  }
+  if k == KindMethodSignature || k == KindCallSignature || k == KindFunctionType
+    || k == KindConstructSignature || k == KindConstructorType {
+    return ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals
+      | ContainerFlagsIsFunctionLike | ContainerFlagsPropagatesThisKeyword
+  }
+  if k == KindFunctionExpression {
+    return ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals
+      | ContainerFlagsIsFunctionLike | ContainerFlagsIsFunctionExpression | ContainerFlagsIsThisContainer
+  }
+  if k == KindArrowFunction {
+    return ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals
+      | ContainerFlagsIsFunctionLike | ContainerFlagsIsFunctionExpression
+      | ContainerFlagsPropagatesThisKeyword
+  }
+  if k == KindModuleBlock {
+    return ContainerFlagsIsControlFlowContainer
+  }
+  if k == KindPropertyDeclaration {
+    if node.c.isSome() {
+      return ContainerFlagsIsControlFlowContainer | ContainerFlagsIsThisContainer
+    }
+    return ContainerFlagsNone
+  }
+  if k == KindCatchClause || k == KindForStatement || k == KindForInStatement || k == KindForOfStatement
+    || k == KindCaseBlock {
+    return ContainerFlagsIsBlockScopedContainer | ContainerFlagsHasLocals
+  }
+  if k == KindBlock {
+    if isFunctionLikeKind(parentKind) || parentKind == KindClassStaticBlockDeclaration {
+      return ContainerFlagsNone
+    }
+    return ContainerFlagsIsBlockScopedContainer | ContainerFlagsHasLocals
+  }
+  return ContainerFlagsNone
+}
+
+/// `ast.GetModuleInstanceState`.
+pub fn getModuleInstanceState<'src>(sf: &SourceFile<'src>, id: NodeId) -> ModuleInstanceState {
+  let body = sf.arena.get(id).b
+  if body.isNone() {
+    return ModuleInstanceStateInstantiated
+  }
+  return getModuleInstanceStateWorker(sf, body)
+}
+
+fn getModuleInstanceStateWorker<'src>(sf: &SourceFile<'src>, id: NodeId) -> ModuleInstanceState {
+  let node = sf.arena.get(id)
+  let k = node.kind
+  if k == KindInterfaceDeclaration || k == KindTypeAliasDeclaration {
+    return ModuleInstanceStateNonInstantiated
+  }
+  if k == KindEnumDeclaration && (node.modifiers & ModifierFlagsConst) != 0 {
+    return ModuleInstanceStateConstEnumOnly
+  }
+  if (k == KindImportDeclaration || k == KindImportEqualsDeclaration) && (node.modifiers & ModifierFlagsExport) == 0 {
+    return ModuleInstanceStateNonInstantiated
+  }
+  if k == KindModuleBlock {
+    let mut state = ModuleInstanceStateNonInstantiated
+    let mut i: u32 = 0
+    while i < node.list.count {
+      let childState = getModuleInstanceStateWorker(sf, sf.arena.listAt(node.list, i))
+      if childState == ModuleInstanceStateConstEnumOnly {
+        state = ModuleInstanceStateConstEnumOnly
+      } else if childState == ModuleInstanceStateInstantiated {
+        return ModuleInstanceStateInstantiated
+      }
+      i = i + 1
+    }
+    return state
+  }
+  if k == KindModuleDeclaration {
+    return getModuleInstanceState(sf, id)
+  }
+  return ModuleInstanceStateInstantiated
+}
+
+/// `ast.IsPotentiallyExecutableNode`.
+fn isPotentiallyExecutableNode<'src>(sf: &SourceFile<'src>, id: NodeId) -> bool {
+  let node = sf.arena.get(id)
+  let k = node.kind
+  if KindFirstStatement <= k && k <= KindLastStatement {
+    if k == KindVariableStatement {
+      let declList = sf.arena.get(node.a)
+      if (declList.flags & NodeFlagsBlockScoped) != 0 {
+        return true
+      }
+      let mut i: u32 = 0
+      while i < declList.list.count {
+        if sf.arena.get(sf.arena.listAt(declList.list, i)).c.isSome() {
+          return true
+        }
+        i = i + 1
+      }
+      return false
+    }
+    return true
+  }
+  return k == KindClassDeclaration || k == KindEnumDeclaration || k == KindModuleDeclaration
+}
+
+/// Appends the decimal digits of `value` (Go's `strconv.Itoa`).
+effect fn appendDecimal(out: &mut String, value: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value >= 10 {
+    run appendDecimal(&mut out, value / 10)
+  }
+  run String.append(&mut out, String.slice("0123456789", u32.toUsize(value % 10), 1))
+}
+
+/// Phase 1 Go-style Binder walking a `SourceFile` to populate symbol tables and the flow graph.
 pub struct Binder {
   pub symbols: List<Symbol>,
   pub scopes: List<Scope>,
   pub diagnostics: List<Diagnostic>,
   pub currentScope: u32,
+  pub tableEntries: List<SymbolTableEntry>,
+  pub tableCount: u32,
+  pub flow: FlowArena,
+  pub unreachableFlow: FlowId,
+  pub parents: List<NodeId>,
+  pub nodeScopes: List<u32>,
+  pub nodeSymbols: List<SymbolId>,
+  pub nodeLocalSymbols: List<SymbolId>,
+  pub nodeFlowNodes: List<FlowId>,
+  pub nodeEndFlowNodes: List<FlowId>,
+  pub nodeReturnFlowNodes: List<FlowId>,
+  pub nodeFallthroughFlowNodes: List<FlowId>,
+  pub nodeFlags: List<NodeFlags>,
+  pub activeLabels: List<ActiveLabel>,
+  pub activeLabelBase: usize,
+  pub notConstEnumOnlyModules: List<SymbolId>,
+  pub isExternalModule: bool,
+  pub container: NodeId,
+  pub thisContainer: NodeId,
+  pub blockScopeContainer: NodeId,
+  pub currentFlow: FlowId,
+  pub currentBreakTarget: FlowId,
+  pub currentContinueTarget: FlowId,
+  pub currentReturnTarget: FlowId,
+  pub currentTrueTarget: FlowId,
+  pub currentFalseTarget: FlowId,
+  pub currentExceptionTarget: FlowId,
+  pub preSwitchCaseFlow: FlowId,
+  pub seenThisKeyword: bool,
+  pub hasExplicitReturn: bool,
+  pub hasFlowEffects: bool,
+  pub inAssignmentPattern: bool,
 }
 
 impl Binder {
@@ -125,8 +1123,180 @@ impl Binder {
       scopes: List<Scope>.make(),
       diagnostics: List<Diagnostic>.make(),
       currentScope: NO_SCOPE,
+      tableEntries: List<SymbolTableEntry>.make(),
+      tableCount: 0,
+      flow: FlowArena.make(),
+      unreachableFlow: FlowId.none(),
+      parents: List<NodeId>.make(),
+      nodeScopes: List<u32>.make(),
+      nodeSymbols: List<SymbolId>.make(),
+      nodeLocalSymbols: List<SymbolId>.make(),
+      nodeFlowNodes: List<FlowId>.make(),
+      nodeEndFlowNodes: List<FlowId>.make(),
+      nodeReturnFlowNodes: List<FlowId>.make(),
+      nodeFallthroughFlowNodes: List<FlowId>.make(),
+      nodeFlags: List<NodeFlags>.make(),
+      activeLabels: List<ActiveLabel>.make(),
+      activeLabelBase: 0,
+      notConstEnumOnlyModules: List<SymbolId>.make(),
+      isExternalModule: false,
+      container: NodeId.none(),
+      thisContainer: NodeId.none(),
+      blockScopeContainer: NodeId.none(),
+      currentFlow: FlowId.none(),
+      currentBreakTarget: FlowId.none(),
+      currentContinueTarget: FlowId.none(),
+      currentReturnTarget: FlowId.none(),
+      currentTrueTarget: FlowId.none(),
+      currentFalseTarget: FlowId.none(),
+      currentExceptionTarget: FlowId.none(),
+      preSwitchCaseFlow: FlowId.none(),
+      seenThisKeyword: false,
+      hasExplicitReturn: false,
+      hasFlowEffects: false,
+      inAssignmentPattern: false,
     }
   }
+
+  // ---- Side tables ----
+
+  effect fn initNodeTables(self: &mut Self, count: usize) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<NodeId>.appendRepeated(&mut self.parents, NodeId.none(), count)
+    run List<u32>.appendRepeated(&mut self.nodeScopes, NO_SCOPE, count)
+    run List<SymbolId>.appendRepeated(&mut self.nodeSymbols, SymbolId.none(), count)
+    run List<SymbolId>.appendRepeated(&mut self.nodeLocalSymbols, SymbolId.none(), count)
+    run List<FlowId>.appendRepeated(&mut self.nodeFlowNodes, FlowId.none(), count)
+    run List<FlowId>.appendRepeated(&mut self.nodeEndFlowNodes, FlowId.none(), count)
+    run List<FlowId>.appendRepeated(&mut self.nodeReturnFlowNodes, FlowId.none(), count)
+    run List<FlowId>.appendRepeated(&mut self.nodeFallthroughFlowNodes, FlowId.none(), count)
+    run List<NodeFlags>.appendRepeated(&mut self.nodeFlags, NodeFlagsNone, count)
+  }
+
+  fn setParent(self: &mut Self, child: NodeId, parent: NodeId) -> () {
+    if child.isSome() {
+      List<NodeId>.set(&mut self.parents, u32.toUsize(child.index), parent)
+    }
+  }
+
+  /// Sets parent pointers for every node reachable from `id` (Go's parser does this).
+  fn computeParents<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> () {
+    if id.isNone() {
+      return ()
+    }
+    let node = sf.arena.get(id)
+    self.setParent(node.a, id)
+    self.computeParents(sf, node.a)
+    self.setParent(node.b, id)
+    self.computeParents(sf, node.b)
+    self.setParent(node.c, id)
+    self.computeParents(sf, node.c)
+    let mut i: u32 = 0
+    while i < node.list.count {
+      let child = sf.arena.listAt(node.list, i)
+      self.setParent(child, id)
+      self.computeParents(sf, child)
+      i = i + 1
+    }
+    let mut j: u32 = 0
+    while j < node.list2.count {
+      let child = sf.arena.listAt(node.list2, j)
+      self.setParent(child, id)
+      self.computeParents(sf, child)
+      j = j + 1
+    }
+  }
+
+  fn parentOf(self: &Self, id: NodeId) -> NodeId {
+    if id.isNone() {
+      return NodeId.none()
+    }
+    return List<NodeId>.get(&self.parents, u32.toUsize(id.index))
+  }
+
+  /// Parser flags combined with binder-set flags.
+  fn getFlags<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> NodeFlags {
+    return sf.arena.get(id).flags | List<NodeFlags>.get(&self.nodeFlags, u32.toUsize(id.index))
+  }
+
+  fn addNodeFlags(self: &mut Self, id: NodeId, flags: NodeFlags) -> () {
+    let i = u32.toUsize(id.index)
+    let cur = List<NodeFlags>.get(&self.nodeFlags, i)
+    List<NodeFlags>.set(&mut self.nodeFlags, i, cur | flags)
+  }
+
+  fn clearNodeFlags(self: &mut Self, id: NodeId, flags: NodeFlags) -> () {
+    let i = u32.toUsize(id.index)
+    let cur = List<NodeFlags>.get(&self.nodeFlags, i)
+    List<NodeFlags>.set(&mut self.nodeFlags, i, cur & ~flags)
+  }
+
+  fn setFlowNode(self: &mut Self, id: NodeId, flow: FlowId) -> () {
+    List<FlowId>.set(&mut self.nodeFlowNodes, u32.toUsize(id.index), flow)
+  }
+
+  fn nodeSymbol(self: &Self, id: NodeId) -> SymbolId {
+    if id.isNone() {
+      return SymbolId.none()
+    }
+    return List<SymbolId>.get(&self.nodeSymbols, u32.toUsize(id.index))
+  }
+
+  fn nodeScope(self: &Self, id: NodeId) -> u32 {
+    if id.isNone() {
+      return NO_SCOPE
+    }
+    return List<u32>.get(&self.nodeScopes, u32.toUsize(id.index))
+  }
+
+  /// `getCombinedNodeFlags` for variable declarations and binding elements.
+  fn getCombinedNodeFlags<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> NodeFlags {
+    let mut node = id
+    while kindOf(sf, node) == KindBindingElement || isBindingPattern(sf, node) {
+      node = self.parentOf(node)
+    }
+    if node.isNone() {
+      return NodeFlagsNone
+    }
+    let mut flags = self.getFlags(sf, node)
+    if kindOf(sf, node) == KindVariableDeclaration {
+      node = self.parentOf(node)
+    }
+    if kindOf(sf, node) == KindVariableDeclarationList {
+      flags = flags | self.getFlags(sf, node)
+      node = self.parentOf(node)
+    }
+    if kindOf(sf, node) == KindVariableStatement {
+      flags = flags | self.getFlags(sf, node)
+    }
+    return flags
+  }
+
+  /// `ast.GetCombinedModifierFlags`: variable declarations inherit their statement's modifiers.
+  fn getCombinedModifierFlags<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> ModifierFlags {
+    let mut node = id
+    while kindOf(sf, node) == KindBindingElement || isBindingPattern(sf, node) {
+      node = self.parentOf(node)
+    }
+    if node.isNone() {
+      return ModifierFlagsNone
+    }
+    let mut flags = sf.arena.get(node).modifiers
+    if kindOf(sf, node) == KindVariableDeclaration {
+      node = self.parentOf(node)
+    }
+    if kindOf(sf, node) == KindVariableDeclarationList {
+      flags = flags | sf.arena.get(node).modifiers
+      node = self.parentOf(node)
+    }
+    if kindOf(sf, node) == KindVariableStatement {
+      flags = flags | sf.arena.get(node).modifiers
+    }
+    return flags
+  }
+
+  // ---- Scopes ----
 
   effect fn pushScope(self: &mut Self, container: NodeId) -> u32
     ! OutOfMemoryError
@@ -138,6 +1308,7 @@ impl Binder {
       parent: parent,
       container: container,
     })
+    List<u32>.set(&mut self.nodeScopes, u32.toUsize(container.index), id)
     self.currentScope = id
     return parent
   }
@@ -146,182 +1317,2024 @@ impl Binder {
     self.currentScope = previous
   }
 
-  effect fn declareSymbol(
-    self: &mut Self,
-    name: string,
-    flags: SymbolFlags,
-    declNode: NodeId,
-    pos: usize,
-    isExported: bool,
-  ) -> SymbolId
-    ! OutOfMemoryError
-    ? &mut Allocator {
-    if String.byteLength(name) == 0 {
-      return SymbolId.none()
+  // ---- Symbol tables ----
+
+  fn localsOf(self: &Self, container: NodeId) -> TableRef {
+    return TableRef { isLocals: true, id: self.nodeScope(container) }
+  }
+
+  fn exportsOf(self: &mut Self, sym: SymbolId) -> TableRef {
+    let i = u32.toUsize(sym.index)
+    let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+    if slice[i].exports == NO_TABLE {
+      slice[i].exports = self.tableCount
+      self.tableCount = self.tableCount + 1
     }
-    // Check duplicate block-scoped declarations in current scope (TS2451)
+    return TableRef { isLocals: false, id: slice[i].exports }
+  }
+
+  fn membersOf(self: &mut Self, sym: SymbolId) -> TableRef {
+    let i = u32.toUsize(sym.index)
+    let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+    if slice[i].members == NO_TABLE {
+      slice[i].members = self.tableCount
+      self.tableCount = self.tableCount + 1
+    }
+    return TableRef { isLocals: false, id: slice[i].members }
+  }
+
+  fn lookupTable(self: &Self, table: TableRef, name: string) -> SymbolId {
     let syms = List<Symbol>.asSlice(&self.symbols)
-    let mut i: usize = 0
-    while i < syms.length {
-      if syms[i].scopeId == self.currentScope && String.view(&syms[i].name) == name {
-        if (flags & SymbolFlagsBlockScopedVariable) != 0 && (syms[i].flags & SymbolFlagsBlockScopedVariable) != 0 {
-          let mut msg = run String.copy("Cannot redeclare block-scoped variable '")
-          run String.append(&mut msg, name)
-          run String.append(&mut msg, "'.")
-          run List<Diagnostic>.append(&mut self.diagnostics, Diagnostic {
-            code: 2451,
-            category: DiagnosticCategoryError,
-            pos: pos,
-            length: String.byteLength(name),
-            message: move msg,
-          })
+    if table.isLocals {
+      if table.id == NO_SCOPE {
+        return SymbolId.none()
+      }
+      let mut i: usize = 0
+      while i < syms.length {
+        if syms[i].scopeId == table.id && String.view(&syms[i].name) == name {
           return syms[i].id
         }
+        i = i + 1
       }
-      i = i + 1
+      return SymbolId.none()
     }
+    let entries = List<SymbolTableEntry>.asSlice(&self.tableEntries)
+    let mut j: usize = 0
+    while j < entries.length {
+      if entries[j].table == table.id
+        && String.view(&syms[u32.toUsize(entries[j].symbol.index)].name) == name {
+        return entries[j].symbol
+      }
+      j = j + 1
+    }
+    return SymbolId.none()
+  }
+
+  effect fn insertIntoTable(self: &mut Self, table: TableRef, sym: SymbolId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if table.isLocals {
+      let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+      slice[u32.toUsize(sym.index)].scopeId = table.id
+      return ()
+    }
+    run List<SymbolTableEntry>.append(&mut self.tableEntries, SymbolTableEntry {
+      table: table.id,
+      symbol: sym,
+    })
+  }
+
+  /// Replaces the entry for `sym`'s name in `table` (used for the class `prototype` symbol).
+  effect fn setTableEntry(self: &mut Self, table: TableRef, sym: SymbolId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let name = run String.copy(String.view(&List<Symbol>.asSlice(&self.symbols)[u32.toUsize(sym.index)].name))
+    let existing = self.lookupTable(table, String.view(&name))
+    if existing.isSome() && !table.isLocals {
+      let entries = List<SymbolTableEntry>.asMutSlice(&mut self.tableEntries)
+      let mut i: usize = 0
+      while i < entries.length {
+        if entries[i].table == table.id && entries[i].symbol.index == existing.index {
+          entries[i].symbol = sym
+          return ()
+        }
+        i = i + 1
+      }
+    }
+    run self.insertIntoTable(table, sym)
+  }
+
+  effect fn newSymbol(self: &mut Self, flags: SymbolFlags, name: string) -> SymbolId
+    ! OutOfMemoryError
+    ? &mut Allocator {
     let id = SymbolId { index: usize.toU32(List<Symbol>.length(&self.symbols)) }
     let ownedName = run String.copy(name)
     run List<Symbol>.append(&mut self.symbols, Symbol {
       id: id,
       flags: flags,
       name: move ownedName,
-      valueDeclaration: declNode,
-      scopeId: self.currentScope,
-      isExported: isExported,
+      valueDeclaration: NodeId.none(),
+      scopeId: NO_SCOPE_ID,
+      isExported: false,
+      declarations: List<NodeId>.make(),
+      parent: SymbolId.none(),
+      exportSymbol: SymbolId.none(),
+      exports: NO_TABLE,
+      members: NO_TABLE,
     })
     return id
   }
+
+  fn symbolFlags(self: &Self, sym: SymbolId) -> SymbolFlags {
+    return List<Symbol>.asSlice(&self.symbols)[u32.toUsize(sym.index)].flags
+  }
+
+  fn setSymbolFlags(self: &mut Self, sym: SymbolId, flags: SymbolFlags) -> () {
+    let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+    slice[u32.toUsize(sym.index)].flags = flags
+  }
+
+  fn isNotConstEnumOnlyModule(self: &Self, sym: SymbolId) -> bool {
+    let list = List<SymbolId>.asSlice(&self.notConstEnumOnlyModules)
+    let mut i: usize = 0
+    while i < list.length {
+      if list[i].index == sym.index {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  effect fn markNotConstEnumOnlyModule(self: &mut Self, sym: SymbolId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.isNotConstEnumOnlyModule(sym) {
+      run List<SymbolId>.append(&mut self.notConstEnumOnlyModules, sym)
+    }
+  }
+
+  /// `binder.getDeclarationName`.
+  effect fn getDeclarationName<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindExportAssignment {
+      if node.operatorKind == KindEqualsToken {
+        return run String.copy(InternalSymbolNameExportEquals)
+      }
+      return run String.copy(InternalSymbolNameDefault)
+    }
+    let name = getNameOfDeclaration(sf, id)
+    if name.isSome() {
+      if isAmbientModule(sf, id) {
+        let mut quoted = run String.copy("\"")
+        run String.append(&mut quoted, nameText(sf, name))
+        run String.append(&mut quoted, "\"")
+        return move quoted
+      }
+      let nk = kindOf(sf, name)
+      if nk == KindIdentifier || nk == KindPrivateIdentifier || isStringLiteralLikeKind(nk) || nk == KindNumericLiteral {
+        return run String.copy(nameText(sf, name))
+      }
+      return run String.copy(InternalSymbolNameMissing)
+    }
+    if k == KindConstructor {
+      return run String.copy(InternalSymbolNameConstructor)
+    }
+    if k == KindFunctionType || k == KindCallSignature {
+      return run String.copy(InternalSymbolNameCall)
+    }
+    if k == KindConstructorType || k == KindConstructSignature {
+      return run String.copy(InternalSymbolNameNew)
+    }
+    if k == KindIndexSignature {
+      return run String.copy(InternalSymbolNameIndex)
+    }
+    if k == KindExportDeclaration {
+      return run String.copy(InternalSymbolNameExportStar)
+    }
+    if k == KindSourceFile || k == KindBinaryExpression {
+      return run String.copy(InternalSymbolNameExportEquals)
+    }
+    return run String.copy(InternalSymbolNameMissing)
+  }
+
+  effect fn report<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, code: u32, display: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut errorNode = getNameOfDeclaration(sf, node)
+    if errorNode.isNone() {
+      errorNode = node
+    }
+    let n = sf.arena.get(errorNode)
+    let mut msg = String.make()
+    if code == DiagCannotRedeclareBlockScopedVariable {
+      run String.append(&mut msg, "Cannot redeclare block-scoped variable '")
+      run String.append(&mut msg, display)
+      run String.append(&mut msg, "'.")
+    } else if code == DiagDuplicateIdentifier {
+      run String.append(&mut msg, "Duplicate identifier '")
+      run String.append(&mut msg, display)
+      run String.append(&mut msg, "'.")
+    } else if code == DiagEnumDeclarationsCanOnlyMerge {
+      run String.append(&mut msg, "Enum declarations can only merge with namespace or other enum declarations.")
+    } else {
+      run String.append(&mut msg, "A module cannot have multiple default exports.")
+    }
+    run List<Diagnostic>.append(&mut self.diagnostics, Diagnostic {
+      code: code,
+      category: DiagnosticCategoryError,
+      pos: n.textStart,
+      length: n.textEnd - n.textStart,
+      message: move msg,
+    })
+  }
+
+  /// `binder.declareSymbolEx` (without JS `isReplaceableByMethod` / computed names).
+  effect fn declareSymbol<'src>(
+    self: &mut Self,
+    sf: &SourceFile<'src>,
+    table: TableRef,
+    parent: SymbolId,
+    node: NodeId,
+    includes: SymbolFlags,
+    excludes: SymbolFlags,
+  ) -> SymbolId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let n = sf.arena.get(node)
+    let isDefaultExport = (n.modifiers & ModifierFlagsDefault) != 0
+      || n.kind == KindExportSpecifier && sf.nodeText(getNameOfDeclaration(sf, node)) == "default"
+    let name = if isDefaultExport && parent.isSome() {
+      run String.copy(InternalSymbolNameDefault)
+    } else {
+      run self.getDeclarationName(sf, node)
+    }
+    let mut symbol = SymbolId.none()
+    if String.view(&name) == InternalSymbolNameMissing {
+      symbol = run self.newSymbol(SymbolFlagsNone, InternalSymbolNameMissing)
+    } else {
+      symbol = self.lookupTable(table, String.view(&name))
+      if symbol.isNone() {
+        symbol = run self.newSymbol(SymbolFlagsNone, String.view(&name))
+        run self.insertIntoTable(table, symbol)
+      } else if (self.symbolFlags(symbol) & excludes) != 0 {
+        let existingFlags = self.symbolFlags(symbol)
+        // Assignment declarations are allowed to merge with variables, no matter what other flags they have.
+        if !((includes & SymbolFlagsVariable) != 0 && (existingFlags & SymbolFlagsAssignment) != 0
+          || (includes & SymbolFlagsAssignment) != 0 && (existingFlags & SymbolFlagsVariable) != 0) {
+          let mut code = if (existingFlags & SymbolFlagsBlockScopedVariable) != 0 {
+            DiagCannotRedeclareBlockScopedVariable
+          } else {
+            DiagDuplicateIdentifier
+          }
+          if (existingFlags & SymbolFlagsEnum) != 0 || (includes & SymbolFlagsEnum) != 0 {
+            code = DiagEnumDeclarationsCanOnlyMerge
+          }
+          let declCount = List<NodeId>.length(&List<Symbol>.asSlice(&self.symbols)[u32.toUsize(symbol.index)].declarations)
+          if declCount != 0 {
+            if isDefaultExport {
+              code = DiagModuleCannotHaveMultipleDefaultExports
+            } else if n.kind == KindExportAssignment && n.operatorKind != KindEqualsToken {
+              code = DiagModuleCannotHaveMultipleDefaultExports
+            }
+          }
+          // Report errors on previously encountered declarations, then on this one.
+          let mut d: usize = 0
+          while d < declCount {
+            let declNode = List<NodeId>.get(&List<Symbol>.asSlice(&self.symbols)[u32.toUsize(symbol.index)].declarations, d)
+            run self.report(sf, declNode, code, String.view(&name))
+            d = d + 1
+          }
+          run self.report(sf, node, code, String.view(&name))
+          // A get/set accessor conflicting with a non-accessor or the other accessor kind marks the
+          // symbol as a full accessor so all subsequent declarations conflict too.
+          if (existingFlags & SymbolFlagsAccessor) != 0
+            && (existingFlags & SymbolFlagsAccessor) != (includes & SymbolFlagsAccessor) {
+            self.setSymbolFlags(symbol, existingFlags | SymbolFlagsAccessor)
+          }
+          symbol = run self.newSymbol(SymbolFlagsNone, String.view(&name))
+        }
+      }
+    }
+    run self.addDeclarationToSymbol(sf, symbol, node, includes)
+    let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+    if slice[u32.toUsize(symbol.index)].parent.isNone() {
+      slice[u32.toUsize(symbol.index)].parent = parent
+    }
+    return symbol
+  }
+
+  /// `binder.addDeclarationToSymbol`.
+  effect fn addDeclarationToSymbol<'src>(self: &mut Self, sf: &SourceFile<'src>, symbol: SymbolId, node: NodeId, symbolFlags: SymbolFlags) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let i = u32.toUsize(symbol.index)
+    let flags = self.symbolFlags(symbol) | symbolFlags
+    self.setSymbolFlags(symbol, flags)
+    List<SymbolId>.set(&mut self.nodeSymbols, u32.toUsize(node.index), symbol)
+    let mut present = false
+    let decls = List<NodeId>.asSlice(&List<Symbol>.asSlice(&self.symbols)[i].declarations)
+    let mut d: usize = 0
+    while d < decls.length {
+      if decls[d].index == node.index {
+        present = true
+      }
+      d = d + 1
+    }
+    if !present {
+      run List<NodeId>.append(&mut List<Symbol>.asMutSlice(&mut self.symbols)[i].declarations, node)
+    }
+    // On merge of const enum module with class or function, reset const enum only flag.
+    if (flags & SymbolFlagsConstEnumOnlyModule) != 0
+      && (flags & (SymbolFlagsFunction | SymbolFlagsClass | SymbolFlagsRegularEnum)) != 0 {
+      self.setSymbolFlags(symbol, flags & ~SymbolFlagsConstEnumOnlyModule)
+      run self.markNotConstEnumOnlyModule(symbol)
+    }
+    if (symbolFlags & SymbolFlagsValue) != 0 {
+      self.setValueDeclaration(sf, symbol, node)
+    }
+  }
+
+  /// `binder.SetValueDeclaration`.
+  fn setValueDeclaration<'src>(self: &mut Self, sf: &SourceFile<'src>, symbol: SymbolId, node: NodeId) -> () {
+    let i = u32.toUsize(symbol.index)
+    let vd = List<Symbol>.asSlice(&self.symbols)[i].valueDeclaration
+    if vd.isNone()
+      || isAssignmentDeclaration(sf, vd) && !isAssignmentDeclaration(sf, node)
+      || kindOf(sf, vd) != kindOf(sf, node) && isEffectiveModuleDeclaration(sf, vd) {
+      let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+      slice[i].valueDeclaration = node
+    }
+  }
+
+  fn isLocalsContainer(self: &Self, container: NodeId) -> bool {
+    return self.nodeScope(container) != NO_SCOPE
+  }
+
+  /// `binder.declareModuleMember`.
+  effect fn declareModuleMember<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, symbolFlags: SymbolFlags, symbolExcludes: SymbolFlags) -> SymbolId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let container = self.container
+    let n = sf.arena.get(node)
+    let hasExportModifier = (self.getCombinedModifierFlags(sf, node) & ModifierFlagsExport) != 0
+    if (symbolFlags & SymbolFlagsAlias) != 0 {
+      if n.kind == KindExportSpecifier || (n.kind == KindImportEqualsDeclaration && hasExportModifier) {
+        let containerSym = self.nodeSymbol(container)
+        let exports = self.exportsOf(containerSym)
+        return run self.declareSymbol(sf, exports, containerSym, node, symbolFlags, symbolExcludes)
+      }
+      let locals = self.localsOf(container)
+      return run self.declareSymbol(sf, locals, SymbolId.none(), node, symbolFlags, symbolExcludes)
+    }
+    // Exported module members get two symbols: a local classified with ExportValue, and an
+    // associated export symbol carrying the real flags.
+    if !isAmbientModule(sf, node) && (hasExportModifier || (self.getFlags(sf, container) & NodeFlagsExportContext) != 0) {
+      let containerSym = self.nodeSymbol(container)
+      if !self.isLocalsContainer(container) || (n.modifiers & ModifierFlagsDefault) != 0 && getNameOfDeclaration(sf, node).isNone() {
+        // No local symbol for an unnamed default!
+        let exports = self.exportsOf(containerSym)
+        return run self.declareSymbol(sf, exports, containerSym, node, symbolFlags, symbolExcludes)
+      }
+      let exportKind = if (symbolFlags & SymbolFlagsValue) != 0 { SymbolFlagsExportValue } else { SymbolFlagsNone }
+      let locals2 = self.localsOf(container)
+      let local = run self.declareSymbol(sf, locals2, SymbolId.none(), node, exportKind, symbolExcludes)
+      let exports = self.exportsOf(containerSym)
+      let exportSym = run self.declareSymbol(sf, exports, containerSym, node, symbolFlags, symbolExcludes)
+      let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+      slice[u32.toUsize(local.index)].exportSymbol = exportSym
+      slice[u32.toUsize(local.index)].isExported = true
+      slice[u32.toUsize(exportSym.index)].isExported = true
+      List<SymbolId>.set(&mut self.nodeLocalSymbols, u32.toUsize(node.index), local)
+      return local
+    }
+    let locals3 = self.localsOf(container)
+    return run self.declareSymbol(sf, locals3, SymbolId.none(), node, symbolFlags, symbolExcludes)
+  }
+
+  /// `binder.declareClassMember`.
+  effect fn declareClassMember<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, symbolFlags: SymbolFlags, symbolExcludes: SymbolFlags) -> SymbolId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let containerSym = self.nodeSymbol(self.container)
+    if (sf.arena.get(node).modifiers & ModifierFlagsStatic) != 0 {
+      let exports = self.exportsOf(containerSym)
+      return run self.declareSymbol(sf, exports, containerSym, node, symbolFlags, symbolExcludes)
+    }
+    let members = self.membersOf(containerSym)
+    return run self.declareSymbol(sf, members, containerSym, node, symbolFlags, symbolExcludes)
+  }
+
+  /// `binder.declareSourceFileMember`.
+  effect fn declareSourceFileMember<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, symbolFlags: SymbolFlags, symbolExcludes: SymbolFlags) -> SymbolId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.isExternalModule {
+      return run self.declareModuleMember(sf, node, symbolFlags, symbolExcludes)
+    }
+    let locals = self.localsOf(sf.root)
+    return run self.declareSymbol(sf, locals, SymbolId.none(), node, symbolFlags, symbolExcludes)
+  }
+
+  /// `binder.declareSymbolAndAddToSymbolTable`.
+  effect fn declareSymbolAndAddToSymbolTable<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, symbolFlags: SymbolFlags, symbolExcludes: SymbolFlags) -> SymbolId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ck = kindOf(sf, self.container)
+    if ck == KindModuleDeclaration {
+      return run self.declareModuleMember(sf, node, symbolFlags, symbolExcludes)
+    }
+    if ck == KindSourceFile {
+      return run self.declareSourceFileMember(sf, node, symbolFlags, symbolExcludes)
+    }
+    if ck == KindClassExpression || ck == KindClassDeclaration {
+      return run self.declareClassMember(sf, node, symbolFlags, symbolExcludes)
+    }
+    let containerSym = self.nodeSymbol(self.container)
+    if ck == KindEnumDeclaration {
+      let exports = self.exportsOf(containerSym)
+      return run self.declareSymbol(sf, exports, containerSym, node, symbolFlags, symbolExcludes)
+    }
+    if ck == KindTypeLiteral || ck == KindObjectLiteralExpression || ck == KindInterfaceDeclaration {
+      let members = self.membersOf(containerSym)
+      return run self.declareSymbol(sf, members, containerSym, node, symbolFlags, symbolExcludes)
+    }
+    // Function-likes, type aliases, mapped types, and static blocks declare into their locals.
+    let locals2 = self.localsOf(self.container)
+    return run self.declareSymbol(sf, locals2, SymbolId.none(), node, symbolFlags, symbolExcludes)
+  }
+
+  /// `binder.bindAnonymousDeclaration`.
+  effect fn bindAnonymousDeclaration<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, symbolFlags: SymbolFlags, name: string) -> SymbolId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let symbol = run self.newSymbol(symbolFlags, name)
+    if (symbolFlags & (SymbolFlagsEnumMember | SymbolFlagsClassMember)) != 0 {
+      let containerSym = self.nodeSymbol(self.container)
+      let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+      slice[u32.toUsize(symbol.index)].parent = containerSym
+    }
+    run self.addDeclarationToSymbol(sf, symbol, node, symbolFlags)
+    return symbol
+  }
+
+  /// `binder.bindBlockScopedDeclaration`.
+  effect fn bindBlockScopedDeclaration<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, symbolFlags: SymbolFlags, symbolExcludes: SymbolFlags) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let bk = kindOf(sf, self.blockScopeContainer)
+    if bk == KindModuleDeclaration || (bk == KindSourceFile && self.isExternalModule) {
+      drop run self.declareModuleMember(sf, node, symbolFlags, symbolExcludes)
+      return ()
+    }
+    let locals = self.localsOf(self.blockScopeContainer)
+    drop run self.declareSymbol(sf, locals, SymbolId.none(), node, symbolFlags, symbolExcludes)
+  }
+
+  // ---- Declaration binders ----
+
+  effect fn bindSourceFileIfExternalModule<'src>(self: &mut Self, sf: &SourceFile<'src>) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.setExportContextFlag(sf, sf.root)
+    if self.isExternalModule {
+      // bindSourceFileAsExternalModule: `"` + RemoveFileExtension(fileName) + `"`.
+      let mut base = sf.fileName
+      let len = String.byteLength(base)
+      let mut cut = len
+      let mut i = len
+      while i > 0 {
+        i = i - 1
+        let ch = String.slice(base, i, 1)
+        if ch == "." {
+          cut = i
+          break
+        }
+        if ch == "/" {
+          break
+        }
+      }
+      base = String.slice(base, 0, cut)
+      let mut quoted = run String.copy("\"")
+      run String.append(&mut quoted, base)
+      run String.append(&mut quoted, "\"")
+      drop run self.bindAnonymousDeclaration(sf, sf.root, SymbolFlagsValueModule, String.view(&quoted))
+    }
+  }
+
+  fn hasExportDeclarations<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> bool {
+    let node = sf.arena.get(id)
+    let mut statements = NodeList.empty()
+    if node.kind == KindSourceFile {
+      statements = node.list
+    } else if node.kind == KindModuleDeclaration && kindOf(sf, node.b) == KindModuleBlock {
+      statements = sf.arena.get(node.b).list
+    }
+    let mut i: u32 = 0
+    while i < statements.count {
+      let k = kindOf(sf, sf.arena.listAt(statements, i))
+      if k == KindExportDeclaration || k == KindExportAssignment {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  /// `binder.setExportContextFlag`: ambient containers without export declarations implicitly export.
+  fn setExportContextFlag<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> () {
+    if (self.getFlags(sf, id) & NodeFlagsAmbient) != 0 && !self.hasExportDeclarations(sf, id) {
+      self.addNodeFlags(id, NodeFlagsExportContext)
+    } else {
+      self.clearNodeFlags(id, NodeFlagsExportContext)
+    }
+  }
+
+  effect fn bindModuleDeclaration<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.setExportContextFlag(sf, node)
+    if isAmbientModule(sf, node) {
+      drop run self.declareSymbolAndAddToSymbolTable(sf, node, SymbolFlagsValueModule, SymbolFlagsValueModuleExcludes)
+      return ()
+    }
+    let state = run self.declareModuleSymbol(sf, node)
+    if state != ModuleInstanceStateNonInstantiated {
+      let symbol = self.nodeSymbol(node)
+      let flags = self.symbolFlags(symbol)
+      // If the module was already merged with a function, class, or non-const enum, it is not const-enum-only.
+      let constEnumOnlyModule = (flags & (SymbolFlagsFunction | SymbolFlagsClass | SymbolFlagsRegularEnum)) == 0
+        && state == ModuleInstanceStateConstEnumOnly
+        && !self.isNotConstEnumOnlyModule(symbol)
+      if constEnumOnlyModule {
+        self.setSymbolFlags(symbol, flags | SymbolFlagsConstEnumOnlyModule)
+      } else {
+        self.setSymbolFlags(symbol, flags & ~SymbolFlagsConstEnumOnlyModule)
+        run self.markNotConstEnumOnlyModule(symbol)
+      }
+    }
+  }
+
+  effect fn declareModuleSymbol<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ModuleInstanceState
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let state = getModuleInstanceState(sf, node)
+    let instantiated = state != ModuleInstanceStateNonInstantiated
+    let flags = if instantiated { SymbolFlagsValueModule } else { SymbolFlagsNamespaceModule }
+    let excludes = if instantiated { SymbolFlagsValueModuleExcludes } else { SymbolFlagsNamespaceModuleExcludes }
+    drop run self.declareSymbolAndAddToSymbolTable(sf, node, flags, excludes)
+    return state
+  }
+
+  effect fn bindExportDeclaration<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let containerSym = self.nodeSymbol(self.container)
+    let decl = sf.arena.get(node)
+    if containerSym.isNone() {
+      // Export * in some sort of block construct.
+      let name = run self.getDeclarationName(sf, node)
+      drop run self.bindAnonymousDeclaration(sf, node, SymbolFlagsExportStar, String.view(&name))
+    } else if decl.b.isNone() {
+      // All export * declarations are collected in an __export symbol.
+      let exports = self.exportsOf(containerSym)
+      drop run self.declareSymbol(sf, exports, containerSym, node, SymbolFlagsExportStar, SymbolFlagsNone)
+    } else if kindOf(sf, decl.b) == KindNamespaceExport {
+      let exports = self.exportsOf(containerSym)
+      drop run self.declareSymbol(sf, exports, containerSym, decl.b, SymbolFlagsAlias, SymbolFlagsAliasExcludes)
+    }
+  }
+
+  effect fn bindExportAssignment<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let containerSym = self.nodeSymbol(self.container)
+    if containerSym.isNone() {
+      // Incorrect export assignment in some sort of block construct.
+      let name = run self.getDeclarationName(sf, node)
+      drop run self.bindAnonymousDeclaration(sf, node, SymbolFlagsValue, String.view(&name))
+      return ()
+    }
+    let expr = sf.arena.get(node).a
+    let flags = if isEntityNameExpression(sf, expr) || kindOf(sf, expr) == KindClassExpression {
+      SymbolFlagsAlias
+    } else {
+      SymbolFlagsProperty
+    }
+    let exports = self.exportsOf(containerSym)
+    let symbol = run self.declareSymbol(sf, exports, containerSym, node, flags, SymbolFlagsAll)
+    if sf.arena.get(node).operatorKind == KindEqualsToken {
+      // Ensure export assignments have a ValueDeclaration set.
+      self.setValueDeclaration(sf, symbol, node)
+    }
+  }
+
+  effect fn bindClassLikeDeclaration<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let n = sf.arena.get(node)
+    if n.kind == KindClassDeclaration {
+      run self.bindBlockScopedDeclaration(sf, node, SymbolFlagsClass, SymbolFlagsClassExcludes)
+    } else {
+      let nameText = if n.a.isSome() { sf.nodeText(n.a) } else { InternalSymbolNameClass }
+      drop run self.bindAnonymousDeclaration(sf, node, SymbolFlagsClass, nameText)
+    }
+    let symbol = self.nodeSymbol(node)
+    // Every class automatically contains a static property member named 'prototype'.
+    let prototypeSymbol = run self.newSymbol(SymbolFlagsProperty | SymbolFlagsPrototype, "prototype")
+    let exports = self.exportsOf(symbol)
+    let existing = self.lookupTable(exports, "prototype")
+    if existing.isSome() {
+      let firstDecl = List<NodeId>.get(&List<Symbol>.asSlice(&self.symbols)[u32.toUsize(existing.index)].declarations, 0)
+      run self.report(sf, firstDecl, DiagDuplicateIdentifier, "prototype")
+    }
+    run self.setTableEntry(exports, prototypeSymbol)
+    let slice = List<Symbol>.asMutSlice(&mut self.symbols)
+    slice[u32.toUsize(prototypeSymbol.index)].parent = symbol
+  }
+
+  effect fn bindPropertyOrMethodOrAccessor<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, symbolFlags: SymbolFlags, symbolExcludes: SymbolFlags) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let k = kindOf(sf, node)
+    let pk = kindOf(sf, self.parentOf(node))
+    if self.currentFlow.isSome() && (k == KindMethodDeclaration || k == KindGetAccessor || k == KindSetAccessor)
+      && (pk == KindObjectLiteralExpression || pk == KindClassExpression) {
+      let flow = self.currentFlow
+      self.setFlowNode(node, flow)
+    }
+    drop run self.declareSymbolAndAddToSymbolTable(sf, node, symbolFlags, symbolExcludes)
+  }
+
+  effect fn bindEnumDeclaration<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if (sf.arena.get(node).modifiers & ModifierFlagsConst) != 0 {
+      run self.bindBlockScopedDeclaration(sf, node, SymbolFlagsConstEnum, SymbolFlagsConstEnumExcludes)
+    } else {
+      run self.bindBlockScopedDeclaration(sf, node, SymbolFlagsRegularEnum, SymbolFlagsRegularEnumExcludes)
+    }
+  }
+
+  fn isBlockOrCatchScoped<'src>(self: &Self, sf: &SourceFile<'src>, node: NodeId) -> bool {
+    if (self.getCombinedNodeFlags(sf, node) & NodeFlagsBlockScoped) != 0 {
+      return true
+    }
+    let mut root = node
+    while kindOf(sf, root) == KindBindingElement || isBindingPattern(sf, root) {
+      root = self.parentOf(root)
+    }
+    return kindOf(sf, root) == KindVariableDeclaration && kindOf(sf, self.parentOf(root)) == KindCatchClause
+  }
+
+  fn isPartOfParameterDeclaration<'src>(self: &Self, sf: &SourceFile<'src>, node: NodeId) -> bool {
+    let mut root = node
+    while kindOf(sf, root) == KindBindingElement || isBindingPattern(sf, root) {
+      root = self.parentOf(root)
+    }
+    return kindOf(sf, root) == KindParameter
+  }
+
+  effect fn bindVariableDeclarationOrBindingElement<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let name = sf.arena.get(node).a
+    if name.isNone() || isBindingPattern(sf, name) {
+      return ()
+    }
+    if self.isBlockOrCatchScoped(sf, node) {
+      run self.bindBlockScopedDeclaration(sf, node, SymbolFlagsBlockScopedVariable, SymbolFlagsBlockScopedVariableExcludes)
+    } else if self.isPartOfParameterDeclaration(sf, node) {
+      drop run self.declareSymbolAndAddToSymbolTable(sf, node, SymbolFlagsFunctionScopedVariable, SymbolFlagsParameterExcludes)
+    } else {
+      drop run self.declareSymbolAndAddToSymbolTable(sf, node, SymbolFlagsFunctionScopedVariable, SymbolFlagsFunctionScopedVariableExcludes)
+    }
+  }
+
+  effect fn bindParameter<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let decl = sf.arena.get(node)
+    let parent = self.parentOf(node)
+    if isBindingPattern(sf, decl.a) {
+      let p = sf.arena.get(parent)
+      let mut index: u32 = 0
+      while index < p.list.count && sf.arena.listAt(p.list, index).index != node.index {
+        index = index + 1
+      }
+      let mut name = run String.copy("__")
+      run appendDecimal(&mut name, index)
+      drop run self.bindAnonymousDeclaration(sf, node, SymbolFlagsFunctionScopedVariable, String.view(&name))
+    } else {
+      drop run self.declareSymbolAndAddToSymbolTable(sf, node, SymbolFlagsFunctionScopedVariable, SymbolFlagsParameterExcludes)
+    }
+    // A parameter property also declares a property in the containing class.
+    if (decl.modifiers & ModifierFlagsParameterPropertyModifier) != 0 && kindOf(sf, parent) == KindConstructor {
+      let classSym = self.nodeSymbol(self.parentOf(parent))
+      if classSym.isSome() {
+        let members = self.membersOf(classSym)
+        drop run self.declareSymbol(sf, members, classSym, node, SymbolFlagsProperty, SymbolFlagsPropertyExcludes)
+      }
+    }
+  }
+
+  effect fn bindFunctionExpression<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let flow = self.currentFlow
+    self.setFlowNode(node, flow)
+    let n = sf.arena.get(node)
+    let bindingName = if n.kind == KindFunctionExpression && n.a.isSome() {
+      sf.nodeText(n.a)
+    } else {
+      InternalSymbolNameFunction
+    }
+    drop run self.bindAnonymousDeclaration(sf, node, SymbolFlagsFunction, bindingName)
+  }
+
+  /// Declares the bare parameter expression the bootstrap parser stores in `ArrowFunction.a`.
+  effect fn bindArrowShimParameters<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let k = kindOf(sf, id)
+    if k == KindIdentifier {
+      drop run self.declareSymbolAndAddToSymbolTable(sf, id, SymbolFlagsFunctionScopedVariable, SymbolFlagsParameterExcludes)
+    } else if k == KindBinaryExpression && sf.arena.get(id).operatorKind == KindCommaToken {
+      run self.bindArrowShimParameters(sf, sf.arena.get(id).a)
+      run self.bindArrowShimParameters(sf, sf.arena.get(id).b)
+    } else if k == KindParameter {
+      run self.bind(sf, id)
+    }
+  }
+
+  // ---- Flow graph construction ----
+
+  effect fn createBranchLabel(self: &mut Self) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run self.flow.newFlowNode(FlowFlagsBranchLabel)
+  }
+
+  effect fn createLoopLabel(self: &mut Self) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run self.flow.newFlowNode(FlowFlagsLoopLabel)
+  }
+
+  effect fn createReduceLabel(self: &mut Self, target: FlowId, antecedents: FlowListId, antecedent: FlowId) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = run self.flow.newFlowNodeEx(FlowFlagsReduceLabel, NodeId.none(), antecedent)
+    let mut f = self.flow.get(id)
+    f.reduceTarget = target
+    f.reduceAntecedents = antecedents
+    self.flow.set(id, f)
+    return id
+  }
+
+  fn setFlowNodeReferenced(self: &mut Self, flow: FlowId) -> () {
+    // On first reference we set the Referenced flag, thereafter we set the Shared flag.
+    if !self.flow.hasFlags(flow, FlowFlagsReferenced) {
+      self.flow.addFlags(flow, FlowFlagsReferenced)
+    } else {
+      self.flow.addFlags(flow, FlowFlagsShared)
+    }
+  }
+
+  effect fn createFlowCondition<'src>(self: &mut Self, sf: &SourceFile<'src>, flags: FlowFlags, antecedent: FlowId, expression: NodeId) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.flow.hasFlags(antecedent, FlowFlagsUnreachable) {
+      return antecedent
+    }
+    if expression.isNone() {
+      if (flags & FlowFlagsTrueCondition) != 0 {
+        return antecedent
+      }
+      return self.unreachableFlow
+    }
+    let ek = kindOf(sf, expression)
+    let parent = self.parentOf(expression)
+    let parentIsNullishCoalesce = kindOf(sf, parent) == KindBinaryExpression
+      && sf.arena.get(parent).operatorKind == KindQuestionQuestionToken
+    if (ek == KindTrueKeyword && (flags & FlowFlagsFalseCondition) != 0
+      || ek == KindFalseKeyword && (flags & FlowFlagsTrueCondition) != 0)
+      && !parentIsNullishCoalesce {
+      return self.unreachableFlow
+    }
+    if !isNarrowingExpression(sf, expression) {
+      return antecedent
+    }
+    self.setFlowNodeReferenced(antecedent)
+    return run self.flow.newFlowNodeEx(flags, expression, antecedent)
+  }
+
+  effect fn createFlowMutation(self: &mut Self, flags: FlowFlags, antecedent: FlowId, node: NodeId) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.setFlowNodeReferenced(antecedent)
+    self.hasFlowEffects = true
+    let result = run self.flow.newFlowNodeEx(flags, node, antecedent)
+    if self.currentExceptionTarget.isSome() {
+      let exceptionTarget = self.currentExceptionTarget
+      run self.addAntecedent(exceptionTarget, result)
+    }
+    return result
+  }
+
+  effect fn createFlowSwitchClause(self: &mut Self, antecedent: FlowId, switchStatement: NodeId, clauseStart: u32, clauseEnd: u32) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.setFlowNodeReferenced(antecedent)
+    let id = run self.flow.newFlowNodeEx(FlowFlagsSwitchClause, switchStatement, antecedent)
+    let mut f = self.flow.get(id)
+    f.clauseStart = clauseStart
+    f.clauseEnd = clauseEnd
+    self.flow.set(id, f)
+    return id
+  }
+
+  effect fn createFlowCall(self: &mut Self, antecedent: FlowId, node: NodeId) -> FlowId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.setFlowNodeReferenced(antecedent)
+    self.hasFlowEffects = true
+    return run self.flow.newFlowNodeEx(FlowFlagsCall, node, antecedent)
+  }
+
+  effect fn combineFlowLists(self: &mut Self, head: FlowListId, tail: FlowListId) -> FlowListId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if head.isNone() {
+      return tail
+    }
+    let entry = self.flow.getList(head)
+    let rest = run self.combineFlowLists(entry.next, tail)
+    return run self.flow.newFlowList(entry.flow, rest)
+  }
+
+  effect fn addAntecedent(self: &mut Self, label: FlowId, antecedent: FlowId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.flow.hasFlags(antecedent, FlowFlagsUnreachable) {
+      return ()
+    }
+    // If antecedent isn't already on the Antecedents list, add it to the end of the list.
+    let mut last = FlowListId.none()
+    let mut list = self.flow.get(label).antecedents
+    while list.isSome() {
+      let entry = self.flow.getList(list)
+      if entry.flow.equals(antecedent) {
+        return ()
+      }
+      last = list
+      list = entry.next
+    }
+    let added = run self.flow.newFlowList(antecedent, FlowListId.none())
+    if last.isNone() {
+      let mut f = self.flow.get(label)
+      f.antecedents = added
+      self.flow.set(label, f)
+    } else {
+      self.flow.setListNext(last, added)
+    }
+    self.setFlowNodeReferenced(antecedent)
+  }
+
+  fn finishFlowLabel(self: &Self, label: FlowId) -> FlowId {
+    let antecedents = self.flow.get(label).antecedents
+    if antecedents.isNone() {
+      return self.unreachableFlow
+    }
+    let first = self.flow.getList(antecedents)
+    if first.next.isNone() {
+      return first.flow
+    }
+    return label
+  }
+
+  fn isUnreachableFlow(self: &Self, flow: FlowId) -> bool {
+    return flow.equals(self.unreachableFlow)
+  }
+
+  // ---- bind ----
 
   effect fn bindList<'src>(self: &mut Self, sf: &SourceFile<'src>, list: NodeList) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
     let mut i: u32 = 0
     while i < list.count {
-      let child = sf.arena.listAt(list, i)
-      run self.bindNode(sf, child)
+      run self.bind(sf, sf.arena.listAt(list, i))
       i = i + 1
     }
   }
 
-  effect fn bindNode<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+  /// `binder.bind`: declare the node's symbol, then recurse into children (as a container if needed).
+  effect fn bind<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
     if id.isNone() {
       return ()
     }
-    let node: Node = sf.arena.get(id)
+    let node = sf.arena.get(id)
     let k = node.kind
-    let isExported = (node.modifiers & ModifierFlagsExport) != 0
-
-    if k == KindSourceFile {
-      let prev = run self.pushScope(id)
-      run self.bindList(sf, node.list)
-      self.popScope(prev)
-      return ()
-    }
-
-    if k == KindBlock {
-      let prev = run self.pushScope(id)
-      run self.bindList(sf, node.list)
-      self.popScope(prev)
-      return ()
-    }
-
-    if k == KindVariableStatement {
-      let listNode = sf.arena.get(node.a)
-      let isBlockScoped = (listNode.flags & NodeFlagsBlockScoped) != 0
-      let flags = if isBlockScoped { SymbolFlagsBlockScopedVariable } else { SymbolFlagsFunctionScopedVariable }
-      let mut i: u32 = 0
-      while i < listNode.list.count {
-        let declId = sf.arena.listAt(listNode.list, i)
-        let decl = sf.arena.get(declId)
-        let name = sf.nodeText(decl.a)
-        drop run self.declareSymbol(name, flags, declId, decl.pos, isExported)
-        run self.bindNode(sf, decl.c)
-        i = i + 1
+    if k == KindIdentifier {
+      let flow = self.currentFlow
+      self.setFlowNode(id, flow)
+    } else if k == KindThisKeyword || k == KindSuperKeyword {
+      if k == KindThisKeyword {
+        self.seenThisKeyword = true
       }
-      return ()
-    }
-
-    if k == KindFunctionDeclaration {
-      let name = sf.nodeText(node.a)
-      drop run self.declareSymbol(name, SymbolFlagsFunction, id, node.pos, isExported)
-      let prev = run self.pushScope(id)
-      let mut i: u32 = 0
-      while i < node.list.count {
-        let paramId = sf.arena.listAt(node.list, i)
-        let p = sf.arena.get(paramId)
-        let pname = sf.nodeText(p.a)
-        drop run self.declareSymbol(pname, SymbolFlagsFunctionScopedVariable, paramId, p.pos, false)
-        i = i + 1
+      let flow2 = self.currentFlow
+      self.setFlowNode(id, flow2)
+    } else if k == KindMetaProperty {
+      let flow3 = self.currentFlow
+      self.setFlowNode(id, flow3)
+    } else if k == KindPropertyAccessExpression || k == KindElementAccessExpression {
+      if self.currentFlow.isSome() && isNarrowableReference(sf, id) {
+        let flow4 = self.currentFlow
+        self.setFlowNode(id, flow4)
       }
-      run self.bindNode(sf, node.c)
-      self.popScope(prev)
+    } else if k == KindParameter {
+      run self.bindParameter(sf, id)
+    } else if k == KindVariableDeclaration {
+      run self.bindVariableDeclarationOrBindingElement(sf, id)
+    } else if k == KindBindingElement {
+      let flow5 = self.currentFlow
+      self.setFlowNode(id, flow5)
+      run self.bindVariableDeclarationOrBindingElement(sf, id)
+    } else if k == KindPropertyDeclaration || k == KindPropertySignature {
+      run self.bindPropertyOrMethodOrAccessor(sf, id, SymbolFlagsProperty, SymbolFlagsPropertyExcludes)
+    } else if k == KindPropertyAssignment || k == KindShorthandPropertyAssignment {
+      run self.bindPropertyOrMethodOrAccessor(sf, id, SymbolFlagsProperty, SymbolFlagsPropertyExcludes)
+    } else if k == KindEnumMember {
+      run self.bindPropertyOrMethodOrAccessor(sf, id, SymbolFlagsEnumMember, SymbolFlagsEnumMemberExcludes)
+    } else if k == KindCallSignature || k == KindConstructSignature || k == KindIndexSignature {
+      drop run self.declareSymbolAndAddToSymbolTable(sf, id, SymbolFlagsSignature, SymbolFlagsNone)
+    } else if k == KindMethodDeclaration || k == KindMethodSignature {
+      let pk = kindOf(sf, self.parentOf(id))
+      let excludes = if pk == KindObjectLiteralExpression { SymbolFlagsValue } else { SymbolFlagsMethodExcludes }
+      run self.bindPropertyOrMethodOrAccessor(sf, id, SymbolFlagsMethod, excludes)
+    } else if k == KindFunctionDeclaration {
+      run self.bindBlockScopedDeclaration(sf, id, SymbolFlagsFunction, SymbolFlagsFunctionExcludes)
+    } else if k == KindConstructor {
+      drop run self.declareSymbolAndAddToSymbolTable(sf, id, SymbolFlagsConstructor, SymbolFlagsNone)
+    } else if k == KindGetAccessor {
+      run self.bindPropertyOrMethodOrAccessor(sf, id, SymbolFlagsGetAccessor, SymbolFlagsGetAccessorExcludes)
+    } else if k == KindSetAccessor {
+      run self.bindPropertyOrMethodOrAccessor(sf, id, SymbolFlagsSetAccessor, SymbolFlagsSetAccessorExcludes)
+    } else if k == KindFunctionType || k == KindConstructorType {
+      // bindFunctionOrConstructorType: a signature symbol inside an anonymous type literal symbol.
+      drop run self.bindAnonymousDeclaration(sf, id, SymbolFlagsSignature, if k == KindFunctionType { InternalSymbolNameCall } else { InternalSymbolNameNew })
+    } else if k == KindTypeLiteral || k == KindMappedType {
+      drop run self.bindAnonymousDeclaration(sf, id, SymbolFlagsTypeLiteral, InternalSymbolNameType)
+    } else if k == KindObjectLiteralExpression {
+      drop run self.bindAnonymousDeclaration(sf, id, SymbolFlagsObjectLiteral, InternalSymbolNameObject)
+    } else if k == KindFunctionExpression || k == KindArrowFunction {
+      run self.bindFunctionExpression(sf, id)
+    } else if k == KindClassExpression || k == KindClassDeclaration {
+      run self.bindClassLikeDeclaration(sf, id)
+    } else if k == KindInterfaceDeclaration {
+      run self.bindBlockScopedDeclaration(sf, id, SymbolFlagsInterface, SymbolFlagsInterfaceExcludes)
+    } else if k == KindTypeAliasDeclaration {
+      run self.bindBlockScopedDeclaration(sf, id, SymbolFlagsTypeAlias, SymbolFlagsTypeAliasExcludes)
+    } else if k == KindEnumDeclaration {
+      run self.bindEnumDeclaration(sf, id)
+    } else if k == KindModuleDeclaration {
+      run self.bindModuleDeclaration(sf, id)
+    } else if k == KindImportEqualsDeclaration || k == KindNamespaceImport || k == KindImportSpecifier
+      || k == KindExportSpecifier {
+      drop run self.declareSymbolAndAddToSymbolTable(sf, id, SymbolFlagsAlias, SymbolFlagsAliasExcludes)
+    } else if k == KindImportClause {
+      if node.a.isSome() {
+        drop run self.declareSymbolAndAddToSymbolTable(sf, id, SymbolFlagsAlias, SymbolFlagsAliasExcludes)
+      }
+    } else if k == KindExportDeclaration {
+      run self.bindExportDeclaration(sf, id)
+    } else if k == KindExportAssignment {
+      run self.bindExportAssignment(sf, id)
+    } else if k == KindSourceFile {
+      run self.bindSourceFileIfExternalModule(sf)
+    }
+    // Recurse into non-token children; containers save and restore binder state around them.
+    if k > KindLastToken {
+      let containerFlags = getContainerFlags(sf, &self.parents, id)
+      if containerFlags == ContainerFlagsNone {
+        run self.bindChildren(sf, id)
+      } else {
+        run self.bindContainer(sf, id, containerFlags)
+      }
+    }
+  }
+
+  /// `binder.bindContainer`.
+  effect fn bindContainer<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId, containerFlags: ContainerFlags) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let saveContainer = self.container
+    let saveThisContainer = self.thisContainer
+    let savedBlockScopeContainer = self.blockScopeContainer
+    let saveScope = self.currentScope
+    if (containerFlags & ContainerFlagsIsContainer) != 0 {
+      self.container = id
+      self.blockScopeContainer = id
+      if (containerFlags & ContainerFlagsHasLocals) != 0 {
+        drop run self.pushScope(id)
+        // The checker addresses a function body block by its own id; alias it to the function's locals.
+        if (containerFlags & ContainerFlagsIsFunctionLike) != 0 && kindOf(sf, node.c) == KindBlock {
+          List<u32>.set(&mut self.nodeScopes, u32.toUsize(node.c.index), self.currentScope)
+        }
+      }
+    } else if (containerFlags & ContainerFlagsIsBlockScopedContainer) != 0 {
+      self.blockScopeContainer = id
+      drop run self.pushScope(id)
+    }
+    if (containerFlags & ContainerFlagsIsThisContainer) != 0 {
+      self.thisContainer = id
+    }
+    if (containerFlags & ContainerFlagsIsControlFlowContainer) != 0 {
+      let saveCurrentFlow = self.currentFlow
+      let saveBreakTarget = self.currentBreakTarget
+      let saveContinueTarget = self.currentContinueTarget
+      let saveReturnTarget = self.currentReturnTarget
+      let saveExceptionTarget = self.currentExceptionTarget
+      let saveActiveLabelBase = self.activeLabelBase
+      let saveHasExplicitReturn = self.hasExplicitReturn
+      let saveSeenThisKeyword = self.seenThisKeyword
+      let isGeneratorFunctionExpression = node.kind == KindFunctionExpression && node.operatorKind == KindAsteriskToken
+      let isImmediatelyInvoked = ((containerFlags & ContainerFlagsIsFunctionExpression) != 0
+        && (node.modifiers & ModifierFlagsAsync) == 0
+        && !isGeneratorFunctionExpression
+        && self.getImmediatelyInvokedFunctionExpression(sf, id).isSome())
+        || node.kind == KindClassStaticBlockDeclaration
+      // A non-async, non-generator IIFE is part of the containing control flow. Return statements
+      // behave like break statements that exit to a label just past the statement body.
+      if !isImmediatelyInvoked {
+        let flowStart = run self.flow.newFlowNode(FlowFlagsStart)
+        if (containerFlags & (ContainerFlagsIsFunctionExpression | ContainerFlagsIsObjectLiteralOrClassExpressionMethodOrAccessor)) != 0 {
+          let mut f = self.flow.get(flowStart)
+          f.node = id
+          self.flow.set(flowStart, f)
+        }
+        self.currentFlow = flowStart
+      }
+      // IIFEs and constructors get a return control flow graph.
+      if isImmediatelyInvoked || node.kind == KindConstructor {
+        self.currentReturnTarget = run self.createBranchLabel()
+      } else {
+        self.currentReturnTarget = FlowId.none()
+      }
+      self.currentExceptionTarget = FlowId.none()
+      self.currentBreakTarget = FlowId.none()
+      self.currentContinueTarget = FlowId.none()
+      self.activeLabelBase = List<ActiveLabel>.length(&self.activeLabels)
+      self.hasExplicitReturn = false
+      self.seenThisKeyword = false
+      run self.bindChildren(sf, id)
+      self.clearNodeFlags(id, NodeFlagsHasImplicitReturn | NodeFlagsHasExplicitReturn | NodeFlagsContainsThis)
+      if !self.flow.hasFlags(self.currentFlow, FlowFlagsUnreachable)
+        && (containerFlags & ContainerFlagsIsFunctionLike) != 0 && node.c.isSome() {
+        self.addNodeFlags(id, NodeFlagsHasImplicitReturn)
+        if self.hasExplicitReturn {
+          self.addNodeFlags(id, NodeFlagsHasExplicitReturn)
+        }
+        List<FlowId>.set(&mut self.nodeEndFlowNodes, u32.toUsize(id.index), self.currentFlow)
+      }
+      if self.seenThisKeyword {
+        self.addNodeFlags(id, NodeFlagsContainsThis)
+      }
+      if self.currentReturnTarget.isSome() {
+        let returnTarget = self.currentReturnTarget
+        let flow2 = self.currentFlow
+        run self.addAntecedent(returnTarget, flow2)
+        self.currentFlow = self.finishFlowLabel(self.currentReturnTarget)
+        if node.kind == KindConstructor || node.kind == KindClassStaticBlockDeclaration
+          || node.kind == KindFunctionExpression || node.kind == KindFunctionDeclaration {
+          List<FlowId>.set(&mut self.nodeReturnFlowNodes, u32.toUsize(id.index), self.currentFlow)
+        }
+      }
+      if !isImmediatelyInvoked {
+        self.currentFlow = saveCurrentFlow
+      }
+      self.currentBreakTarget = saveBreakTarget
+      self.currentContinueTarget = saveContinueTarget
+      self.currentReturnTarget = saveReturnTarget
+      self.currentExceptionTarget = saveExceptionTarget
+      self.activeLabelBase = saveActiveLabelBase
+      self.hasExplicitReturn = saveHasExplicitReturn
+      if (containerFlags & ContainerFlagsPropagatesThisKeyword) != 0 {
+        self.seenThisKeyword = saveSeenThisKeyword || self.seenThisKeyword
+      } else {
+        self.seenThisKeyword = saveSeenThisKeyword
+      }
+    } else if (containerFlags & ContainerFlagsIsInterface) != 0 {
+      let saveSeenThisKeyword = self.seenThisKeyword
+      self.seenThisKeyword = false
+      run self.bindChildren(sf, id)
+      if self.seenThisKeyword {
+        self.addNodeFlags(id, NodeFlagsContainsThis)
+      } else {
+        self.clearNodeFlags(id, NodeFlagsContainsThis)
+      }
+      self.seenThisKeyword = saveSeenThisKeyword
+    } else {
+      run self.bindChildren(sf, id)
+    }
+    self.container = saveContainer
+    self.thisContainer = saveThisContainer
+    self.blockScopeContainer = savedBlockScopeContainer
+    self.popScope(saveScope)
+  }
+
+  /// `ast.GetImmediatelyInvokedFunctionExpression`.
+  fn getImmediatelyInvokedFunctionExpression<'src>(self: &Self, sf: &SourceFile<'src>, fnNode: NodeId) -> NodeId {
+    let k = kindOf(sf, fnNode)
+    if k != KindFunctionExpression && k != KindArrowFunction {
+      return NodeId.none()
+    }
+    let mut prev = fnNode
+    let mut parent = self.parentOf(fnNode)
+    while kindOf(sf, parent) == KindParenthesizedExpression {
+      prev = parent
+      parent = self.parentOf(parent)
+    }
+    if kindOf(sf, parent) == KindCallExpression && sf.arena.get(parent).a.index == prev.index {
+      return parent
+    }
+    return NodeId.none()
+  }
+
+  /// `binder.bindChildren`.
+  effect fn bindChildren<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let saveInAssignmentPattern = self.inAssignmentPattern
+    // Most nodes aren't valid in an assignment pattern, so clear the value here and set it again
+    // before descending into nodes that can be part of an assignment pattern.
+    self.inAssignmentPattern = false
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if self.isUnreachableFlow(self.currentFlow) {
+      self.setFlowNode(id, FlowId.none())
+      if isPotentiallyExecutableNode(sf, id) {
+        self.addNodeFlags(id, NodeFlagsUnreachable)
+      }
+      run self.bindEachChild(sf, id)
+      self.inAssignmentPattern = saveInAssignmentPattern
       return ()
     }
-
-    if k == KindInterfaceDeclaration {
-      let name = sf.nodeText(node.a)
-      drop run self.declareSymbol(name, SymbolFlagsInterface, id, node.pos, isExported)
-      return ()
+    if KindFirstStatement <= k && k <= KindLastStatement {
+      let flow = self.currentFlow
+      self.setFlowNode(id, flow)
     }
-
-    if k == KindTypeAliasDeclaration {
-      let name = sf.nodeText(node.a)
-      drop run self.declareSymbol(name, SymbolFlagsTypeAlias, id, node.pos, isExported)
-      return ()
+    if k == KindWhileStatement {
+      run self.bindWhileStatement(sf, id)
+    } else if k == KindDoStatement {
+      run self.bindDoStatement(sf, id)
+    } else if k == KindForStatement {
+      run self.bindForStatement(sf, id)
+    } else if k == KindForInStatement || k == KindForOfStatement {
+      run self.bindForInOrForOfStatement(sf, id)
+    } else if k == KindIfStatement {
+      run self.bindIfStatement(sf, id)
+    } else if k == KindReturnStatement {
+      run self.bindReturnStatement(sf, id)
+    } else if k == KindThrowStatement {
+      run self.bindThrowStatement(sf, id)
+    } else if k == KindBreakStatement {
+      let breakTarget = self.currentBreakTarget
+      run self.bindBreakOrContinueStatement(sf, node.a, breakTarget, true)
+    } else if k == KindContinueStatement {
+      let continueTarget = self.currentContinueTarget
+      run self.bindBreakOrContinueStatement(sf, node.a, continueTarget, false)
+    } else if k == KindTryStatement {
+      run self.bindTryStatement(sf, id)
+    } else if k == KindSwitchStatement {
+      run self.bindSwitchStatement(sf, id)
+    } else if k == KindCaseBlock {
+      run self.bindCaseBlock(sf, id)
+    } else if k == KindCaseClause || k == KindDefaultClause {
+      run self.bindCaseOrDefaultClause(sf, id)
+    } else if k == KindExpressionStatement {
+      run self.bind(sf, node.a)
+      run self.maybeBindExpressionFlowIfCall(sf, node.a)
+    } else if k == KindLabeledStatement {
+      run self.bindLabeledStatement(sf, id)
+    } else if k == KindPrefixUnaryExpression {
+      run self.bindPrefixUnaryExpressionFlow(sf, id)
+    } else if k == KindPostfixUnaryExpression {
+      run self.bindEachChild(sf, id)
+      if node.operatorKind == KindPlusPlusToken || node.operatorKind == KindMinusMinusToken {
+        run self.bindAssignmentTargetFlow(sf, node.a)
+      }
+    } else if k == KindBinaryExpression {
+      if node.operatorKind == KindEqualsToken
+        && (kindOf(sf, node.a) == KindObjectLiteralExpression || kindOf(sf, node.a) == KindArrayLiteralExpression) {
+        // Carry over whether we are in an assignment pattern.
+        self.inAssignmentPattern = saveInAssignmentPattern
+        run self.bindDestructuringAssignmentFlow(sf, id)
+        return ()
+      }
+      run self.bindBinaryExpressionFlow(sf, id)
+    } else if k == KindDeleteExpression {
+      run self.bindEachChild(sf, id)
+      if kindOf(sf, node.a) == KindPropertyAccessExpression {
+        run self.bindAssignmentTargetFlow(sf, node.a)
+      }
+    } else if k == KindConditionalExpression {
+      run self.bindConditionalExpressionFlow(sf, id)
+    } else if k == KindVariableDeclaration {
+      run self.bindEachChild(sf, id)
+      if node.c.isSome() || self.isForInOrOfStatement(sf, self.parentOf(self.parentOf(id))) {
+        run self.bindInitializedVariableFlow(sf, id)
+      }
+    } else if k == KindCallExpression {
+      run self.bindCallExpressionFlow(sf, id)
+    } else if k == KindSourceFile || k == KindBlock || k == KindModuleBlock {
+      run self.bindEachStatementFunctionsFirst(sf, node.list)
+    } else if k == KindBindingElement {
+      // The initializer is evaluated before the binding pattern.
+      run self.bind(sf, node.b)
+      run self.bindInitializer(sf, node.c)
+      run self.bind(sf, node.a)
+    } else if k == KindParameter {
+      run self.bind(sf, node.b)
+      run self.bindInitializer(sf, node.c)
+      run self.bind(sf, node.a)
+    } else if k == KindObjectLiteralExpression || k == KindArrayLiteralExpression || k == KindPropertyAssignment
+      || k == KindSpreadElement {
+      self.inAssignmentPattern = saveInAssignmentPattern
+      run self.bindEachChild(sf, id)
+    } else {
+      run self.bindEachChild(sf, id)
     }
+    self.inAssignmentPattern = saveInAssignmentPattern
+  }
 
-    if k == KindClassDeclaration {
-      let name = sf.nodeText(node.a)
-      drop run self.declareSymbol(name, SymbolFlagsClass, id, node.pos, isExported)
-      let prev = run self.pushScope(id)
+  fn isForInOrOfStatement<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> bool {
+    let k = kindOf(sf, id)
+    return k == KindForInStatement || k == KindForOfStatement
+  }
+
+  /// `Node.ForEachChild` in source order for the slot layout above.
+  effect fn bindEachChild<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if isFunctionLikeKind(k) {
+      if k == KindArrowFunction {
+        run self.bindArrowShimParameters(sf, node.a)
+      } else {
+        run self.bind(sf, node.a)
+      }
+      run self.bindList(sf, node.list2)
       run self.bindList(sf, node.list)
-      self.popScope(prev)
+      run self.bind(sf, node.b)
+      run self.bind(sf, node.c)
       return ()
     }
-
-    if k == KindEnumDeclaration {
-      let name = sf.nodeText(node.a)
-      drop run self.declareSymbol(name, SymbolFlagsRegularEnum, id, node.pos, isExported)
+    if k == KindDoStatement || k == KindForStatement {
+      // Statement slots precede expression slots only in source order; flow binders handle these.
+      run self.bind(sf, node.a)
+      run self.bind(sf, node.b)
+      run self.bind(sf, node.c)
+      run self.bindList(sf, node.list)
       return ()
     }
-
-    if k == KindFunctionExpression || k == KindArrowFunction {
-      let prev = run self.pushScope(id)
-      let mut i: u32 = 0
-      while i < node.list.count {
-        let paramId = sf.arena.listAt(node.list, i)
-        let p = sf.arena.get(paramId)
-        let pname = sf.nodeText(p.a)
-        drop run self.declareSymbol(pname, SymbolFlagsFunctionScopedVariable, paramId, p.pos, false)
-        i = i + 1
-      }
-      run self.bindNode(sf, node.c)
-      self.popScope(prev)
-      return ()
-    }
-
-    if k == KindIfStatement {
-      run self.bindNode(sf, node.a)
-      run self.bindNode(sf, node.b)
-      run self.bindNode(sf, node.c)
-      return ()
-    }
-
-    if k == KindWhileStatement || k == KindForStatement || k == KindTryStatement {
-      run self.bindNode(sf, node.a)
-      run self.bindNode(sf, node.b)
-      run self.bindNode(sf, node.c)
-      return ()
-    }
-
-    // Generic child walk for expressions/statements
-    run self.bindNode(sf, node.a)
-    run self.bindNode(sf, node.b)
-    run self.bindNode(sf, node.c)
+    run self.bind(sf, node.a)
+    run self.bind(sf, node.b)
+    run self.bind(sf, node.c)
+    run self.bindList(sf, node.list2)
     run self.bindList(sf, node.list)
+  }
+
+  effect fn bindEachStatementFunctionsFirst<'src>(self: &mut Self, sf: &SourceFile<'src>, statements: NodeList) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut i: u32 = 0
+    while i < statements.count {
+      let s = sf.arena.listAt(statements, i)
+      if kindOf(sf, s) == KindFunctionDeclaration {
+        run self.bind(sf, s)
+      }
+      i = i + 1
+    }
+    let mut j: u32 = 0
+    while j < statements.count {
+      let s = sf.arena.listAt(statements, j)
+      if kindOf(sf, s) != KindFunctionDeclaration {
+        run self.bind(sf, s)
+      }
+      j = j + 1
+    }
+  }
+
+  fn setContinueTarget<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId, target: FlowId) -> FlowId {
+    let mut idx = List<ActiveLabel>.length(&self.activeLabels)
+    let mut node = id
+    while idx > self.activeLabelBase && kindOf(sf, self.parentOf(node)) == KindLabeledStatement {
+      let mut label = List<ActiveLabel>.get(&self.activeLabels, idx - 1)
+      label.continueTarget = target
+      List<ActiveLabel>.set(&mut self.activeLabels, idx - 1, label)
+      idx = idx - 1
+      node = self.parentOf(node)
+    }
+    return target
+  }
+
+  effect fn bindCondition<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, trueTarget: FlowId, falseTarget: FlowId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let savedTrueTarget = self.currentTrueTarget
+    let savedFalseTarget = self.currentFalseTarget
+    self.currentTrueTarget = trueTarget
+    self.currentFalseTarget = falseTarget
+    run self.bind(sf, node)
+    self.currentTrueTarget = savedTrueTarget
+    self.currentFalseTarget = savedFalseTarget
+    if node.isNone() || !isLogicalAssignmentExpression(sf, node) && !isLogicalExpression(sf, node) {
+      let flow = self.currentFlow
+      let t = run self.createFlowCondition(sf, FlowFlagsTrueCondition, flow, node)
+      run self.addAntecedent(trueTarget, t)
+      let flow2 = self.currentFlow
+      let f = run self.createFlowCondition(sf, FlowFlagsFalseCondition, flow2, node)
+      run self.addAntecedent(falseTarget, f)
+    }
+  }
+
+  effect fn bindIterativeStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, node: NodeId, breakTarget: FlowId, continueTarget: FlowId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let saveBreakTarget = self.currentBreakTarget
+    let saveContinueTarget = self.currentContinueTarget
+    self.currentBreakTarget = breakTarget
+    self.currentContinueTarget = continueTarget
+    run self.bind(sf, node)
+    self.currentBreakTarget = saveBreakTarget
+    self.currentContinueTarget = saveContinueTarget
+  }
+
+  effect fn bindAssignmentTargetFlow<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let k = kindOf(sf, id)
+    if k == KindArrayLiteralExpression {
+      let node = sf.arena.get(id)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        let e = sf.arena.listAt(node.list, i)
+        if kindOf(sf, e) == KindSpreadElement {
+          run self.bindAssignmentTargetFlow(sf, sf.arena.get(e).a)
+        } else {
+          run self.bindDestructuringTargetFlow(sf, e)
+        }
+        i = i + 1
+      }
+    } else if k == KindObjectLiteralExpression {
+      let node = sf.arena.get(id)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        let p = sf.arena.listAt(node.list, i)
+        let pk = kindOf(sf, p)
+        if pk == KindPropertyAssignment {
+          run self.bindDestructuringTargetFlow(sf, sf.arena.get(p).b)
+        } else if pk == KindShorthandPropertyAssignment || pk == KindSpreadAssignment {
+          run self.bindAssignmentTargetFlow(sf, sf.arena.get(p).a)
+        }
+        i = i + 1
+      }
+    } else if isNarrowableReference(sf, id) {
+      let flow = self.currentFlow
+      self.currentFlow = run self.createFlowMutation(FlowFlagsAssignment, flow, id)
+    }
+  }
+
+  effect fn bindDestructuringTargetFlow<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if kindOf(sf, id) == KindBinaryExpression && sf.arena.get(id).operatorKind == KindEqualsToken {
+      run self.bindAssignmentTargetFlow(sf, sf.arena.get(id).a)
+    } else {
+      run self.bindAssignmentTargetFlow(sf, id)
+    }
+  }
+
+  effect fn bindWhileStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(id)
+    let loop = run self.createLoopLabel()
+    let preWhileLabel = self.setContinueTarget(sf, id, loop)
+    let preBodyLabel = run self.createBranchLabel()
+    let postWhileLabel = run self.createBranchLabel()
+    let flow = self.currentFlow
+    run self.addAntecedent(preWhileLabel, flow)
+    self.currentFlow = preWhileLabel
+    run self.bindCondition(sf, stmt.a, preBodyLabel, postWhileLabel)
+    self.currentFlow = self.finishFlowLabel(preBodyLabel)
+    run self.bindIterativeStatement(sf, stmt.b, postWhileLabel, preWhileLabel)
+    let flow2 = self.currentFlow
+    run self.addAntecedent(preWhileLabel, flow2)
+    self.currentFlow = self.finishFlowLabel(postWhileLabel)
+  }
+
+  effect fn bindDoStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(id)
+    let preDoLabel = run self.createLoopLabel()
+    let branch = run self.createBranchLabel()
+    let preConditionLabel = self.setContinueTarget(sf, id, branch)
+    let postDoLabel = run self.createBranchLabel()
+    let flow = self.currentFlow
+    run self.addAntecedent(preDoLabel, flow)
+    self.currentFlow = preDoLabel
+    run self.bindIterativeStatement(sf, stmt.a, postDoLabel, preConditionLabel)
+    let flow2 = self.currentFlow
+    run self.addAntecedent(preConditionLabel, flow2)
+    self.currentFlow = self.finishFlowLabel(preConditionLabel)
+    run self.bindCondition(sf, stmt.b, preDoLabel, postDoLabel)
+    self.currentFlow = self.finishFlowLabel(postDoLabel)
+  }
+
+  effect fn bindForStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(id)
+    let loop = run self.createLoopLabel()
+    let preLoopLabel = self.setContinueTarget(sf, id, loop)
+    let preBodyLabel = run self.createBranchLabel()
+    let preIncrementorLabel = run self.createBranchLabel()
+    let postLoopLabel = run self.createBranchLabel()
+    run self.bind(sf, stmt.a)
+    let flow = self.currentFlow
+    run self.addAntecedent(preLoopLabel, flow)
+    self.currentFlow = preLoopLabel
+    run self.bindCondition(sf, stmt.b, preBodyLabel, postLoopLabel)
+    self.currentFlow = self.finishFlowLabel(preBodyLabel)
+    let body = if stmt.list.count > 0 { sf.arena.listAt(stmt.list, 0) } else { NodeId.none() }
+    run self.bindIterativeStatement(sf, body, postLoopLabel, preIncrementorLabel)
+    let flow2 = self.currentFlow
+    run self.addAntecedent(preIncrementorLabel, flow2)
+    self.currentFlow = self.finishFlowLabel(preIncrementorLabel)
+    run self.bind(sf, stmt.c)
+    let flow3 = self.currentFlow
+    run self.addAntecedent(preLoopLabel, flow3)
+    self.currentFlow = self.finishFlowLabel(postLoopLabel)
+  }
+
+  effect fn bindForInOrForOfStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(id)
+    let loop = run self.createLoopLabel()
+    let preLoopLabel = self.setContinueTarget(sf, id, loop)
+    let postLoopLabel = run self.createBranchLabel()
+    run self.bind(sf, stmt.b)
+    let flow = self.currentFlow
+    run self.addAntecedent(preLoopLabel, flow)
+    self.currentFlow = preLoopLabel
+    let flow2 = self.currentFlow
+    run self.addAntecedent(postLoopLabel, flow2)
+    run self.bind(sf, stmt.a)
+    if kindOf(sf, stmt.a) != KindVariableDeclarationList {
+      run self.bindAssignmentTargetFlow(sf, stmt.a)
+    }
+    run self.bindIterativeStatement(sf, stmt.c, postLoopLabel, preLoopLabel)
+    let flow3 = self.currentFlow
+    run self.addAntecedent(preLoopLabel, flow3)
+    self.currentFlow = self.finishFlowLabel(postLoopLabel)
+  }
+
+  effect fn bindIfStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(id)
+    let thenLabel = run self.createBranchLabel()
+    let elseLabel = run self.createBranchLabel()
+    let postIfLabel = run self.createBranchLabel()
+    run self.bindCondition(sf, stmt.a, thenLabel, elseLabel)
+    self.currentFlow = self.finishFlowLabel(thenLabel)
+    run self.bind(sf, stmt.b)
+    let flow = self.currentFlow
+    run self.addAntecedent(postIfLabel, flow)
+    self.currentFlow = self.finishFlowLabel(elseLabel)
+    run self.bind(sf, stmt.c)
+    let flow2 = self.currentFlow
+    run self.addAntecedent(postIfLabel, flow2)
+    self.currentFlow = self.finishFlowLabel(postIfLabel)
+  }
+
+  effect fn bindReturnStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.bind(sf, sf.arena.get(id).a)
+    if self.currentReturnTarget.isSome() {
+      let returnTarget = self.currentReturnTarget
+      let flow = self.currentFlow
+      run self.addAntecedent(returnTarget, flow)
+    }
+    self.currentFlow = self.unreachableFlow
+    self.hasExplicitReturn = true
+    self.hasFlowEffects = true
+  }
+
+  effect fn bindThrowStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.bind(sf, sf.arena.get(id).a)
+    self.currentFlow = self.unreachableFlow
+    self.hasFlowEffects = true
+  }
+
+  effect fn bindBreakOrContinueStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, label: NodeId, currentTarget: FlowId, isBreak: bool) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.bind(sf, label)
+    if label.isSome() {
+      let name = sf.nodeText(label)
+      let mut idx = List<ActiveLabel>.length(&self.activeLabels)
+      while idx > self.activeLabelBase {
+        let mut active = List<ActiveLabel>.get(&self.activeLabels, idx - 1)
+        if sf.nodeText(active.labelNode) == name {
+          active.referenced = true
+          List<ActiveLabel>.set(&mut self.activeLabels, idx - 1, active)
+          let target = if isBreak { active.breakTarget } else { active.continueTarget }
+          run self.bindBreakOrContinueFlow(target)
+          return ()
+        }
+        idx = idx - 1
+      }
+    } else {
+      run self.bindBreakOrContinueFlow(currentTarget)
+    }
+  }
+
+  effect fn bindBreakOrContinueFlow(self: &mut Self, flowLabel: FlowId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if flowLabel.isSome() {
+      let flow = self.currentFlow
+      run self.addAntecedent(flowLabel, flow)
+      self.currentFlow = self.unreachableFlow
+      self.hasFlowEffects = true
+    }
+  }
+
+  /// `binder.bindTryStatement`. Any code in the try block may throw; mutations feed the exception label.
+  effect fn bindTryStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(id)
+    let saveReturnTarget = self.currentReturnTarget
+    let saveExceptionTarget = self.currentExceptionTarget
+    let normalExitLabel = run self.createBranchLabel()
+    let returnLabel = run self.createBranchLabel()
+    let mut exceptionLabel = run self.createBranchLabel()
+    if stmt.c.isSome() {
+      self.currentReturnTarget = returnLabel
+    }
+    let flow2 = self.currentFlow
+    run self.addAntecedent(exceptionLabel, flow2)
+    self.currentExceptionTarget = exceptionLabel
+    run self.bind(sf, stmt.a)
+    let flow3 = self.currentFlow
+    run self.addAntecedent(normalExitLabel, flow3)
+    if stmt.b.isSome() {
+      // Start of catch clause is the target of exceptions from the try block.
+      self.currentFlow = self.finishFlowLabel(exceptionLabel)
+      // Exceptions in the catch clause flow to a fresh exception label.
+      exceptionLabel = run self.createBranchLabel()
+      let flow4 = self.currentFlow
+      run self.addAntecedent(exceptionLabel, flow4)
+      self.currentExceptionTarget = exceptionLabel
+      run self.bind(sf, stmt.b)
+      let flow5 = self.currentFlow
+      run self.addAntecedent(normalExitLabel, flow5)
+    }
+    self.currentReturnTarget = saveReturnTarget
+    self.currentExceptionTarget = saveExceptionTarget
+    if stmt.c.isSome() {
+      // The finally block is reachable from normal completion, returns, and exceptions. ReduceLabel
+      // nodes select the reduced antecedent set for flows that continue past the finally block.
+      let finallyLabel = run self.createBranchLabel()
+      let normalAntecedents = self.flow.get(normalExitLabel).antecedents
+      let exceptionAntecedents = self.flow.get(exceptionLabel).antecedents
+      let returnAntecedents = self.flow.get(returnLabel).antecedents
+      let tail = run self.combineFlowLists(exceptionAntecedents, returnAntecedents)
+      let combined = run self.combineFlowLists(normalAntecedents, tail)
+      let mut fl = self.flow.get(finallyLabel)
+      fl.antecedents = combined
+      self.flow.set(finallyLabel, fl)
+      self.currentFlow = finallyLabel
+      run self.bind(sf, stmt.c)
+      if self.flow.hasFlags(self.currentFlow, FlowFlagsUnreachable) {
+        // If the end of the finally block is unreachable, the end of the try statement is unreachable.
+        self.currentFlow = self.unreachableFlow
+      } else {
+        if self.currentReturnTarget.isSome() && returnAntecedents.isSome() {
+          let flow6 = self.currentFlow
+          let r = run self.createReduceLabel(finallyLabel, returnAntecedents, flow6)
+          let returnTarget = self.currentReturnTarget
+          run self.addAntecedent(returnTarget, r)
+        }
+        if self.currentExceptionTarget.isSome() && exceptionAntecedents.isSome() {
+          let flow7 = self.currentFlow
+          let e = run self.createReduceLabel(finallyLabel, exceptionAntecedents, flow7)
+          let exceptionTarget = self.currentExceptionTarget
+          run self.addAntecedent(exceptionTarget, e)
+        }
+        // `try { return 1; } finally { ... }` leaves the current flow unreachable.
+        if normalAntecedents.isSome() {
+          let flow8 = self.currentFlow
+          self.currentFlow = run self.createReduceLabel(finallyLabel, normalAntecedents, flow8)
+        } else {
+          self.currentFlow = self.unreachableFlow
+        }
+      }
+    } else {
+      self.currentFlow = self.finishFlowLabel(normalExitLabel)
+    }
+  }
+
+  effect fn bindSwitchStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(id)
+    let postSwitchLabel = run self.createBranchLabel()
+    run self.bind(sf, stmt.a)
+    let saveBreakTarget = self.currentBreakTarget
+    let savePreSwitchCaseFlow = self.preSwitchCaseFlow
+    self.currentBreakTarget = postSwitchLabel
+    self.preSwitchCaseFlow = self.currentFlow
+    run self.bind(sf, stmt.b)
+    let flow = self.currentFlow
+    run self.addAntecedent(postSwitchLabel, flow)
+    let mut hasDefault = false
+    if stmt.b.isSome() {
+      let clauses = sf.arena.get(stmt.b).list
+      let mut i: u32 = 0
+      while i < clauses.count {
+        if kindOf(sf, sf.arena.listAt(clauses, i)) == KindDefaultClause {
+          hasDefault = true
+        }
+        i = i + 1
+      }
+    }
+    if !hasDefault {
+      let preSwitchFlow = self.preSwitchCaseFlow
+      let clause = run self.createFlowSwitchClause(preSwitchFlow, id, 0, 0)
+      run self.addAntecedent(postSwitchLabel, clause)
+    }
+    self.currentBreakTarget = saveBreakTarget
+    self.preSwitchCaseFlow = savePreSwitchCaseFlow
+    self.currentFlow = self.finishFlowLabel(postSwitchLabel)
+  }
+
+  effect fn bindCaseBlock<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let switchStatement = self.parentOf(id)
+    let clauses = sf.arena.get(id).list
+    let switchExpr = sf.arena.get(switchStatement).a
+    let isNarrowingSwitch = kindOf(sf, switchExpr) == KindTrueKeyword || isNarrowingExpression(sf, switchExpr)
+    let mut fallthroughFlow = self.unreachableFlow
+    let mut i: u32 = 0
+    while i < clauses.count {
+      let clauseStart = i
+      while sf.arena.get(sf.arena.listAt(clauses, i)).list.count == 0 && i + 1 < clauses.count {
+        if self.isUnreachableFlow(fallthroughFlow) {
+          self.currentFlow = self.preSwitchCaseFlow
+        }
+        run self.bind(sf, sf.arena.listAt(clauses, i))
+        i = i + 1
+      }
+      let preCaseLabel = run self.createBranchLabel()
+      let mut preCaseFlow = self.preSwitchCaseFlow
+      if isNarrowingSwitch {
+        let preSwitchFlow = self.preSwitchCaseFlow
+        preCaseFlow = run self.createFlowSwitchClause(preSwitchFlow, switchStatement, clauseStart, i + 1)
+      }
+      run self.addAntecedent(preCaseLabel, preCaseFlow)
+      run self.addAntecedent(preCaseLabel, fallthroughFlow)
+      self.currentFlow = self.finishFlowLabel(preCaseLabel)
+      let clause = sf.arena.listAt(clauses, i)
+      run self.bind(sf, clause)
+      fallthroughFlow = self.currentFlow
+      if !self.flow.hasFlags(self.currentFlow, FlowFlagsUnreachable) && i != clauses.count - 1 {
+        List<FlowId>.set(&mut self.nodeFallthroughFlowNodes, u32.toUsize(clause.index), self.currentFlow)
+      }
+      i = i + 1
+    }
+  }
+
+  effect fn bindCaseOrDefaultClause<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let clause = sf.arena.get(id)
+    if clause.kind == KindCaseClause && clause.a.isSome() {
+      let saveCurrentFlow = self.currentFlow
+      self.currentFlow = self.preSwitchCaseFlow
+      run self.bind(sf, clause.a)
+      self.currentFlow = saveCurrentFlow
+    }
+    run self.bindList(sf, clause.list)
+  }
+
+  effect fn maybeBindExpressionFlowIfCall<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    // A top-level or comma call with a dotted callee is potentially an assertion call.
+    if kindOf(sf, id) == KindCallExpression {
+      let callee = sf.arena.get(id).a
+      if kindOf(sf, callee) != KindSuperKeyword && isDottedName(sf, callee) {
+        let flow = self.currentFlow
+        self.currentFlow = run self.createFlowCall(flow, id)
+      }
+    }
+  }
+
+  effect fn bindLabeledStatement<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(id)
+    let postStatementLabel = run self.createBranchLabel()
+    run List<ActiveLabel>.append(&mut self.activeLabels, ActiveLabel {
+      labelNode: stmt.a,
+      breakTarget: postStatementLabel,
+      continueTarget: FlowId.none(),
+      referenced: false,
+    })
+    let labelIndex = List<ActiveLabel>.length(&self.activeLabels) - 1
+    run self.bind(sf, stmt.a)
+    run self.bind(sf, stmt.b)
+    let label = List<ActiveLabel>.get(&self.activeLabels, labelIndex)
+    if !label.referenced && stmt.a.isSome() {
+      // Mark the label as unused; the checker decides whether to report it.
+      self.addNodeFlags(stmt.a, NodeFlagsUnreachable)
+    }
+    List<ActiveLabel>.truncate(&mut self.activeLabels, labelIndex)
+    let flow = self.currentFlow
+    run self.addAntecedent(postStatementLabel, flow)
+    self.currentFlow = self.finishFlowLabel(postStatementLabel)
+  }
+
+  effect fn bindPrefixUnaryExpressionFlow<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let expr = sf.arena.get(id)
+    if expr.operatorKind == KindExclamationToken {
+      let saveTrueTarget = self.currentTrueTarget
+      self.currentTrueTarget = self.currentFalseTarget
+      self.currentFalseTarget = saveTrueTarget
+      run self.bindEachChild(sf, id)
+      self.currentFalseTarget = self.currentTrueTarget
+      self.currentTrueTarget = saveTrueTarget
+    } else {
+      run self.bindEachChild(sf, id)
+      if expr.operatorKind == KindPlusPlusToken || expr.operatorKind == KindMinusMinusToken {
+        run self.bindAssignmentTargetFlow(sf, expr.a)
+      }
+    }
+  }
+
+  effect fn bindDestructuringAssignmentFlow<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let expr = sf.arena.get(id)
+    if self.inAssignmentPattern {
+      self.inAssignmentPattern = false
+      run self.bind(sf, expr.b)
+      self.inAssignmentPattern = true
+      run self.bind(sf, expr.a)
+    } else {
+      self.inAssignmentPattern = true
+      run self.bind(sf, expr.a)
+      self.inAssignmentPattern = false
+      run self.bind(sf, expr.b)
+    }
+    run self.bindAssignmentTargetFlow(sf, expr.a)
+  }
+
+  /// `ast.IsAssignmentTarget`.
+  fn isAssignmentTarget<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> bool {
+    let mut node = id
+    while true {
+      let parent = self.parentOf(node)
+      let pk = kindOf(sf, parent)
+      if pk == KindBinaryExpression {
+        let p = sf.arena.get(parent)
+        return isAssignmentOperator(p.operatorKind) && p.a.index == node.index
+      }
+      if pk == KindPrefixUnaryExpression || pk == KindPostfixUnaryExpression {
+        let op = sf.arena.get(parent).operatorKind
+        return op == KindPlusPlusToken || op == KindMinusMinusToken
+      }
+      if pk == KindForInStatement || pk == KindForOfStatement {
+        return sf.arena.get(parent).a.index == node.index
+      }
+      if pk == KindParenthesizedExpression || pk == KindArrayLiteralExpression || pk == KindSpreadElement
+        || pk == KindNonNullExpression {
+        node = parent
+      } else if pk == KindSpreadAssignment {
+        node = self.parentOf(parent)
+      } else if pk == KindShorthandPropertyAssignment {
+        if sf.arena.get(parent).a.index != node.index {
+          return false
+        }
+        node = self.parentOf(parent)
+      } else if pk == KindPropertyAssignment {
+        if sf.arena.get(parent).a.index == node.index {
+          return false
+        }
+        node = self.parentOf(parent)
+      } else {
+        return false
+      }
+    }
+    return false
+  }
+
+  /// `binder.isTopLevelLogicalExpression`.
+  fn isTopLevelLogicalExpression<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> bool {
+    let mut node = id
+    while true {
+      let parent = self.parentOf(node)
+      let pk = kindOf(sf, parent)
+      if pk == KindParenthesizedExpression
+        || pk == KindPrefixUnaryExpression && sf.arena.get(parent).operatorKind == KindExclamationToken {
+        node = parent
+      } else {
+        break
+      }
+    }
+    return !self.isStatementCondition(sf, node) && !isLogicalExpression(sf, self.parentOf(node))
+  }
+
+  /// `binder.isStatementCondition`.
+  fn isStatementCondition<'src>(self: &Self, sf: &SourceFile<'src>, id: NodeId) -> bool {
+    let parent = self.parentOf(id)
+    let pk = kindOf(sf, parent)
+    if pk == KindIfStatement || pk == KindWhileStatement || pk == KindConditionalExpression {
+      return sf.arena.get(parent).a.index == id.index
+    }
+    if pk == KindDoStatement || pk == KindForStatement {
+      return sf.arena.get(parent).b.index == id.index
+    }
+    return false
+  }
+
+  effect fn bindBinaryExpressionFlow<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let expr = sf.arena.get(id)
+    let operator = expr.operatorKind
+    if isLogicalOrCoalescingBinaryOperator(operator) || isLogicalOrCoalescingAssignmentOperator(operator) {
+      if self.isTopLevelLogicalExpression(sf, id) {
+        let postExpressionLabel = run self.createBranchLabel()
+        let saveCurrentFlow = self.currentFlow
+        let saveHasFlowEffects = self.hasFlowEffects
+        self.hasFlowEffects = false
+        run self.bindLogicalLikeExpression(sf, id, postExpressionLabel, postExpressionLabel)
+        if self.hasFlowEffects {
+          self.currentFlow = self.finishFlowLabel(postExpressionLabel)
+        } else {
+          self.currentFlow = saveCurrentFlow
+        }
+        self.hasFlowEffects = self.hasFlowEffects || saveHasFlowEffects
+      } else {
+        let trueTarget = self.currentTrueTarget
+        let falseTarget = self.currentFalseTarget
+        run self.bindLogicalLikeExpression(sf, id, trueTarget, falseTarget)
+      }
+      return ()
+    }
+    run self.bind(sf, expr.a)
+    if operator == KindCommaToken {
+      run self.maybeBindExpressionFlowIfCall(sf, expr.a)
+    }
+    run self.bind(sf, expr.b)
+    if operator == KindCommaToken {
+      run self.maybeBindExpressionFlowIfCall(sf, expr.b)
+    }
+    if isAssignmentOperator(operator) && !self.isAssignmentTarget(sf, id) {
+      run self.bindAssignmentTargetFlow(sf, expr.a)
+      if operator == KindEqualsToken && kindOf(sf, expr.a) == KindElementAccessExpression {
+        if isNarrowableOperand(sf, sf.arena.get(expr.a).a) {
+          let flow = self.currentFlow
+          self.currentFlow = run self.createFlowMutation(FlowFlagsArrayMutation, flow, id)
+        }
+      }
+    }
+  }
+
+  effect fn bindLogicalLikeExpression<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId, trueTarget: FlowId, falseTarget: FlowId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let expr = sf.arena.get(id)
+    let preRightLabel = run self.createBranchLabel()
+    if expr.operatorKind == KindAmpersandAmpersandToken || expr.operatorKind == KindAmpersandAmpersandEqualsToken {
+      run self.bindCondition(sf, expr.a, preRightLabel, falseTarget)
+    } else {
+      run self.bindCondition(sf, expr.a, trueTarget, preRightLabel)
+    }
+    self.currentFlow = self.finishFlowLabel(preRightLabel)
+    if isLogicalOrCoalescingAssignmentOperator(expr.operatorKind) {
+      let savedTrueTarget = self.currentTrueTarget
+      let savedFalseTarget = self.currentFalseTarget
+      self.currentTrueTarget = trueTarget
+      self.currentFalseTarget = falseTarget
+      run self.bind(sf, expr.b)
+      self.currentTrueTarget = savedTrueTarget
+      self.currentFalseTarget = savedFalseTarget
+      run self.bindAssignmentTargetFlow(sf, expr.a)
+      let flow = self.currentFlow
+      let t = run self.createFlowCondition(sf, FlowFlagsTrueCondition, flow, id)
+      run self.addAntecedent(trueTarget, t)
+      let flow2 = self.currentFlow
+      let f = run self.createFlowCondition(sf, FlowFlagsFalseCondition, flow2, id)
+      run self.addAntecedent(falseTarget, f)
+    } else {
+      run self.bindCondition(sf, expr.b, trueTarget, falseTarget)
+    }
+  }
+
+  effect fn bindConditionalExpressionFlow<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let expr = sf.arena.get(id)
+    let trueLabel = run self.createBranchLabel()
+    let falseLabel = run self.createBranchLabel()
+    let postExpressionLabel = run self.createBranchLabel()
+    let saveCurrentFlow = self.currentFlow
+    let saveHasFlowEffects = self.hasFlowEffects
+    self.hasFlowEffects = false
+    run self.bindCondition(sf, expr.a, trueLabel, falseLabel)
+    self.currentFlow = self.finishFlowLabel(trueLabel)
+    run self.bind(sf, expr.b)
+    let flow = self.currentFlow
+    run self.addAntecedent(postExpressionLabel, flow)
+    self.currentFlow = self.finishFlowLabel(falseLabel)
+    run self.bind(sf, expr.c)
+    let flow2 = self.currentFlow
+    run self.addAntecedent(postExpressionLabel, flow2)
+    if self.hasFlowEffects {
+      self.currentFlow = self.finishFlowLabel(postExpressionLabel)
+    } else {
+      self.currentFlow = saveCurrentFlow
+    }
+    self.hasFlowEffects = self.hasFlowEffects || saveHasFlowEffects
+  }
+
+  effect fn bindInitializedVariableFlow<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let name = sf.arena.get(id).a
+    if isBindingPattern(sf, name) {
+      let pattern = sf.arena.get(name)
+      let mut i: u32 = 0
+      while i < pattern.list.count {
+        run self.bindInitializedVariableFlow(sf, sf.arena.listAt(pattern.list, i))
+        i = i + 1
+      }
+    } else {
+      let flow = self.currentFlow
+      self.currentFlow = run self.createFlowMutation(FlowFlagsAssignment, flow, id)
+    }
+  }
+
+  effect fn bindCallExpressionFlow<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let call = sf.arena.get(id)
+    // For an IIFE, bind the arguments first so the function body flow starts after them.
+    let expr = skipParentheses(sf, call.a)
+    let ek = kindOf(sf, expr)
+    if ek == KindFunctionExpression || ek == KindArrowFunction {
+      run self.bindList(sf, call.list2)
+      run self.bindList(sf, call.list)
+      run self.bind(sf, call.a)
+    } else {
+      run self.bindEachChild(sf, id)
+      if kindOf(sf, call.a) == KindSuperKeyword {
+        let flow2 = self.currentFlow
+        self.currentFlow = run self.createFlowCall(flow2, id)
+      }
+    }
+    if kindOf(sf, call.a) == KindPropertyAccessExpression {
+      let access = sf.arena.get(call.a)
+      if kindOf(sf, access.b) == KindIdentifier && isNarrowableOperand(sf, access.a) {
+        let methodName = sf.nodeText(access.b)
+        if methodName == "push" || methodName == "unshift" {
+          let flow3 = self.currentFlow
+          self.currentFlow = run self.createFlowMutation(FlowFlagsArrayMutation, flow3, id)
+        }
+      }
+    }
+  }
+
+  /// A parameter or binding element initializer only has flow effects when it is evaluated.
+  effect fn bindInitializer<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let entryFlow = self.currentFlow
+    run self.bind(sf, id)
+    if self.isUnreachableFlow(entryFlow) || entryFlow.equals(self.currentFlow) {
+      return ()
+    }
+    let exitFlow = run self.createBranchLabel()
+    run self.addAntecedent(exitFlow, entryFlow)
+    let flow = self.currentFlow
+    run self.addAntecedent(exitFlow, flow)
+    self.currentFlow = self.finishFlowLabel(exitFlow)
   }
 
   /// Binds a parsed `SourceFile` and returns its `BoundFile`.
@@ -329,28 +3342,686 @@ impl Binder {
     ! OutOfMemoryError
     ? &mut Allocator {
     let mut binder = Binder.make()
-    run binder.bindNode(sf, sf.root)
+    run binder.initNodeTables(sf.arena.nodeCount())
+    binder.computeParents(sf, sf.root)
+    let root = sf.arena.get(sf.root)
+    let mut i: u32 = 0
+    while i < root.list.count {
+      if isExternalModuleIndicator(sf, sf.arena.listAt(root.list, i)) {
+        binder.isExternalModule = true
+      }
+      i = i + 1
+    }
+    binder.unreachableFlow = run binder.flow.newFlowNode(FlowFlagsUnreachable)
+    run binder.bind(sf, sf.root)
+    let fileSymbol = binder.nodeSymbol(sf.root)
     return BoundFile {
       symbols: move binder.symbols,
       scopes: move binder.scopes,
       diagnostics: move binder.diagnostics,
+      tableEntries: move binder.tableEntries,
+      flow: move binder.flow,
+      unreachableFlow: binder.unreachableFlow,
+      parents: move binder.parents,
+      nodeScopes: move binder.nodeScopes,
+      nodeSymbols: move binder.nodeSymbols,
+      nodeLocalSymbols: move binder.nodeLocalSymbols,
+      nodeFlowNodes: move binder.nodeFlowNodes,
+      nodeEndFlowNodes: move binder.nodeEndFlowNodes,
+      nodeReturnFlowNodes: move binder.nodeReturnFlowNodes,
+      nodeFallthroughFlowNodes: move binder.nodeFallthroughFlowNodes,
+      nodeFlags: move binder.nodeFlags,
+      fileSymbol: fileSymbol,
+      isExternalModule: binder.isExternalModule,
     }
   }
+}
+
+// ---- Tests ----
+
+/// Returns the `nth` node of `kind` in arena (allocation) order, or `NodeId.none()`.
+fn findNth<'src>(sf: &SourceFile<'src>, kind: Kind, nth: u32) -> NodeId {
+  let mut seen: u32 = 0
+  let mut i: usize = 0
+  while i < sf.arena.nodeCount() {
+    let id = NodeId { index: usize.toU32(i) }
+    if sf.arena.get(id).kind == kind {
+      if seen == nth {
+        return id
+      }
+      seen = seen + 1
+    }
+    i = i + 1
+  }
+  return NodeId.none()
+}
+
+/// Statement `index` of the source file root.
+fn rootStatement<'src>(sf: &SourceFile<'src>, index: u32) -> NodeId {
+  return sf.arena.listAt(sf.arena.get(sf.root).list, index)
+}
+
+effect fn exprStatement<'src>(b: &mut AstBuilder<'src>, expr: NodeId) -> NodeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run b.node(KindExpressionStatement, expr, NodeId.none(), NodeId.none())
+}
+
+/// `name();` as an expression statement.
+effect fn callStatement<'src>(b: &mut AstBuilder<'src>, name: string) -> NodeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let callee = run b.ident(name)
+  let args = run b.list0()
+  let call = run b.nodeWithList(KindCallExpression, callee, NodeId.none(), NodeId.none(), args)
+  return run exprStatement(&mut b, call)
+}
+
+/// `name = value;` as an expression statement.
+effect fn assignStatement<'src>(b: &mut AstBuilder<'src>, name: string, value: string) -> NodeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let left = run b.ident(name)
+  let right = run b.named(KindNumericLiteral, value)
+  let mut bin = Node.make(KindBinaryExpression, 0, 0)
+  bin.operatorKind = KindEqualsToken
+  bin.a = left
+  bin.b = right
+  let binId = run b.add(bin)
+  return run exprStatement(&mut b, binId)
+}
+
+/// `[export] <let|const|var> name;` with the given declaration-list flags.
+effect fn varStatement<'src>(b: &mut AstBuilder<'src>, name: string, listFlags: NodeFlags, modifiers: ModifierFlags) -> NodeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let nameId = run b.ident(name)
+  let decl = run b.node(KindVariableDeclaration, nameId, NodeId.none(), NodeId.none())
+  let mut list = Node.make(KindVariableDeclarationList, 0, 0)
+  list.flags = listFlags
+  list.list = run b.list1(decl)
+  let listId = run b.add(list)
+  let mut stmt = Node.make(KindVariableStatement, 0, 0)
+  stmt.modifiers = modifiers
+  stmt.a = listId
+  return run b.add(stmt)
+}
+
+effect fn block<'src>(b: &mut AstBuilder<'src>, statements: NodeList) -> NodeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run b.nodeWithList(KindBlock, NodeId.none(), NodeId.none(), NodeId.none(), statements)
+}
+
+effect fn caseRedeclarationAndScopes() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let src = "interface User { id: number }\nexport function greet(u: User): number { const x = u.id; return x; }\nconst dup = 1;\nconst dup = 2;\n"
+  let sf = run Parser.parseSourceFile("bind.ts", src)
+  let bound = run Binder.bindSourceFile(&sf)
+
+  run Testing.expect(bound.resolveInScope(0, "User").isSome(), "User bound in file scope")
+  run Testing.expect(bound.resolveInScope(0, "greet").isSome(), "greet bound in file scope")
+  run Testing.expect(bound.resolveInScope(0, "dup").isSome(), "dup bound in file scope")
+  // Go reports TS2451 on the earlier declaration and on the redeclaration.
+  run Testing.expect(List<Diagnostic>.length(&bound.diagnostics) == 2, "TS2451 on both dup declarations")
+  let diags = List<Diagnostic>.asSlice(&bound.diagnostics)
+  run Testing.expect(diags[0].code == 2451 && diags[1].code == 2451, "error code is TS2451")
+  run Testing.expect(diags[0].pos < diags[1].pos, "first diagnostic is on the earlier declaration")
+  run Testing.expect(String.view(&diags[1].message) == "Cannot redeclare block-scoped variable 'dup'.", "TS2451 message")
+  let greet = findNth(&sf, KindFunctionDeclaration, 0)
+  let fnScope = bound.scopeForNode(greet)
+  run Testing.expect(fnScope != 0, "function has its own scope")
+  run Testing.expect(bound.lookupLocal(fnScope, "u").isSome(), "parameter u in function scope")
+  run Testing.expect(bound.lookupLocal(fnScope, "x").isSome(), "const x in function scope (body block shares it)")
+  run Testing.expect(bound.scopeForNode(sf.arena.get(greet).c) == fnScope, "body block aliases function scope")
 }
 
 test effect fn bindScopesAndRedeclaration() -> ()
   ! AssertionError<'static> | OutOfMemoryError {
   let mut allocator = Allocator.systemAllocatorProvider()
-  let src = "interface User { id: number }\nexport function greet(u: User): number { const x = u.id; return x; }\nconst dup = 1;\nconst dup = 2;\n"
-  let sf = run Parser.parseSourceFile("bind.ts", src)
-    |> Effect.provideMut<Allocator>(&mut allocator)
-  let bound = run Binder.bindSourceFile(&sf)
-    |> Effect.provideMut<Allocator>(&mut allocator)
+  run caseRedeclarationAndScopes() |> Effect.provideMut<Allocator>(&mut allocator)
+}
 
-  run Testing.expect(bound.resolveInScope(0, "User").isSome(), "User bound in file scope")
-  run Testing.expect(bound.resolveInScope(0, "greet").isSome(), "greet bound in file scope")
-  run Testing.expect(bound.resolveInScope(0, "dup").isSome(), "dup bound in file scope")
-  run Testing.expect(List<Diagnostic>.length(&bound.diagnostics) == 1, "TS2451 duplicate const diagnostic")
-  let diag = &List<Diagnostic>.asSlice(&bound.diagnostics)[0]
-  run Testing.expect(diag.code == 2451, "error code is TS2451")
+effect fn caseIfElseBranchLabels() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let src = "function f(x: number) { let a = 0; if (x) { a = 1; } else { a = 2; } return a; }\n"
+  let sf = run Parser.parseSourceFile("if.ts", src)
+  let bound = run Binder.bindSourceFile(&sf)
+  let ret = findNth(&sf, KindReturnStatement, 0)
+  let post = bound.getFlowNodeOfNode(ret)
+  run Testing.expect(bound.flow.hasFlags(post, FlowFlagsBranchLabel), "post-if flow is a branch label")
+  run Testing.expect(bound.flow.antecedentCount(post) == 2, "post-if label joins then and else")
+  let thenFlow = bound.flow.listAt(bound.flow.get(post).antecedents, 0)
+  let elseFlow = bound.flow.listAt(bound.flow.get(post).antecedents, 1)
+  run Testing.expect(bound.flow.hasFlags(thenFlow, FlowFlagsAssignment), "then branch ends in assignment")
+  run Testing.expect(bound.flow.hasFlags(elseFlow, FlowFlagsAssignment), "else branch ends in assignment")
+  let trueCond = bound.flow.get(thenFlow).antecedent
+  let falseCond = bound.flow.get(elseFlow).antecedent
+  run Testing.expect(bound.flow.hasFlags(trueCond, FlowFlagsTrueCondition), "then branch narrows x truthy")
+  run Testing.expect(bound.flow.hasFlags(falseCond, FlowFlagsFalseCondition), "else branch narrows x falsy")
+  run Testing.expect(sf.nodeText(bound.flow.get(trueCond).node) == "x", "condition node is x")
+  run Testing.expect(bound.flow.get(trueCond).antecedent.equals(bound.flow.get(falseCond).antecedent), "both conditions share the pre-if flow")
+  run Testing.expect(bound.flow.hasFlags(bound.flow.get(trueCond).antecedent, FlowFlagsShared), "pre-if flow is shared")
+  let f = findNth(&sf, KindFunctionDeclaration, 0)
+  run Testing.expect(!bound.hasImplicitReturn(f), "trailing return leaves no implicit return")
+  run Testing.expect(!bound.hasExplicitReturn(f), "HasExplicitReturn is only set with an implicit return")
+  run Testing.expect(bound.getEndFlowNode(f).isNone(), "no end flow when the end is unreachable")
+}
+
+test effect fn bindIfElseBranchLabels() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseIfElseBranchLabels() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseWhileLoopLabel() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let src = "let i = 0;\nwhile (i !== 3) { i = i + 1; }\ni;\n"
+  let sf = run Parser.parseSourceFile("while.ts", src)
+  let bound = run Binder.bindSourceFile(&sf)
+  let after = bound.getFlowNodeOfNode(rootStatement(&sf, 2))
+  run Testing.expect(bound.flow.hasFlags(after, FlowFlagsFalseCondition), "loop exit narrows condition false")
+  let loop = bound.flow.get(after).antecedent
+  run Testing.expect(bound.flow.hasFlags(loop, FlowFlagsLoopLabel), "condition hangs off the loop label")
+  run Testing.expect(bound.flow.antecedentCount(loop) == 2, "loop label has entry and back edge")
+  let entry = bound.flow.listAt(bound.flow.get(loop).antecedents, 0)
+  let backEdge = bound.flow.listAt(bound.flow.get(loop).antecedents, 1)
+  run Testing.expect(kindOf(&sf, bound.flow.get(entry).node) == KindVariableDeclaration, "entry is the let initializer")
+  run Testing.expect(bound.flow.hasFlags(backEdge, FlowFlagsAssignment), "back edge is the increment assignment")
+  run Testing.expect(kindOf(&sf, bound.flow.get(backEdge).node) == KindIdentifier, "assignment target is i")
+  let whileStmt = rootStatement(&sf, 1)
+  run Testing.expect(bound.getFlowNodeOfNode(whileStmt).equals(entry), "while statement starts after the let")
+}
+
+test effect fn bindWhileLoopLabel() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseWhileLoopLabel() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseUnreachableCode() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let src = "function g() { return 1; foo(); }\nfunction t() { throw 1; var v; let w = 2; }\nfunction k() { while (true) { } done(); }\nfunction h(x: number) { if (x) { return 1; } }\nfunction n() { }\n"
+  let sf = run Parser.parseSourceFile("unreachable.ts", src)
+  let bound = run Binder.bindSourceFile(&sf)
+  let fooStmt = findNth(&sf, KindExpressionStatement, 0)
+  let doneStmt = findNth(&sf, KindExpressionStatement, 1)
+  let varV = findNth(&sf, KindVariableStatement, 0)
+  let letW = findNth(&sf, KindVariableStatement, 1)
+  run Testing.expect(bound.isUnreachable(fooStmt), "statement after return is unreachable")
+  run Testing.expect(bound.getFlowNodeOfNode(fooStmt).isNone(), "unreachable statement has no flow node")
+  run Testing.expect(!bound.isUnreachable(varV), "uninitialized var is not potentially executable")
+  run Testing.expect(bound.isUnreachable(letW), "let after throw is unreachable")
+  run Testing.expect(bound.isUnreachable(doneStmt), "statement after while(true) is unreachable")
+  let g = findNth(&sf, KindFunctionDeclaration, 0)
+  let k = findNth(&sf, KindFunctionDeclaration, 2)
+  let h = findNth(&sf, KindFunctionDeclaration, 3)
+  let n = findNth(&sf, KindFunctionDeclaration, 4)
+  run Testing.expect(!bound.hasImplicitReturn(g), "g always returns")
+  run Testing.expect(!bound.hasImplicitReturn(k), "k never completes")
+  run Testing.expect(bound.hasImplicitReturn(h), "h can fall off the end")
+  run Testing.expect(bound.hasExplicitReturn(h), "h also returns explicitly")
+  run Testing.expect(bound.getEndFlowNode(h).isSome(), "h records its end flow")
+  run Testing.expect(bound.hasImplicitReturn(n) && !bound.hasExplicitReturn(n), "empty function returns implicitly only")
+  run Testing.expect(bound.flow.hasFlags(bound.getEndFlowNode(n), FlowFlagsStart), "empty function end flow is its start")
+}
+
+test effect fn bindUnreachableCode() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseUnreachableCode() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseMergingAndHoisting() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let src = "interface A { x: number }\ninterface A { y: string }\nvar v = 1;\nvar v = 2;\nfunction f() { { var hoisted = 1; let inner = 2; } }\n"
+  let sf = run Parser.parseSourceFile("merge.ts", src)
+  let bound = run Binder.bindSourceFile(&sf)
+  run Testing.expect(List<Diagnostic>.length(&bound.diagnostics) == 0, "merging declarations report nothing")
+  let a = bound.lookupLocal(0, "A")
+  run Testing.expect(bound.declarationCount(a) == 2, "both interface declarations merge into one symbol")
+  run Testing.expect(bound.symbolFlags(a) == SymbolFlagsInterface, "merged symbol is an interface")
+  run Testing.expect(bound.memberCount(a) == 2, "merged interface has members x and y")
+  run Testing.expect(bound.getMember(a, "y").isSome(), "member y comes from the second declaration")
+  let v = bound.lookupLocal(0, "v")
+  run Testing.expect(bound.declarationCount(v) == 2, "var redeclarations merge")
+  run Testing.expect(bound.symbol(v).valueDeclaration.index == findNth(&sf, KindVariableDeclaration, 0).index, "first var is the value declaration")
+  let f = findNth(&sf, KindFunctionDeclaration, 0)
+  let fnScope = bound.scopeForNode(f)
+  let inner = findNth(&sf, KindBlock, 0)
+  let innerScope = bound.scopeForNode(inner)
+  run Testing.expect(innerScope != fnScope, "nested block has its own scope")
+  run Testing.expect(bound.lookupLocal(fnScope, "hoisted").isSome(), "var hoists to the function scope")
+  run Testing.expect(bound.lookupLocal(innerScope, "hoisted").isNone(), "var is not in the block scope")
+  run Testing.expect(bound.lookupLocal(innerScope, "inner").isSome(), "let stays in the block scope")
+  run Testing.expect(bound.lookupLocal(fnScope, "inner").isNone(), "let does not hoist")
+  run Testing.expect(bound.resolveInScope(innerScope, "hoisted").isSome(), "inner block resolves hoisted var")
+  run Testing.expect(bound.resolveInScope(innerScope, "A").isSome(), "inner block resolves file-scope interface")
+  let scopes = List<Scope>.asSlice(&bound.scopes)
+  run Testing.expect(scopes[u32.toUsize(innerScope)].parent == fnScope, "block scope parent is the function scope")
+  run Testing.expect(scopes[u32.toUsize(fnScope)].parent == 0, "function scope parent is the file scope")
+}
+
+test effect fn bindMergingAndHoisting() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseMergingAndHoisting() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseConflictsAndShadowing() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  // Functions bind first, so `let a` conflicts with the earlier-bound function: TS2300 on both.
+  let src = "let a = 1;\nfunction a() {}\nconst s = 1;\nfunction outer(s: number) { { const s = 2; } }\n"
+  let sf = run Parser.parseSourceFile("conflict.ts", src)
+  let bound = run Binder.bindSourceFile(&sf)
+  let diags = List<Diagnostic>.asSlice(&bound.diagnostics)
+  run Testing.expect(diags.length == 2, "two duplicate-identifier diagnostics")
+  run Testing.expect(diags[0].code == 2300 && diags[1].code == 2300, "TS2300 Duplicate identifier")
+  run Testing.expect(String.view(&diags[0].message) == "Duplicate identifier 'a'.", "TS2300 message")
+  let a = bound.lookupLocal(0, "a")
+  run Testing.expect(bound.symbolFlags(a) == SymbolFlagsFunction, "table keeps the function symbol")
+  let outer = findNth(&sf, KindFunctionDeclaration, 1)
+  let outerScope = bound.scopeForNode(outer)
+  let innerBlock = findNth(&sf, KindBlock, 1)
+  let innerScope = bound.scopeForNode(innerBlock)
+  let fileS = bound.lookupLocal(0, "s")
+  let paramS = bound.lookupLocal(outerScope, "s")
+  let blockS = bound.lookupLocal(innerScope, "s")
+  run Testing.expect(fileS.isSome() && paramS.isSome() && blockS.isSome(), "three distinct s symbols")
+  run Testing.expect(bound.resolveInScope(innerScope, "s").equals(blockS), "inner s shadows parameter")
+  run Testing.expect(bound.resolveInScope(outerScope, "s").equals(paramS), "parameter shadows file s")
+  run Testing.expect(!fileS.equals(paramS) && !paramS.equals(blockS), "shadowed symbols are distinct")
+}
+
+test effect fn bindConflictsAndShadowing() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseConflictsAndShadowing() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseNamespaceMerging() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut b = AstBuilder.make("f E C G x y Red")
+  let empty = run b.list0()
+  // function f() {}  namespace f { export const x; }
+  let fName = run b.ident("f")
+  let fBody = run block(&mut b, empty)
+  let fDecl = run b.nodeWithList(KindFunctionDeclaration, fName, NodeId.none(), fBody, empty)
+  let xStmt = run varStatement(&mut b, "x", NodeFlagsConst, ModifierFlagsExport)
+  let fBlockList = run b.list1(xStmt)
+  let fModBlock = run b.nodeWithList(KindModuleBlock, NodeId.none(), NodeId.none(), NodeId.none(), fBlockList)
+  let fModName = run b.ident("f")
+  let fMod = run b.node(KindModuleDeclaration, fModName, fModBlock, NodeId.none())
+  // enum E { Red }  namespace E { export const y; }
+  let redName = run b.ident("Red")
+  let red = run b.node(KindEnumMember, redName, NodeId.none(), NodeId.none())
+  let eMembers = run b.list1(red)
+  let eName = run b.ident("E")
+  let eDecl = run b.nodeWithList(KindEnumDeclaration, eName, NodeId.none(), NodeId.none(), eMembers)
+  let yStmt = run varStatement(&mut b, "y", NodeFlagsConst, ModifierFlagsExport)
+  let eBlockList = run b.list1(yStmt)
+  let eModBlock = run b.nodeWithList(KindModuleBlock, NodeId.none(), NodeId.none(), NodeId.none(), eBlockList)
+  let eModName = run b.ident("E")
+  let eMod = run b.node(KindModuleDeclaration, eModName, eModBlock, NodeId.none())
+  // class C {}  namespace C {}
+  let cName = run b.ident("C")
+  let cDecl = run b.nodeWithList(KindClassDeclaration, cName, NodeId.none(), NodeId.none(), empty)
+  let cModBlock = run b.nodeWithList(KindModuleBlock, NodeId.none(), NodeId.none(), NodeId.none(), empty)
+  let cModName = run b.ident("C")
+  let cMod = run b.node(KindModuleDeclaration, cModName, cModBlock, NodeId.none())
+  // enum G {}  function G() {}  -> TS2567 on both
+  let gName = run b.ident("G")
+  let gEnum = run b.nodeWithList(KindEnumDeclaration, gName, NodeId.none(), NodeId.none(), empty)
+  let gFnName = run b.ident("G")
+  let gBody = run block(&mut b, empty)
+  let gFn = run b.nodeWithList(KindFunctionDeclaration, gFnName, NodeId.none(), gBody, empty)
+  let mut stmts = List<NodeId>.make()
+  run List<NodeId>.append(&mut stmts, fDecl)
+  run List<NodeId>.append(&mut stmts, fMod)
+  run List<NodeId>.append(&mut stmts, eDecl)
+  run List<NodeId>.append(&mut stmts, eMod)
+  run List<NodeId>.append(&mut stmts, cDecl)
+  run List<NodeId>.append(&mut stmts, cMod)
+  run List<NodeId>.append(&mut stmts, gEnum)
+  run List<NodeId>.append(&mut stmts, gFn)
+  let stmtList = run b.list(&stmts)
+  let sf = run b.finish("ns.ts", stmtList)
+  let bound = run Binder.bindSourceFile(&sf)
+
+  let f = bound.lookupLocal(0, "f")
+  run Testing.expect(bound.symbolFlags(f) == (SymbolFlagsFunction | SymbolFlagsValueModule), "function merges with instantiated namespace")
+  run Testing.expect(bound.declarationCount(f) == 2, "f has two declarations")
+  run Testing.expect(bound.getSymbolOfNode(fMod).equals(f), "namespace node binds to the merged symbol")
+  run Testing.expect(bound.symbol(f).valueDeclaration.index == fDecl.index, "function stays the value declaration")
+  let fx = bound.getExport(f, "x")
+  run Testing.expect((bound.symbolFlags(fx) & SymbolFlagsBlockScopedVariable) != 0, "namespace export x lands in f's exports")
+  let localX = bound.getLocalSymbolOfNode(findNth(&sf, KindVariableDeclaration, 0))
+  run Testing.expect(bound.symbolFlags(localX) == SymbolFlagsExportValue, "exported const gets an ExportValue local")
+  run Testing.expect(bound.symbol(localX).exportSymbol.equals(fx), "local links to its export symbol")
+  let e = bound.lookupLocal(0, "E")
+  run Testing.expect(bound.symbolFlags(e) == (SymbolFlagsRegularEnum | SymbolFlagsValueModule), "enum merges with namespace")
+  run Testing.expect(bound.getExport(e, "Red").isSome() && bound.getExport(e, "y").isSome(), "enum exports hold members and namespace exports")
+  run Testing.expect(bound.symbol(bound.getExport(e, "Red")).parent.equals(e), "enum member parent is the enum")
+  let c = bound.lookupLocal(0, "C")
+  run Testing.expect(bound.symbolFlags(c) == (SymbolFlagsClass | SymbolFlagsNamespaceModule), "class merges with non-instantiated namespace")
+  run Testing.expect(bound.getExport(c, "prototype").isSome(), "class has a prototype export")
+  run Testing.expect(getModuleInstanceState(&sf, cMod) == ModuleInstanceStateNonInstantiated, "empty namespace is not instantiated")
+  run Testing.expect(getModuleInstanceState(&sf, fMod) == ModuleInstanceStateInstantiated, "namespace with const is instantiated")
+  let diags = List<Diagnostic>.asSlice(&bound.diagnostics)
+  run Testing.expect(diags.length == 2, "enum/function conflict reported on both declarations")
+  run Testing.expect(diags[0].code == 2567 && diags[1].code == 2567, "TS2567 enum merge error")
+}
+
+test effect fn bindNamespaceMerging() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseNamespaceMerging() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseExportsAndImports() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let src = "export const a = 1;\nconst b = 2;\nexport function g() {}\nexport interface I { }\n"
+  let sf = run Parser.parseSourceFile("lib/mod.ts", src)
+  let bound = run Binder.bindSourceFile(&sf)
+  run Testing.expect(bound.isExternalModule, "export makes the file a module")
+  let file = bound.fileSymbol
+  run Testing.expect(file.isSome(), "module file has a symbol")
+  run Testing.expect(String.view(&bound.symbol(file).name) == "\"lib/mod\"", "module symbol is the quoted extensionless file name")
+  let exportA = bound.getExport(file, "a")
+  run Testing.expect(bound.symbolFlags(exportA) == SymbolFlagsBlockScopedVariable, "export a carries the real flags")
+  let localA = bound.lookupLocal(0, "a")
+  run Testing.expect(bound.symbolFlags(localA) == SymbolFlagsExportValue, "local a is an ExportValue")
+  run Testing.expect(bound.symbol(localA).exportSymbol.equals(exportA), "local a links to export a")
+  run Testing.expect(bound.symbol(exportA).parent.equals(file), "export parent is the module symbol")
+  run Testing.expect(bound.getExport(file, "b").isNone(), "non-exported b stays local")
+  run Testing.expect(bound.symbolFlags(bound.lookupLocal(0, "b")) == SymbolFlagsBlockScopedVariable, "b is a plain local")
+  run Testing.expect(bound.symbolFlags(bound.getExport(file, "g")) == SymbolFlagsFunction, "export g is a function")
+  run Testing.expect(bound.symbolFlags(bound.lookupLocal(0, "I")) == SymbolFlagsNone, "type-only export local has no flags")
+  run Testing.expect(bound.symbolFlags(bound.getExport(file, "I")) == SymbolFlagsInterface, "export I is an interface")
+  run Testing.expect(bound.exportCount(file) == 3, "module exports a, g, I")
+
+  // import d, { k as kk } from "m"; import * as ns from "n"; export * from "m";
+  let mut ib = AstBuilder.make("d k kk ns \"m\" \"n\"")
+  let d = run ib.ident("d")
+  let k = run ib.ident("k")
+  let kk = run ib.ident("kk")
+  let spec = run ib.node(KindImportSpecifier, k, kk, NodeId.none())
+  let specs = run ib.list1(spec)
+  let named = run ib.nodeWithList(KindNamedImports, NodeId.none(), NodeId.none(), NodeId.none(), specs)
+  let clause1 = run ib.node(KindImportClause, d, named, NodeId.none())
+  let m = run ib.str("\"m\"")
+  let import1 = run ib.node(KindImportDeclaration, m, clause1, NodeId.none())
+  let nsName = run ib.ident("ns")
+  let nsImport = run ib.node(KindNamespaceImport, nsName, NodeId.none(), NodeId.none())
+  let clause2 = run ib.node(KindImportClause, NodeId.none(), nsImport, NodeId.none())
+  let n = run ib.str("\"n\"")
+  let import2 = run ib.node(KindImportDeclaration, n, clause2, NodeId.none())
+  let m2 = run ib.str("\"m\"")
+  let exportStar = run ib.node(KindExportDeclaration, m2, NodeId.none(), NodeId.none())
+  let stmts = run ib.list3(import1, import2, exportStar)
+  let isf = run ib.finish("imports.ts", stmts)
+  let ibound = run Binder.bindSourceFile(&isf)
+  run Testing.expect(ibound.isExternalModule, "imports make the file a module")
+  run Testing.expect(ibound.symbolFlags(ibound.lookupLocal(0, "d")) == SymbolFlagsAlias, "default import is an alias")
+  run Testing.expect(ibound.symbolFlags(ibound.lookupLocal(0, "kk")) == SymbolFlagsAlias, "renamed import binds the local name")
+  run Testing.expect(ibound.lookupLocal(0, "k").isNone(), "imported property name is not bound")
+  run Testing.expect(ibound.symbolFlags(ibound.lookupLocal(0, "ns")) == SymbolFlagsAlias, "namespace import is an alias")
+  run Testing.expect(ibound.symbolFlags(ibound.getExport(ibound.fileSymbol, "__export")) == SymbolFlagsExportStar, "export * collects into __export")
+  run Testing.expect(List<Diagnostic>.length(&ibound.diagnostics) == 0, "no import diagnostics")
+}
+
+test effect fn bindExportsAndImports() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseExportsAndImports() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseSwitchAndLabels() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut b = AstBuilder.make("x 1 2 3 a b c after outer y next unused")
+  // switch (x) { case 1: case 2: a(); case 3: b(); break; default: c(); } after();
+  let empty = run b.list0()
+  let one = run b.named(KindNumericLiteral, "1")
+  let case1 = run b.nodeWithList(KindCaseClause, one, NodeId.none(), NodeId.none(), empty)
+  let aStmt = run callStatement(&mut b, "a")
+  let case2Body = run b.list1(aStmt)
+  let two = run b.named(KindNumericLiteral, "2")
+  let case2 = run b.nodeWithList(KindCaseClause, two, NodeId.none(), NodeId.none(), case2Body)
+  let bStmt = run callStatement(&mut b, "b")
+  let brk = run b.node(KindBreakStatement, NodeId.none(), NodeId.none(), NodeId.none())
+  let case3Body = run b.list2(bStmt, brk)
+  let three = run b.named(KindNumericLiteral, "3")
+  let case3 = run b.nodeWithList(KindCaseClause, three, NodeId.none(), NodeId.none(), case3Body)
+  let cStmt = run callStatement(&mut b, "c")
+  let defaultBody = run b.list1(cStmt)
+  let dflt = run b.nodeWithList(KindDefaultClause, NodeId.none(), NodeId.none(), NodeId.none(), defaultBody)
+  let clauses = run b.list4(case1, case2, case3, dflt)
+  let caseBlock = run b.nodeWithList(KindCaseBlock, NodeId.none(), NodeId.none(), NodeId.none(), clauses)
+  let x = run b.ident("x")
+  let sw = run b.node(KindSwitchStatement, x, caseBlock, NodeId.none())
+  let afterStmt = run callStatement(&mut b, "after")
+  // outer: while (x) { while (y) { continue outer; } break outer; } next();
+  let y = run b.ident("y")
+  let outerRef1 = run b.ident("outer")
+  let cont = run b.node(KindContinueStatement, outerRef1, NodeId.none(), NodeId.none())
+  let innerBodyList = run b.list1(cont)
+  let innerBody = run block(&mut b, innerBodyList)
+  let innerWhile = run b.node(KindWhileStatement, y, innerBody, NodeId.none())
+  let outerRef2 = run b.ident("outer")
+  let brkOuter = run b.node(KindBreakStatement, outerRef2, NodeId.none(), NodeId.none())
+  let outerBodyList = run b.list2(innerWhile, brkOuter)
+  let outerBody = run block(&mut b, outerBodyList)
+  let x2 = run b.ident("x")
+  let outerWhile = run b.node(KindWhileStatement, x2, outerBody, NodeId.none())
+  let outerLabel = run b.ident("outer")
+  let labeled = run b.node(KindLabeledStatement, outerLabel, outerWhile, NodeId.none())
+  let nextStmt = run callStatement(&mut b, "next")
+  // unused: next();
+  let unusedLabel = run b.ident("unused")
+  let unusedBody = run callStatement(&mut b, "next")
+  let unusedLabeled = run b.node(KindLabeledStatement, unusedLabel, unusedBody, NodeId.none())
+  let mut stmts = List<NodeId>.make()
+  run List<NodeId>.append(&mut stmts, sw)
+  run List<NodeId>.append(&mut stmts, afterStmt)
+  run List<NodeId>.append(&mut stmts, labeled)
+  run List<NodeId>.append(&mut stmts, nextStmt)
+  run List<NodeId>.append(&mut stmts, unusedLabeled)
+  let stmtList = run b.list(&stmts)
+  let sf = run b.finish("switch.ts", stmtList)
+  let bound = run Binder.bindSourceFile(&sf)
+
+  let aFlow = bound.getFlowNodeOfNode(aStmt)
+  run Testing.expect(bound.flow.hasFlags(aFlow, FlowFlagsSwitchClause), "case 2 body starts at a switch-clause flow")
+  run Testing.expect(bound.flow.get(aFlow).clauseStart == 0 && bound.flow.get(aFlow).clauseEnd == 2, "empty case 1 shares case 2's clause range")
+  run Testing.expect(bound.flow.get(aFlow).node.index == sw.index, "switch-clause flow points at the switch")
+  run Testing.expect(bound.getFallthroughFlowNode(case2).isSome(), "case 2 falls through")
+  run Testing.expect(bound.getFallthroughFlowNode(case3).isNone(), "case 3 ends in break")
+  let bFlow = bound.getFlowNodeOfNode(bStmt)
+  run Testing.expect(bound.flow.hasFlags(bFlow, FlowFlagsBranchLabel) && bound.flow.antecedentCount(bFlow) == 2, "case 3 joins its clause and the fallthrough")
+  let afterFlow = bound.getFlowNodeOfNode(afterStmt)
+  run Testing.expect(bound.flow.hasFlags(afterFlow, FlowFlagsBranchLabel), "post-switch label")
+  run Testing.expect(bound.flow.antecedentCount(afterFlow) == 2, "post-switch joins break and default end")
+
+  let innerWhileFlow = bound.getFlowNodeOfNode(innerWhile)
+  run Testing.expect(bound.flow.hasFlags(innerWhileFlow, FlowFlagsTrueCondition), "outer body starts on x truthy")
+  let outerLoop = bound.flow.get(innerWhileFlow).antecedent
+  run Testing.expect(bound.flow.hasFlags(outerLoop, FlowFlagsLoopLabel), "outer loop label")
+  run Testing.expect(bound.flow.antecedentCount(outerLoop) == 2, "outer loop: entry + continue outer")
+  let continueEdge = bound.flow.listAt(bound.flow.get(outerLoop).antecedents, 1)
+  run Testing.expect(bound.flow.get(continueEdge).node.index == y.index, "continue outer comes from y truthy")
+  let nextFlow = bound.getFlowNodeOfNode(nextStmt)
+  run Testing.expect(bound.flow.hasFlags(nextFlow, FlowFlagsBranchLabel) && bound.flow.antecedentCount(nextFlow) == 2, "after label: break outer + loop exit")
+  run Testing.expect(!bound.isUnreachable(outerLabel), "referenced label is not flagged")
+  run Testing.expect(bound.isUnreachable(unusedLabel), "unreferenced label is flagged")
+  run Testing.expect(bound.isUnreachable(nextStmt) == false, "code after labeled loop is reachable")
+}
+
+test effect fn bindSwitchAndLabels() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseSwitchAndLabels() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseTryCatchFinally() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut b = AstBuilder.make("tf q 1 2 cleanup after e fin done")
+  let empty = run b.list0()
+  // function tf() { try { q = 1; return; } finally { cleanup(); } after(); }
+  let assign1 = run assignStatement(&mut b, "q", "1")
+  let ret = run b.node(KindReturnStatement, NodeId.none(), NodeId.none(), NodeId.none())
+  let tryList = run b.list2(assign1, ret)
+  let tryBlock = run block(&mut b, tryList)
+  let cleanup = run callStatement(&mut b, "cleanup")
+  let finList = run b.list1(cleanup)
+  let finBlock = run block(&mut b, finList)
+  let tryStmt = run b.node(KindTryStatement, tryBlock, NodeId.none(), finBlock)
+  let afterStmt = run callStatement(&mut b, "after")
+  let bodyList = run b.list2(tryStmt, afterStmt)
+  let body = run block(&mut b, bodyList)
+  let tfName = run b.ident("tf")
+  let tf = run b.nodeWithList(KindFunctionDeclaration, tfName, NodeId.none(), body, empty)
+  // try { q = 1; } catch (e) { q = 2; } finally { fin(); } done();
+  let assign2 = run assignStatement(&mut b, "q", "1")
+  let try2List = run b.list1(assign2)
+  let try2Block = run block(&mut b, try2List)
+  let eName = run b.ident("e")
+  let eDecl = run b.node(KindVariableDeclaration, eName, NodeId.none(), NodeId.none())
+  let assign3 = run assignStatement(&mut b, "q", "2")
+  let catchList = run b.list1(assign3)
+  let catchBlock = run block(&mut b, catchList)
+  let catchClause = run b.node(KindCatchClause, eDecl, catchBlock, NodeId.none())
+  let fin = run callStatement(&mut b, "fin")
+  let fin2List = run b.list1(fin)
+  let fin2Block = run block(&mut b, fin2List)
+  let try2 = run b.node(KindTryStatement, try2Block, catchClause, fin2Block)
+  let doneStmt = run callStatement(&mut b, "done")
+  let stmts = run b.list3(tf, try2, doneStmt)
+  let sf = run b.finish("try.ts", stmts)
+  let bound = run Binder.bindSourceFile(&sf)
+
+  run Testing.expect(bound.isUnreachable(afterStmt), "try { return } finally {} makes the rest unreachable")
+  run Testing.expect(!bound.hasImplicitReturn(tf), "tf never falls off the end")
+  run Testing.expect(!bound.isUnreachable(cleanup), "finally block is reachable")
+  let doneFlow = bound.getFlowNodeOfNode(doneStmt)
+  run Testing.expect(bound.flow.hasFlags(doneFlow, FlowFlagsReduceLabel), "flow past finally goes through a reduce label")
+  let target = bound.flow.get(doneFlow).reduceTarget
+  run Testing.expect(bound.flow.hasFlags(target, FlowFlagsBranchLabel), "reduce target is the finally label")
+  run Testing.expect(bound.flow.listLength(bound.flow.get(doneFlow).reduceAntecedents) == 2, "normal exits: end of try and end of catch")
+  run Testing.expect(bound.flow.antecedentCount(target) >= 4, "finally label also sees exception flows")
+  let catchScope = bound.localsScopeOf(catchClause)
+  run Testing.expect(catchScope != NO_SCOPE, "catch clause owns a scope")
+  run Testing.expect(bound.symbolFlags(bound.lookupLocal(catchScope, "e")) == SymbolFlagsBlockScopedVariable, "catch variable is block scoped")
+  run Testing.expect(bound.lookupLocal(0, "e").isNone(), "catch variable does not leak")
+  let catchStart = bound.getFlowNodeOfNode(assign3)
+  run Testing.expect(bound.flow.hasFlags(catchStart, FlowFlagsBranchLabel), "catch starts at the exception label")
+  run Testing.expect(bound.flow.antecedentCount(catchStart) == 2, "exception label: pre-try flow + try mutation")
+}
+
+test effect fn bindTryCatchFinally() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseTryCatchFinally() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseForAndDoLoops() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut b = AstBuilder.make("i n body z d")
+  // for (let i; i !== n; ) { body(); }
+  let iName = run b.ident("i")
+  let iDecl = run b.node(KindVariableDeclaration, iName, NodeId.none(), NodeId.none())
+  let mut initList = Node.make(KindVariableDeclarationList, 0, 0)
+  initList.flags = NodeFlagsLet
+  initList.list = run b.list1(iDecl)
+  let init = run b.add(initList)
+  let iRef = run b.ident("i")
+  let nRef = run b.ident("n")
+  let mut cond = Node.make(KindBinaryExpression, 0, 0)
+  cond.operatorKind = KindExclamationEqualsEqualsToken
+  cond.a = iRef
+  cond.b = nRef
+  let condId = run b.add(cond)
+  let bodyCall = run callStatement(&mut b, "body")
+  let forBodyList = run b.list1(bodyCall)
+  let forBody = run block(&mut b, forBodyList)
+  let forStmtList = run b.list1(forBody)
+  let forStmt = run b.nodeWithList(KindForStatement, init, condId, NodeId.none(), forStmtList)
+  // do { d(); } while (z);
+  let dCall = run callStatement(&mut b, "d")
+  let doBodyList = run b.list1(dCall)
+  let doBody = run block(&mut b, doBodyList)
+  let z = run b.ident("z")
+  let doStmt = run b.node(KindDoStatement, doBody, z, NodeId.none())
+  let tail = run callStatement(&mut b, "d")
+  let stmts = run b.list3(forStmt, doStmt, tail)
+  let sf = run b.finish("loops.ts", stmts)
+  let bound = run Binder.bindSourceFile(&sf)
+
+  let forScope = bound.localsScopeOf(forStmt)
+  run Testing.expect(forScope != NO_SCOPE, "for statement owns a scope")
+  run Testing.expect(bound.lookupLocal(forScope, "i").isSome(), "let i lives in the for scope")
+  run Testing.expect(bound.lookupLocal(0, "i").isNone(), "let i does not leak to the file")
+  let bodyFlow = bound.getFlowNodeOfNode(bodyCall)
+  run Testing.expect(bound.flow.hasFlags(bodyFlow, FlowFlagsTrueCondition), "for body narrows the condition")
+  let forLoop = bound.flow.get(bodyFlow).antecedent
+  run Testing.expect(bound.flow.hasFlags(forLoop, FlowFlagsLoopLabel), "for loop label")
+  run Testing.expect(bound.flow.antecedentCount(forLoop) == 2, "for loop: entry + back edge after body call")
+  let doBodyFlow = bound.getFlowNodeOfNode(dCall)
+  run Testing.expect(bound.flow.hasFlags(doBodyFlow, FlowFlagsLoopLabel), "do body starts at its loop label")
+  let tailFlow = bound.getFlowNodeOfNode(tail)
+  run Testing.expect(bound.flow.hasFlags(tailFlow, FlowFlagsFalseCondition) && bound.flow.get(tailFlow).node.index == z.index, "do-while exits on z falsy")
+  run Testing.expect(bound.flow.hasFlags(bound.flow.get(tailFlow).antecedent, FlowFlagsCall), "do condition follows the body call")
+}
+
+test effect fn bindForAndDoLoops() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseForAndDoLoops() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn caseLogicalAndFunctionExpressions() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let src = "function q(x: number, y: number) { if (x && y) { use(x); } }\nconst r = ((p) => p + 1)(2);\nconst s = (p2) => p2;\n"
+  let sf = run Parser.parseSourceFile("logic.ts", src)
+  let bound = run Binder.bindSourceFile(&sf)
+  let useStmt = findNth(&sf, KindExpressionStatement, 0)
+  let useFlow = bound.getFlowNodeOfNode(useStmt)
+  run Testing.expect(bound.flow.hasFlags(useFlow, FlowFlagsTrueCondition) && sf.nodeText(bound.flow.get(useFlow).node) == "y", "then branch narrows y truthy")
+  let xCond = bound.flow.get(useFlow).antecedent
+  run Testing.expect(bound.flow.hasFlags(xCond, FlowFlagsTrueCondition) && sf.nodeText(bound.flow.get(xCond).node) == "x", "y is evaluated after x truthy")
+  run Testing.expect(bound.flow.hasFlags(bound.getFlowNodeOfNode(useStmt), FlowFlagsTrueCondition), "flow recorded on statement")
+
+  let iife = findNth(&sf, KindArrowFunction, 0)
+  let arrow = findNth(&sf, KindArrowFunction, 1)
+  run Testing.expect(bound.lookupLocal(bound.scopeForNode(iife), "p").isSome(), "arrow parameter p bound in arrow scope")
+  run Testing.expect(bound.lookupLocal(bound.scopeForNode(arrow), "p2").isSome(), "arrow parameter p2 bound in arrow scope")
+  run Testing.expect((bound.symbolFlags(bound.getSymbolOfNode(arrow)) & SymbolFlagsFunction) != 0, "arrow gets an anonymous function symbol")
+  run Testing.expect(String.view(&bound.symbol(bound.getSymbolOfNode(arrow)).name) == "__function", "anonymous function symbol name")
+  // The body identifier of a plain arrow sees a fresh Start node; the IIFE body continues the outer flow.
+  let p2Ref = sf.arena.get(arrow).c
+  let p2Flow = bound.getFlowNodeOfNode(p2Ref)
+  run Testing.expect(bound.flow.hasFlags(p2Flow, FlowFlagsStart) && bound.flow.get(p2Flow).node.index == arrow.index, "arrow body starts at its own Start node")
+  let iifeBody = sf.arena.get(iife).c
+  let pRef = sf.arena.get(iifeBody).a
+  let rStmt = findNth(&sf, KindVariableStatement, 0)
+  run Testing.expect(bound.getFlowNodeOfNode(pRef).equals(bound.getFlowNodeOfNode(rStmt)), "IIFE body continues the enclosing flow")
+  run Testing.expect(bound.flow.get(bound.getFlowNodeOfNode(pRef)).node.isNone(), "IIFE body flow is not an arrow Start node")
+  run Testing.expect(bound.hasImplicitReturn(arrow), "expression-bodied arrow returns implicitly")
+}
+
+test effect fn bindLogicalAndFunctionExpressions() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run caseLogicalAndFunctionExpressions() |> Effect.provideMut<Allocator>(&mut allocator)
 }

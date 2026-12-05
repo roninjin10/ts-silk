@@ -1,0 +1,148 @@
+//! Hand-built `SourceFile` trees for binder tests.
+//!
+//! The bootstrap parser does not yet parse `switch`, `try`, labels, `for`, `do`, classes,
+//! enums, namespaces, or import clauses. `AstBuilder` builds those trees directly using the
+//! node slot layout documented in `binder.silk`, so the binder can be tested ahead of the parser.
+
+import ast.ast { Node, NodeArena, NodeId, NodeList, SourceFile }
+import ast.kind { Kind, KindIdentifier, KindSourceFile, KindStringLiteral }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.text.string { String }
+
+pub struct AstBuilder<'src> {
+  pub text: string<'src>,
+  pub arena: NodeArena,
+}
+
+impl<'src> AstBuilder<'src> {
+  pub fn make(text: string<'src>) -> AstBuilder<'src> {
+    return AstBuilder<'src> { text: text, arena: NodeArena.make() }
+  }
+
+  /// Allocates a node of `kind` whose text span is the first occurrence of `name` in the source.
+  pub effect fn named(self: &mut Self, kind: Kind, name: string) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = match String.find(self.text, name) {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => 0
+    }
+    let mut node = Node.make(kind, start, start + String.byteLength(name))
+    node.textStart = start
+    node.textEnd = start + String.byteLength(name)
+    return run self.arena.alloc(node)
+  }
+
+  /// Identifier node spanning the first occurrence of `name` in the source.
+  pub effect fn ident(self: &mut Self, name: string) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run self.named(KindIdentifier, name)
+  }
+
+  /// String literal node spanning the first occurrence of `quoted` (including quotes).
+  pub effect fn str(self: &mut Self, quoted: string) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run self.named(KindStringLiteral, quoted)
+  }
+
+  pub effect fn add(self: &mut Self, node: Node) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run self.arena.alloc(node)
+  }
+
+  /// Allocates a node with slots `a`, `b`, `c`.
+  pub effect fn node(self: &mut Self, kind: Kind, a: NodeId, b: NodeId, c: NodeId) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut n = Node.make(kind, 0, 0)
+    n.a = a
+    n.b = b
+    n.c = c
+    return run self.arena.alloc(n)
+  }
+
+  /// Allocates a node with slots `a`, `b`, `c` and child list `list`.
+  pub effect fn nodeWithList(self: &mut Self, kind: Kind, a: NodeId, b: NodeId, c: NodeId, list: NodeList) -> NodeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut n = Node.make(kind, 0, 0)
+    n.a = a
+    n.b = b
+    n.c = c
+    n.list = list
+    return run self.arena.alloc(n)
+  }
+
+  pub effect fn list(self: &mut Self, items: &List<NodeId>) -> NodeList
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run self.arena.allocList(items)
+  }
+
+  pub effect fn list0(self: &mut Self) -> NodeList
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let items = List<NodeId>.make()
+    return run self.arena.allocList(&items)
+  }
+
+  pub effect fn list1(self: &mut Self, a: NodeId) -> NodeList
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut items = List<NodeId>.make()
+    run List<NodeId>.append(&mut items, a)
+    return run self.arena.allocList(&items)
+  }
+
+  pub effect fn list2(self: &mut Self, a: NodeId, b: NodeId) -> NodeList
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut items = List<NodeId>.make()
+    run List<NodeId>.append(&mut items, a)
+    run List<NodeId>.append(&mut items, b)
+    return run self.arena.allocList(&items)
+  }
+
+  pub effect fn list3(self: &mut Self, a: NodeId, b: NodeId, c: NodeId) -> NodeList
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut items = List<NodeId>.make()
+    run List<NodeId>.append(&mut items, a)
+    run List<NodeId>.append(&mut items, b)
+    run List<NodeId>.append(&mut items, c)
+    return run self.arena.allocList(&items)
+  }
+
+  pub effect fn list4(self: &mut Self, a: NodeId, b: NodeId, c: NodeId, d: NodeId) -> NodeList
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut items = List<NodeId>.make()
+    run List<NodeId>.append(&mut items, a)
+    run List<NodeId>.append(&mut items, b)
+    run List<NodeId>.append(&mut items, c)
+    run List<NodeId>.append(&mut items, d)
+    return run self.arena.allocList(&items)
+  }
+
+  /// Wraps `statements` in a `SourceFile` root.
+  pub effect fn finish(self: Self, fileName: string<'src>, statements: NodeList) -> SourceFile<'src>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut arena = move self.arena
+    let mut root = Node.make(KindSourceFile, 0, String.byteLength(self.text))
+    root.list = statements
+    let rootId = run arena.alloc(root)
+    return SourceFile<'src> {
+      fileName: fileName,
+      text: self.text,
+      root: rootId,
+      arena: move arena,
+      errorCount: 0,
+    }
+  }
+}
