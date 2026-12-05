@@ -1,0 +1,418 @@
+//! Phase 3 Stage 5 (Emit): From-scratch WebAssembly 1.0 binary encoder written in Silk.
+
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+// WebAssembly value types
+pub const WASM_I32: u8 = 0x7F
+pub const WASM_I64: u8 = 0x7E
+pub const WASM_F32: u8 = 0x7D
+pub const WASM_F64: u8 = 0x7C
+pub const WASM_VOID: u8 = 0x40
+
+// WebAssembly section IDs
+pub const SEC_TYPE: u8 = 0x01
+pub const SEC_FUNCTION: u8 = 0x03
+pub const SEC_MEMORY: u8 = 0x05
+pub const SEC_GLOBAL: u8 = 0x06
+pub const SEC_EXPORT: u8 = 0x07
+pub const SEC_CODE: u8 = 0x0A
+
+// WebAssembly export kinds
+pub const EXPORT_FUNC: u8 = 0x00
+pub const EXPORT_MEMORY: u8 = 0x02
+pub const EXPORT_GLOBAL: u8 = 0x03
+
+// WebAssembly opcodes
+pub const OP_UNREACHABLE: u8 = 0x00
+pub const OP_NOP: u8 = 0x01
+pub const OP_BLOCK: u8 = 0x02
+pub const OP_LOOP: u8 = 0x03
+pub const OP_IF: u8 = 0x04
+pub const OP_ELSE: u8 = 0x05
+pub const OP_END: u8 = 0x0B
+pub const OP_BR: u8 = 0x0C
+pub const OP_BR_IF: u8 = 0x0D
+pub const OP_RETURN: u8 = 0x0F
+pub const OP_CALL: u8 = 0x10
+pub const OP_DROP: u8 = 0x1A
+pub const OP_LOCAL_GET: u8 = 0x20
+pub const OP_LOCAL_SET: u8 = 0x21
+pub const OP_LOCAL_TEE: u8 = 0x22
+pub const OP_GLOBAL_GET: u8 = 0x23
+pub const OP_GLOBAL_SET: u8 = 0x24
+pub const OP_I32_CONST: u8 = 0x41
+pub const OP_I64_CONST: u8 = 0x42
+pub const OP_I32_EQZ: u8 = 0x45
+pub const OP_I32_EQ: u8 = 0x46
+pub const OP_I32_NE: u8 = 0x47
+pub const OP_I32_ADD: u8 = 0x6A
+pub const OP_I32_SUB: u8 = 0x6B
+pub const OP_I64_EQZ: u8 = 0x50
+pub const OP_I64_EQ: u8 = 0x51
+pub const OP_I64_NE: u8 = 0x52
+pub const OP_I64_LT_S: u8 = 0x53
+pub const OP_I64_GT_S: u8 = 0x55
+pub const OP_I64_LE_S: u8 = 0x57
+pub const OP_I64_GE_S: u8 = 0x59
+pub const OP_I64_ADD: u8 = 0x7C
+pub const OP_I64_SUB: u8 = 0x7D
+pub const OP_I64_MUL: u8 = 0x7E
+pub const OP_I64_DIV_S: u8 = 0x7F
+pub const OP_I64_REM_S: u8 = 0x81
+pub const OP_I64_AND: u8 = 0x83
+pub const OP_I64_OR: u8 = 0x84
+pub const OP_I64_XOR: u8 = 0x85
+pub const OP_I64_EXTEND_I32_S: u8 = 0xAC
+pub const OP_I64_EXTEND_I32_U: u8 = 0xAD
+pub const OP_I32_WRAP_I64: u8 = 0xA7
+
+/// Low-level byte buffer with LEB128 and Wasm section helpers.
+pub struct ByteBuf {
+  pub data: List<u8>,
+}
+
+impl ByteBuf {
+  pub fn make() -> ByteBuf {
+    return ByteBuf { data: List<u8>.make() }
+  }
+
+  pub fn len(self: &Self) -> usize {
+    return List<u8>.length(&self.data)
+  }
+
+  pub fn asSlice(self: &Self) -> &[u8] {
+    return List<u8>.asSlice(&self.data)
+  }
+
+  pub effect fn push(self: &mut Self, b: u8) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<u8>.append(&mut self.data, b)
+  }
+
+  pub effect fn pushSlice(self: &mut Self, slice: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut i: usize = 0
+    while i < slice.length {
+      run List<u8>.append(&mut self.data, slice[i])
+      i = i + 1
+    }
+  }
+
+  /// Unsigned LEB128 encoding for `u32`.
+  pub effect fn pushU32(self: &mut Self, value: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut v = value
+    while true {
+      let low = u32.toU8(v & 0x7F)
+      v = u32.shiftRight(v, 7)
+      if v == 0 {
+        run self.push(low)
+        break
+      }
+      run self.push(low | 0x80)
+    }
+  }
+
+  /// Signed LEB128 encoding for `i64`.
+  pub effect fn pushI64(self: &mut Self, value: i64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut v = value
+    while true {
+      let byte = i64.toU8(v & 0x7F)
+      v = i64.shiftRight(v, 7)
+      let signSet = (byte & 0x40) != 0
+      if (v == 0 && !signSet) || (v == -1 && signSet) {
+        run self.push(byte)
+        break
+      }
+      run self.push(byte | 0x80)
+    }
+  }
+
+  /// Signed LEB128 encoding for `i32` (via i64).
+  pub effect fn pushI32(self: &mut Self, value: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.pushI64(i32.toI64(value))
+  }
+
+  pub effect fn pushName(self: &mut Self, name: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let bytes = String.utf8Bytes(name)
+    run self.pushU32(usize.toU32(bytes.length))
+    run self.pushSlice(bytes)
+  }
+
+  pub effect fn pushSection(self: &mut Self, sectionId: u8, payload: &ByteBuf) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.push(sectionId)
+    run self.pushU32(usize.toU32(payload.len()))
+    run self.pushSlice(payload.asSlice())
+  }
+}
+
+/// Wasm function type signature: `paramCount` `i64` params -> `resultType` (`WASM_I64` or `WASM_I32`).
+pub struct WasmFuncType {
+  pub paramCount: u32,
+  pub resultType: u8,
+}
+
+/// Wasm global definition (`i32` or `i64`, mutable, initialized to constant).
+pub struct WasmGlobalDef {
+  pub valType: u8,
+  pub mutable: bool,
+  pub initValue: i64,
+}
+
+/// Wasm function definition (type index, extra i64 local count, raw instruction bytes).
+pub struct WasmFuncDef {
+  pub name: String,
+  pub typeIndex: u32,
+  pub localI64Count: u32,
+  pub body: ByteBuf,
+  pub exported: bool,
+}
+
+/// Complete WebAssembly module builder.
+pub struct WasmModule {
+  pub types: List<WasmFuncType>,
+  pub globals: List<WasmGlobalDef>,
+  pub funcs: List<WasmFuncDef>,
+  pub memoryPages: u32,
+}
+
+impl WasmModule {
+  pub fn make() -> WasmModule {
+    return WasmModule {
+      types: List<WasmFuncType>.make(),
+      globals: List<WasmGlobalDef>.make(),
+      funcs: List<WasmFuncDef>.make(),
+      memoryPages: 1,
+    }
+  }
+
+  pub effect fn addType(self: &mut Self, paramCount: u32, resultType: u8) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let slice = List<WasmFuncType>.asSlice(&self.types)
+    let mut i: usize = 0
+    while i < slice.length {
+      if slice[i].paramCount == paramCount && slice[i].resultType == resultType {
+        return usize.toU32(i)
+      }
+      i = i + 1
+    }
+    let idx = usize.toU32(slice.length)
+    run List<WasmFuncType>.append(&mut self.types, WasmFuncType {
+      paramCount: paramCount,
+      resultType: resultType,
+    })
+    return idx
+  }
+
+  pub effect fn addGlobal(self: &mut Self, valType: u8, mutable: bool, initValue: i64) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<WasmGlobalDef>.length(&self.globals))
+    run List<WasmGlobalDef>.append(&mut self.globals, WasmGlobalDef {
+      valType: valType,
+      mutable: mutable,
+      initValue: initValue,
+    })
+    return idx
+  }
+
+  pub effect fn addFunc(
+    self: &mut Self,
+    name: string,
+    paramCount: u32,
+    resultType: u8,
+    localI64Count: u32,
+    body: ByteBuf,
+    exported: bool,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let typeIdx = run self.addType(paramCount, resultType)
+    let funcIdx = usize.toU32(List<WasmFuncDef>.length(&self.funcs))
+    let ownedName = run String.copy(name)
+    run List<WasmFuncDef>.append(&mut self.funcs, WasmFuncDef {
+      name: move ownedName,
+      typeIndex: typeIdx,
+      localI64Count: localI64Count,
+      body: move body,
+      exported: exported,
+    })
+    return funcIdx
+  }
+
+  /// Encodes the entire module into a spec-compliant `.wasm` binary.
+  pub effect fn encode(self: &Self) -> ByteBuf
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut out = ByteBuf.make()
+    // Magic `\0asm` + Version 1
+    run out.push(0x00)
+    run out.push(0x61)
+    run out.push(0x73)
+    run out.push(0x6D)
+    run out.push(0x01)
+    run out.push(0x00)
+    run out.push(0x00)
+    run out.push(0x00)
+
+    // 1. Type Section
+    let types = List<WasmFuncType>.asSlice(&self.types)
+    if types.length > 0 {
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(usize.toU32(types.length))
+      let mut i: usize = 0
+      while i < types.length {
+        run sec.push(0x60) // functype
+        run sec.pushU32(types[i].paramCount)
+        let mut p: u32 = 0
+        while p < types[i].paramCount {
+          run sec.push(WASM_I64)
+          p = p + 1
+        }
+        run sec.pushU32(1)
+        run sec.push(types[i].resultType)
+        i = i + 1
+      }
+      run out.pushSection(SEC_TYPE, &sec)
+    }
+
+    // 2. Function Section
+    let funcs = List<WasmFuncDef>.asSlice(&self.funcs)
+    if funcs.length > 0 {
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(usize.toU32(funcs.length))
+      let mut i: usize = 0
+      while i < funcs.length {
+        run sec.pushU32(funcs[i].typeIndex)
+        i = i + 1
+      }
+      run out.pushSection(SEC_FUNCTION, &sec)
+    }
+
+    // 3. Memory Section
+    if self.memoryPages > 0 {
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(1)
+      run sec.push(0x00) // min only
+      run sec.pushU32(self.memoryPages)
+      run out.pushSection(SEC_MEMORY, &sec)
+    }
+
+    // 4. Global Section
+    let globals = List<WasmGlobalDef>.asSlice(&self.globals)
+    if globals.length > 0 {
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(usize.toU32(globals.length))
+      let mut i: usize = 0
+      while i < globals.length {
+        run sec.push(globals[i].valType)
+        run sec.push(if globals[i].mutable { 0x01 } else { 0x00 })
+        if globals[i].valType == WASM_I32 {
+          run sec.push(OP_I32_CONST)
+          run sec.pushI64(globals[i].initValue)
+        } else {
+          run sec.push(OP_I64_CONST)
+          run sec.pushI64(globals[i].initValue)
+        }
+        run sec.push(OP_END)
+        i = i + 1
+      }
+      run out.pushSection(SEC_GLOBAL, &sec)
+    }
+
+    // 5. Export Section
+    let mut exportCount: u32 = if self.memoryPages > 0 { 1 } else { 0 }
+    let mut ei: usize = 0
+    while ei < funcs.length {
+      if funcs[ei].exported {
+        exportCount = exportCount + 1
+      }
+      ei = ei + 1
+    }
+    if exportCount > 0 {
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(exportCount)
+      if self.memoryPages > 0 {
+        run sec.pushName("memory")
+        run sec.push(EXPORT_MEMORY)
+        run sec.pushU32(0)
+      }
+      let mut i: usize = 0
+      while i < funcs.length {
+        if funcs[i].exported {
+          run sec.pushName(String.view(&funcs[i].name))
+          run sec.push(EXPORT_FUNC)
+          run sec.pushU32(usize.toU32(i))
+        }
+        i = i + 1
+      }
+      run out.pushSection(SEC_EXPORT, &sec)
+    }
+
+    // 6. Code Section
+    if funcs.length > 0 {
+      let mut sec = ByteBuf.make()
+      run sec.pushU32(usize.toU32(funcs.length))
+      let mut i: usize = 0
+      while i < funcs.length {
+        let mut fnBuf = ByteBuf.make()
+        if funcs[i].localI64Count > 0 {
+          run fnBuf.pushU32(1) // 1 local decl group
+          run fnBuf.pushU32(funcs[i].localI64Count)
+          run fnBuf.push(WASM_I64)
+        } else {
+          run fnBuf.pushU32(0)
+        }
+        run fnBuf.pushSlice(funcs[i].body.asSlice())
+        run fnBuf.push(OP_END)
+        run sec.pushU32(usize.toU32(fnBuf.len()))
+        run sec.pushSlice(fnBuf.asSlice())
+        i = i + 1
+      }
+      run out.pushSection(SEC_CODE, &sec)
+    }
+
+    return move out
+  }
+}
+
+test effect fn encodeValidMinimalWasmModule() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut module = WasmModule.make()
+  let mut body = ByteBuf.make()
+  run body.push(OP_LOCAL_GET) |> Effect.provideMut<Allocator>(&mut allocator)
+  run body.pushU32(0) |> Effect.provideMut<Allocator>(&mut allocator)
+  run body.push(OP_LOCAL_GET) |> Effect.provideMut<Allocator>(&mut allocator)
+  run body.pushU32(1) |> Effect.provideMut<Allocator>(&mut allocator)
+  run body.push(OP_I64_ADD) |> Effect.provideMut<Allocator>(&mut allocator)
+
+  drop run module.addFunc("add", 2, WASM_I64, 0, move body, true)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let bytes = run module.encode() |> Effect.provideMut<Allocator>(&mut allocator)
+  let slice = bytes.asSlice()
+  run Testing.expect(slice.length > 20, "non-empty wasm binary")
+  run Testing.expect(slice[0] == 0x00 && slice[1] == 0x61 && slice[2] == 0x73 && slice[3] == 0x6D, "valid \\0asm magic")
+  run Testing.expect(slice[4] == 0x01 && slice[5] == 0x00 && slice[6] == 0x00 && slice[7] == 0x00, "valid wasm v1")
+}

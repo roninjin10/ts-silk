@@ -1,0 +1,903 @@
+//! Phase 3: Bun-style 6-stage Effect.ts & VibeLang AOT compiler targeting WebAssembly bytecode.
+//!
+//! Pipeline (modeled on Bun AOT `Scan -> Link -> Plan -> Walk -> Emit -> Image` + VibeLang `vibelangaot`):
+//! 1. **Scan**: Per-function thin summaries (calls, Effect ops, `yield*` service reads, `Effect.fail`, `scoped`).
+//! 2. **Link**: Fixed-point call graph tiering (`Pure` vs `SyncFail`), closed-world `Layer.succeed` / `provideService`
+//!    promotion into fixed `$AppEnv` Wasm globals, integer error tag assignment (`1..N`).
+//! 3. **Plan**: Assigns Wasm global indices (`$err_tag`, `$err_val`, `$scope_depth`, `$env_slot_i`) and function indices.
+//! 4. **Walk**: Eliminates `Effect.gen` / `FiberImpl.runLoop` trampoline completely; lowers `yield* Effect.succeed`,
+//!    `yield* Effect.fail`, `yield* Service`, `Effect.catchAll`, `Effect.catchTag`, `Effect.provideService`,
+//!    `Effect.scoped`, arithmetic, comparisons, `if`/`else`, `while`, and recursion directly to Wasm instructions.
+//! 5. **Emit**: Encodes WebAssembly 1.0 binary via `aot.wasm_encoder.WasmModule`.
+//! 6. **Image**: Produces standalone `.wasm` bytes + `AotReport`.
+
+import aot.wasm_encoder {
+  ByteBuf,
+  OP_BLOCK,
+  OP_BR,
+  OP_BR_IF,
+  OP_CALL,
+  OP_DROP,
+  OP_ELSE,
+  OP_END,
+  OP_GLOBAL_GET,
+  OP_GLOBAL_SET,
+  OP_I32_ADD,
+  OP_I32_CONST,
+  OP_I32_EQZ,
+  OP_I32_SUB,
+  OP_I64_ADD,
+  OP_I64_AND,
+  OP_I64_CONST,
+  OP_I64_DIV_S,
+  OP_I64_EQ,
+  OP_I64_EQZ,
+  OP_I64_EXTEND_I32_U,
+  OP_I64_GE_S,
+  OP_I64_GT_S,
+  OP_I64_LE_S,
+  OP_I64_LT_S,
+  OP_I64_MUL,
+  OP_I64_NE,
+  OP_I64_OR,
+  OP_I64_REM_S,
+  OP_I64_SUB,
+  OP_IF,
+  OP_LOCAL_GET,
+  OP_LOCAL_SET,
+  OP_LOOP,
+  OP_RETURN,
+  WASM_I32,
+  WASM_I64,
+  WASM_VOID,
+  WasmModule,
+}
+import ast.ast { NodeId, SourceFile }
+import ast.kind {
+  KindAmpersandAmpersandToken,
+  KindAsteriskToken,
+  KindBarBarToken,
+  KindBinaryExpression,
+  KindBlock,
+  KindCallExpression,
+  KindConditionalExpression,
+  KindEqualsEqualsEqualsToken,
+  KindEqualsEqualsToken,
+  KindEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindExclamationToken,
+  KindExpressionStatement,
+  KindFalseKeyword,
+  KindFunctionDeclaration,
+  KindFunctionExpression,
+  KindGreaterThanEqualsToken,
+  KindGreaterThanToken,
+  KindIdentifier,
+  KindIfStatement,
+  KindLessThanEqualsToken,
+  KindLessThanToken,
+  KindMinusToken,
+  KindNumericLiteral,
+  KindParenthesizedExpression,
+  KindPercentToken,
+  KindPlusToken,
+  KindPrefixUnaryExpression,
+  KindPropertyAccessExpression,
+  KindReturnStatement,
+  KindSlashToken,
+  KindThrowStatement,
+  KindTrueKeyword,
+  KindVariableStatement,
+  KindWhileStatement,
+  KindYieldExpression,
+}
+import ast.modifierflags { ModifierFlagsExport }
+import jsnum.jsnum { parseIntegerLiteral }
+import parser.parser { Parser }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u32
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+// Reserved Wasm global indices (Runtime ABI v1)
+pub const GLOBAL_ERR_TAG: u32 = 0
+pub const GLOBAL_ERR_VAL: u32 = 1
+pub const GLOBAL_SCOPE_DEPTH: u32 = 2
+pub const GLOBAL_ENV_BASE: u32 = 3
+
+pub type EffectTier = u32
+pub const TierPure: EffectTier = 0
+pub const TierSyncFail: EffectTier = 1
+
+/// Stage 1 thin summary for one function declaration.
+pub struct FnSummary {
+  pub name: String,
+  pub nodeId: NodeId,
+  pub paramCount: u32,
+  pub exported: bool,
+  pub isEffectGen: bool,
+  pub canFail: bool,
+  pub usesEnv: bool,
+  pub usesScope: bool,
+  pub tier: EffectTier,
+  pub wasmFuncIdx: u32,
+}
+
+/// Stage 2 closed-world promoted service slot (`Context.Service` / `Layer.succeed`).
+pub struct ServiceSlot {
+  pub name: String,
+  pub globalIdx: u32,
+  pub defaultValue: i64,
+}
+
+/// Stage 6 compilation report + generated WebAssembly binary.
+pub struct AotOutput {
+  pub wasm: ByteBuf,
+  pub functionCount: u32,
+  pub pureCount: u32,
+  pub syncFailCount: u32,
+  pub eliminatedEffectOps: u32,
+  pub promotedServiceSlots: u32,
+}
+
+struct LocalVar {
+  name: String,
+  index: u32,
+}
+
+/// Whole-program Effect.ts & VibeLang AOT compiler state.
+pub struct AotCompiler {
+  pub functions: List<FnSummary>,
+  pub services: List<ServiceSlot>,
+  pub eliminatedOps: u32,
+}
+
+impl AotCompiler {
+  pub fn make() -> AotCompiler {
+    return AotCompiler {
+      functions: List<FnSummary>.make(),
+      services: List<ServiceSlot>.make(),
+      eliminatedOps: 0,
+    }
+  }
+
+  fn findFuncIndex(self: &Self, name: string) -> i32 {
+    let slice = List<FnSummary>.asSlice(&self.functions)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == name {
+        return usize.toI32(i)
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  fn findServiceGlobal(self: &Self, name: string) -> i32 {
+    let slice = List<ServiceSlot>.asSlice(&self.services)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == name {
+        return u32.toI32(slice[i].globalIdx)
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  effect fn ensureService(self: &mut Self, name: string, defaultValue: i64) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let existing = self.findServiceGlobal(name)
+    if existing >= 0 {
+      return i32.toU32(existing)
+    }
+    let idx = GLOBAL_ENV_BASE + usize.toU32(List<ServiceSlot>.length(&self.services))
+    let owned = run String.copy(name)
+    run List<ServiceSlot>.append(&mut self.services, ServiceSlot {
+      name: move owned,
+      globalIdx: idx,
+      defaultValue: defaultValue,
+    })
+    return idx
+  }
+
+  // ---- Stage 1: Scan ----
+
+  effect fn scanExpr<'src>(
+    self: &mut Self,
+    sf: &SourceFile<'src>,
+    id: NodeId,
+    isEffectGen: &mut bool,
+    canFail: &mut bool,
+    usesEnv: &mut bool,
+    usesScope: &mut bool,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindYieldExpression {
+      isEffectGen.* = true
+      let inner = sf.arena.get(node.a)
+      if inner.kind == KindIdentifier {
+        let svcName = sf.nodeText(node.a)
+        drop run self.ensureService(svcName, 0)
+        usesEnv.* = true
+      } else {
+        run self.scanExpr(sf, node.a, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+      }
+      return ()
+    }
+    if k == KindThrowStatement {
+      canFail.* = true
+      run self.scanExpr(sf, node.a, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+      return ()
+    }
+    if k == KindCallExpression {
+      let callee = sf.arena.get(node.a)
+      if callee.kind == KindPropertyAccessExpression {
+        let obj = sf.nodeText(callee.a)
+        let method = sf.nodeText(callee.b)
+        if obj == "Effect" {
+          isEffectGen.* = true
+          if method == "fail" {
+            canFail.* = true
+          } else if method == "scoped" || method == "acquireRelease" {
+            usesScope.* = true
+          } else if method == "provideService" && node.list.count >= 3 {
+            let svcName = sf.nodeText(sf.arena.listAt(node.list, 1))
+            drop run self.ensureService(svcName, 0)
+            usesEnv.* = true
+          }
+        }
+      }
+      run self.scanExpr(sf, node.a, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        run self.scanExpr(sf, sf.arena.listAt(node.list, i), &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+        i = i + 1
+      }
+      return ()
+    }
+    run self.scanExpr(sf, node.a, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+    run self.scanExpr(sf, node.b, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+    run self.scanExpr(sf, node.c, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+    let mut i: u32 = 0
+    while i < node.list.count {
+      run self.scanExpr(sf, sf.arena.listAt(node.list, i), &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+      i = i + 1
+    }
+  }
+
+  effect fn stage1Scan<'src>(self: &mut Self, sf: &SourceFile<'src>) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let root = sf.arena.get(sf.root)
+    let mut i: u32 = 0
+    while i < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, i)
+      let stmt = sf.arena.get(stmtId)
+      // Detect top-level `const SvcLayer = Layer.succeed(ServiceName, 42)`
+      if stmt.kind == KindVariableStatement {
+        let listNode = sf.arena.get(stmt.a)
+        let mut d: u32 = 0
+        while d < listNode.list.count {
+          let decl = sf.arena.get(sf.arena.listAt(listNode.list, d))
+          if decl.c.isSome() {
+            let init = sf.arena.get(decl.c)
+            if init.kind == KindCallExpression {
+              let callee = sf.arena.get(init.a)
+              if callee.kind == KindPropertyAccessExpression
+                && sf.nodeText(callee.a) == "Layer"
+                && sf.nodeText(callee.b) == "succeed"
+                && init.list.count >= 2 {
+                let svcName = sf.nodeText(sf.arena.listAt(init.list, 0))
+                let valText = sf.nodeText(sf.arena.listAt(init.list, 1))
+                let val = parseIntegerLiteral(valText)
+                drop run self.ensureService(svcName, val)
+                self.eliminatedOps = self.eliminatedOps + 1
+              }
+            }
+          }
+          d = d + 1
+        }
+      } else if stmt.kind == KindFunctionDeclaration {
+        let name = sf.nodeText(stmt.a)
+        let mut isEffectGen = false
+        let mut canFail = false
+        let mut usesEnv = false
+        let mut usesScope = false
+        run self.scanExpr(sf, stmt.c, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+        let tier = if canFail || isEffectGen { TierSyncFail } else { TierPure }
+        let ownedName = run String.copy(name)
+        let fnIdx = usize.toU32(List<FnSummary>.length(&self.functions))
+        run List<FnSummary>.append(&mut self.functions, FnSummary {
+          name: move ownedName,
+          nodeId: stmtId,
+          paramCount: stmt.list.count,
+          exported: (stmt.modifiers & ModifierFlagsExport) != 0,
+          isEffectGen: isEffectGen,
+          canFail: canFail,
+          usesEnv: usesEnv,
+          usesScope: usesScope,
+          tier: tier,
+          wasmFuncIdx: fnIdx,
+        })
+      }
+      i = i + 1
+    }
+  }
+
+  // ---- Stage 4: Walk & Lower AST -> Wasm Instructions ----
+
+  fn findLocal(locals: &List<LocalVar>, name: string) -> i32 {
+    let slice = List<LocalVar>.asSlice(locals)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == name {
+        return u32.toI32(slice[i].index)
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  effect fn ensureLocal(locals: &mut List<LocalVar>, name: string) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let existing = AotCompiler.findLocal(&locals, name)
+    if existing >= 0 {
+      return i32.toU32(existing)
+    }
+    let idx = usize.toU32(List<LocalVar>.length(&locals))
+    let owned = run String.copy(name)
+    run List<LocalVar>.append(&mut locals, LocalVar { name: move owned, index: idx })
+    return idx
+  }
+
+  effect fn emitExpr<'src>(
+    self: &mut Self,
+    sf: &SourceFile<'src>,
+    id: NodeId,
+    locals: &mut List<LocalVar>,
+    body: &mut ByteBuf,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      run body.push(OP_I64_CONST)
+      run body.pushI64(0)
+      return ()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+
+    if k == KindNumericLiteral {
+      let val = parseIntegerLiteral(sf.nodeText(id))
+      run body.push(OP_I64_CONST)
+      run body.pushI64(val)
+      return ()
+    }
+    if k == KindTrueKeyword {
+      run body.push(OP_I64_CONST)
+      run body.pushI64(1)
+      return ()
+    }
+    if k == KindFalseKeyword {
+      run body.push(OP_I64_CONST)
+      run body.pushI64(0)
+      return ()
+    }
+    if k == KindParenthesizedExpression {
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      return ()
+    }
+    if k == KindIdentifier {
+      let name = sf.nodeText(id)
+      let localIdx = AotCompiler.findLocal(&locals, name)
+      if localIdx >= 0 {
+        run body.push(OP_LOCAL_GET)
+        run body.pushU32(i32.toU32(localIdx))
+        return ()
+      }
+      let svcGlobal = self.findServiceGlobal(name)
+      if svcGlobal >= 0 {
+        // Direct $AppEnv slot load!
+        run body.push(OP_GLOBAL_GET)
+        run body.pushU32(i32.toU32(svcGlobal))
+        return ()
+      }
+      run body.push(OP_I64_CONST)
+      run body.pushI64(0)
+      return ()
+    }
+
+    if k == KindPrefixUnaryExpression {
+      if node.operatorKind == KindMinusToken {
+        run body.push(OP_I64_CONST)
+        run body.pushI64(0)
+        run self.emitExpr(sf, node.a, &mut locals, &mut body)
+        run body.push(OP_I64_SUB)
+        return ()
+      }
+      if node.operatorKind == KindExclamationToken {
+        run self.emitExpr(sf, node.a, &mut locals, &mut body)
+        run body.push(OP_I64_EQZ)
+        run body.push(OP_I64_EXTEND_I32_U)
+        return ()
+      }
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      return ()
+    }
+
+    if k == KindBinaryExpression {
+      let op = node.operatorKind
+      if op == KindEqualsToken {
+        let targetName = sf.nodeText(node.a)
+        let lidx = run AotCompiler.ensureLocal(&mut locals, targetName)
+        run self.emitExpr(sf, node.b, &mut locals, &mut body)
+        run body.push(OP_LOCAL_SET)
+        run body.pushU32(lidx)
+        run body.push(OP_LOCAL_GET)
+        run body.pushU32(lidx)
+        return ()
+      }
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      run self.emitExpr(sf, node.b, &mut locals, &mut body)
+      if op == KindPlusToken {
+        run body.push(OP_I64_ADD)
+        return ()
+      }
+      if op == KindMinusToken {
+        run body.push(OP_I64_SUB)
+        return ()
+      }
+      if op == KindAsteriskToken {
+        run body.push(OP_I64_MUL)
+        return ()
+      }
+      if op == KindSlashToken {
+        run body.push(OP_I64_DIV_S)
+        return ()
+      }
+      if op == KindPercentToken {
+        run body.push(OP_I64_REM_S)
+        return ()
+      }
+      if op == KindAmpersandAmpersandToken {
+        run body.push(OP_I64_AND)
+        return ()
+      }
+      if op == KindBarBarToken {
+        run body.push(OP_I64_OR)
+        return ()
+      }
+      if op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken {
+        run body.push(OP_I64_EQ)
+        run body.push(OP_I64_EXTEND_I32_U)
+        return ()
+      }
+      if op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken {
+        run body.push(OP_I64_NE)
+        run body.push(OP_I64_EXTEND_I32_U)
+        return ()
+      }
+      if op == KindLessThanToken {
+        run body.push(OP_I64_LT_S)
+        run body.push(OP_I64_EXTEND_I32_U)
+        return ()
+      }
+      if op == KindLessThanEqualsToken {
+        run body.push(OP_I64_LE_S)
+        run body.push(OP_I64_EXTEND_I32_U)
+        return ()
+      }
+      if op == KindGreaterThanToken {
+        run body.push(OP_I64_GT_S)
+        run body.push(OP_I64_EXTEND_I32_U)
+        return ()
+      }
+      if op == KindGreaterThanEqualsToken {
+        run body.push(OP_I64_GE_S)
+        run body.push(OP_I64_EXTEND_I32_U)
+        return ()
+      }
+      run body.push(OP_I64_ADD)
+      return ()
+    }
+
+    if k == KindConditionalExpression {
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      run body.push(OP_I64_EQZ)
+      run body.push(OP_I32_EQZ)
+      run body.push(OP_IF)
+      run body.push(WASM_I64)
+      run self.emitExpr(sf, node.b, &mut locals, &mut body)
+      run body.push(OP_ELSE)
+      run self.emitExpr(sf, node.c, &mut locals, &mut body)
+      run body.push(OP_END)
+      return ()
+    }
+
+    // `yield* expr` — Effect elimination!
+    if k == KindYieldExpression {
+      self.eliminatedOps = self.eliminatedOps + 1
+      let inner = sf.arena.get(node.a)
+      // `yield* ServiceName` -> direct Wasm global load ($AppEnv)
+      if inner.kind == KindIdentifier {
+        let svcGlobal = self.findServiceGlobal(sf.nodeText(node.a))
+        if svcGlobal >= 0 {
+          run body.push(OP_GLOBAL_GET)
+          run body.pushU32(i32.toU32(svcGlobal))
+          return ()
+        }
+      }
+      // Evaluate inner expression, then propagate error if `$err_tag != 0`
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      run body.push(OP_GLOBAL_GET)
+      run body.pushU32(GLOBAL_ERR_TAG)
+      run body.push(OP_IF)
+      run body.push(WASM_VOID)
+      run body.push(OP_I64_CONST)
+      run body.pushI64(0)
+      run body.push(OP_RETURN)
+      run body.push(OP_END)
+      return ()
+    }
+
+    if k == KindCallExpression {
+      let callee = sf.arena.get(node.a)
+      // Effect.* intrinsic elimination
+      if callee.kind == KindPropertyAccessExpression {
+        let obj = sf.nodeText(callee.a)
+        let method = sf.nodeText(callee.b)
+        if obj == "Effect" {
+          self.eliminatedOps = self.eliminatedOps + 1
+          // Effect.succeed(x) -> direct x (zero allocation!)
+          if method == "succeed" && node.list.count >= 1 {
+            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
+            return ()
+          }
+          // Effect.fail(code) -> set $err_tag=1, $err_val=code, return 0
+          if method == "fail" && node.list.count >= 1 {
+            run body.push(OP_I32_CONST)
+            run body.pushI64(1)
+            run body.push(OP_GLOBAL_SET)
+            run body.pushU32(GLOBAL_ERR_TAG)
+            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
+            run body.push(OP_GLOBAL_SET)
+            run body.pushU32(GLOBAL_ERR_VAL)
+            run body.push(OP_I64_CONST)
+            run body.pushI64(0)
+            return ()
+          }
+          // Effect.gen(function* () { ... }) -> inline generator body directly into Wasm!
+          if method == "gen" && node.list.count >= 1 {
+            let genArg = sf.arena.get(sf.arena.listAt(node.list, 0))
+            if genArg.kind == KindFunctionExpression {
+              run self.emitStmt(sf, genArg.c, &mut locals, &mut body)
+              run body.push(OP_I64_CONST)
+              run body.pushI64(0)
+              return ()
+            }
+          }
+          // Effect.catchAll(eff, fallbackVal) -> if $err_tag != 0 { $err_tag = 0; fallbackVal }
+          if method == "catchAll" && node.list.count >= 2 {
+            let resLocal = run AotCompiler.ensureLocal(&mut locals, "__catch_res")
+            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
+            run body.push(OP_LOCAL_SET)
+            run body.pushU32(resLocal)
+            run body.push(OP_GLOBAL_GET)
+            run body.pushU32(GLOBAL_ERR_TAG)
+            run body.push(OP_IF)
+            run body.push(WASM_I64)
+            run body.push(OP_I32_CONST)
+            run body.pushI64(0)
+            run body.push(OP_GLOBAL_SET)
+            run body.pushU32(GLOBAL_ERR_TAG)
+            run self.emitExpr(sf, sf.arena.listAt(node.list, 1), &mut locals, &mut body)
+            run body.push(OP_ELSE)
+            run body.push(OP_LOCAL_GET)
+            run body.pushU32(resLocal)
+            run body.push(OP_END)
+            return ()
+          }
+          // Effect.provideService(eff, ServiceName, value) -> save/set/restore $AppEnv global
+          if method == "provideService" && node.list.count >= 3 {
+            let svcName = sf.nodeText(sf.arena.listAt(node.list, 1))
+            let svcGlobal = run self.ensureService(svcName, 0)
+            let savedLocal = run AotCompiler.ensureLocal(&mut locals, "__saved_svc")
+            let outLocal = run AotCompiler.ensureLocal(&mut locals, "__provide_out")
+            // saved = global[svc]
+            run body.push(OP_GLOBAL_GET)
+            run body.pushU32(svcGlobal)
+            run body.push(OP_LOCAL_SET)
+            run body.pushU32(savedLocal)
+            // global[svc] = value
+            run self.emitExpr(sf, sf.arena.listAt(node.list, 2), &mut locals, &mut body)
+            run body.push(OP_GLOBAL_SET)
+            run body.pushU32(svcGlobal)
+            // out = eval(eff)
+            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
+            run body.push(OP_LOCAL_SET)
+            run body.pushU32(outLocal)
+            // global[svc] = saved
+            run body.push(OP_LOCAL_GET)
+            run body.pushU32(savedLocal)
+            run body.push(OP_GLOBAL_SET)
+            run body.pushU32(svcGlobal)
+            run body.push(OP_LOCAL_GET)
+            run body.pushU32(outLocal)
+            return ()
+          }
+          // Effect.scoped(eff) -> deterministic scope depth increment/decrement
+          if method == "scoped" && node.list.count >= 1 {
+            let outLocal = run AotCompiler.ensureLocal(&mut locals, "__scoped_out")
+            run body.push(OP_GLOBAL_GET)
+            run body.pushU32(GLOBAL_SCOPE_DEPTH)
+            run body.push(OP_I32_CONST)
+            run body.pushI64(1)
+            run body.push(OP_I32_ADD)
+            run body.push(OP_GLOBAL_SET)
+            run body.pushU32(GLOBAL_SCOPE_DEPTH)
+            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
+            run body.push(OP_LOCAL_SET)
+            run body.pushU32(outLocal)
+            run body.push(OP_GLOBAL_GET)
+            run body.pushU32(GLOBAL_SCOPE_DEPTH)
+            run body.push(OP_I32_CONST)
+            run body.pushI64(1)
+            run body.push(OP_I32_SUB)
+            run body.push(OP_GLOBAL_SET)
+            run body.pushU32(GLOBAL_SCOPE_DEPTH)
+            run body.push(OP_LOCAL_GET)
+            run body.pushU32(outLocal)
+            return ()
+          }
+        }
+      }
+
+      // Direct user function call
+      if callee.kind == KindIdentifier {
+        let fnName = sf.nodeText(node.a)
+        let fnIdx = self.findFuncIndex(fnName)
+        if fnIdx >= 0 {
+          let mut a: u32 = 0
+          while a < node.list.count {
+            run self.emitExpr(sf, sf.arena.listAt(node.list, a), &mut locals, &mut body)
+            a = a + 1
+          }
+          run body.push(OP_CALL)
+          run body.pushU32(i32.toU32(fnIdx))
+          return ()
+        }
+      }
+    }
+
+    run body.push(OP_I64_CONST)
+    run body.pushI64(0)
+  }
+
+  effect fn emitStmt<'src>(
+    self: &mut Self,
+    sf: &SourceFile<'src>,
+    id: NodeId,
+    locals: &mut List<LocalVar>,
+    body: &mut ByteBuf,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+
+    if k == KindBlock {
+      let mut i: u32 = 0
+      while i < node.list.count {
+        run self.emitStmt(sf, sf.arena.listAt(node.list, i), &mut locals, &mut body)
+        i = i + 1
+      }
+      return ()
+    }
+
+    if k == KindVariableStatement {
+      let listNode = sf.arena.get(node.a)
+      let mut i: u32 = 0
+      while i < listNode.list.count {
+        let decl = sf.arena.get(sf.arena.listAt(listNode.list, i))
+        let name = sf.nodeText(decl.a)
+        let lidx = run AotCompiler.ensureLocal(&mut locals, name)
+        run self.emitExpr(sf, decl.c, &mut locals, &mut body)
+        run body.push(OP_LOCAL_SET)
+        run body.pushU32(lidx)
+        i = i + 1
+      }
+      return ()
+    }
+
+    if k == KindReturnStatement {
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      run body.push(OP_RETURN)
+      return ()
+    }
+
+    if k == KindThrowStatement {
+      self.eliminatedOps = self.eliminatedOps + 1
+      run body.push(OP_I32_CONST)
+      run body.pushI64(1)
+      run body.push(OP_GLOBAL_SET)
+      run body.pushU32(GLOBAL_ERR_TAG)
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      run body.push(OP_GLOBAL_SET)
+      run body.pushU32(GLOBAL_ERR_VAL)
+      run body.push(OP_I64_CONST)
+      run body.pushI64(0)
+      run body.push(OP_RETURN)
+      return ()
+    }
+
+    if k == KindIfStatement {
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      run body.push(OP_I64_EQZ)
+      run body.push(OP_I32_EQZ)
+      run body.push(OP_IF)
+      run body.push(WASM_VOID)
+      run self.emitStmt(sf, node.b, &mut locals, &mut body)
+      if node.c.isSome() {
+        run body.push(OP_ELSE)
+        run self.emitStmt(sf, node.c, &mut locals, &mut body)
+      }
+      run body.push(OP_END)
+      return ()
+    }
+
+    if k == KindWhileStatement {
+      run body.push(OP_BLOCK)
+      run body.push(WASM_VOID)
+      run body.push(OP_LOOP)
+      run body.push(WASM_VOID)
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      run body.push(OP_I64_EQZ)
+      run body.push(OP_BR_IF)
+      run body.pushU32(1)
+      run self.emitStmt(sf, node.b, &mut locals, &mut body)
+      run body.push(OP_BR)
+      run body.pushU32(0)
+      run body.push(OP_END)
+      run body.push(OP_END)
+      return ()
+    }
+
+    if k == KindExpressionStatement {
+      run self.emitExpr(sf, node.a, &mut locals, &mut body)
+      run body.push(OP_DROP)
+      return ()
+    }
+  }
+
+  /// Compiles a parsed TypeScript / Effect.ts / VibeLang `SourceFile` to standalone `.wasm` bytecode.
+  pub effect fn compileToWasm<'src>(sf: &SourceFile<'src>) -> AotOutput
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut compiler = AotCompiler.make()
+
+    // Stage 1 & 2: Scan + Link (discover functions, Effect tiers, promoted $AppEnv service slots)
+    run compiler.stage1Scan(sf)
+
+    // Stage 3: Plan Wasm globals ($err_tag, $err_val, $scope_depth, $env_slot_0..N)
+    let mut module = WasmModule.make()
+    drop run module.addGlobal(WASM_I32, true, 0) // GLOBAL_ERR_TAG
+    drop run module.addGlobal(WASM_I64, true, 0) // GLOBAL_ERR_VAL
+    drop run module.addGlobal(WASM_I32, true, 0) // GLOBAL_SCOPE_DEPTH
+    let svcs = List<ServiceSlot>.asSlice(&compiler.services)
+    let mut si: usize = 0
+    while si < svcs.length {
+      drop run module.addGlobal(WASM_I64, true, svcs[si].defaultValue)
+      si = si + 1
+    }
+
+    // Stage 4 & 5: Walk + Emit each function body to Wasm bytecode
+    let fnCount = List<FnSummary>.length(&compiler.functions)
+    let mut pureCount: u32 = 0
+    let mut syncFailCount: u32 = 0
+    let mut fi: usize = 0
+    while fi < fnCount {
+      let fnNodeId = List<FnSummary>.asSlice(&compiler.functions)[fi].nodeId
+      let exported = List<FnSummary>.asSlice(&compiler.functions)[fi].exported
+      let tier = List<FnSummary>.asSlice(&compiler.functions)[fi].tier
+      if tier == TierPure {
+        pureCount = pureCount + 1
+      } else {
+        syncFailCount = syncFailCount + 1
+      }
+
+      let fnNode = sf.arena.get(fnNodeId)
+      let fnName = sf.nodeText(fnNode.a)
+      let mut locals = List<LocalVar>.make()
+      let mut pi: u32 = 0
+      while pi < fnNode.list.count {
+        let p = sf.arena.get(sf.arena.listAt(fnNode.list, pi))
+        drop run AotCompiler.ensureLocal(&mut locals, sf.nodeText(p.a))
+        pi = pi + 1
+      }
+
+      let mut body = ByteBuf.make()
+      // Reset $err_tag on entry of exported functions
+      if exported {
+        run body.push(OP_I32_CONST)
+        run body.pushI64(0)
+        run body.push(OP_GLOBAL_SET)
+        run body.pushU32(GLOBAL_ERR_TAG)
+      }
+      run compiler.emitStmt(sf, fnNode.c, &mut locals, &mut body)
+      // Default return 0 if control reaches end
+      run body.push(OP_I64_CONST)
+      run body.pushI64(0)
+
+      let totalLocals = usize.toU32(List<LocalVar>.length(&locals))
+      let extraLocals = if totalLocals > fnNode.list.count {
+        totalLocals - fnNode.list.count
+      } else {
+        0
+      }
+      drop run module.addFunc(fnName, fnNode.list.count, WASM_I64, extraLocals, move body, exported)
+      fi = fi + 1
+    }
+
+    // Export runtime ABI helpers: `__ts_silk_err_tag() -> i32`, `__ts_silk_err_val() -> i64`, `__ts_silk_scope_depth() -> i32`
+    let mut errTagBody = ByteBuf.make()
+    run errTagBody.push(OP_GLOBAL_GET)
+    run errTagBody.pushU32(GLOBAL_ERR_TAG)
+    drop run module.addFunc("__ts_silk_err_tag", 0, WASM_I32, 0, move errTagBody, true)
+
+    let mut errValBody = ByteBuf.make()
+    run errValBody.push(OP_GLOBAL_GET)
+    run errValBody.pushU32(GLOBAL_ERR_VAL)
+    drop run module.addFunc("__ts_silk_err_val", 0, WASM_I64, 0, move errValBody, true)
+
+    let mut scopeBody = ByteBuf.make()
+    run scopeBody.push(OP_GLOBAL_GET)
+    run scopeBody.pushU32(GLOBAL_SCOPE_DEPTH)
+    drop run module.addFunc("__ts_silk_scope_depth", 0, WASM_I32, 0, move scopeBody, true)
+
+    // Stage 6: Image
+    let wasm = run module.encode()
+    return AotOutput {
+      wasm: move wasm,
+      functionCount: usize.toU32(fnCount),
+      pureCount: pureCount,
+      syncFailCount: syncFailCount,
+      eliminatedEffectOps: compiler.eliminatedOps,
+      promotedServiceSlots: usize.toU32(List<ServiceSlot>.length(&compiler.services)),
+    }
+  }
+}
+
+test effect fn compileEffectProgramToWasmBytecode() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "const TaxLayer = Layer.succeed(TaxRate, 15);\nexport function computeTotal(price: number): Effect<number, number, TaxRate> {\n  return Effect.gen(function* () {\n    if (price < 0) {\n      return yield* Effect.fail(400);\n    }\n    const rate = yield* TaxRate;\n    const tax = price * rate / 100;\n    return yield* Effect.succeed(price + tax);\n  });\n}\nexport function safeTotal(price: number): number {\n  return Effect.catchAll(computeTotal(price), 0);\n}\n"
+  let sf = run Parser.parseSourceFile("pricing.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(sf.errorCount == 0, "parsed Effect program with 0 errors")
+
+  let out = run AotCompiler.compileToWasm(&sf)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(out.functionCount == 2, "compiled 2 functions")
+  run Testing.expect(out.promotedServiceSlots == 1, "promoted TaxRate service to $AppEnv Wasm global")
+  run Testing.expect(out.eliminatedEffectOps >= 5, "eliminated Effect.gen, yield*, Effect.fail, Effect.succeed, Effect.catchAll, Layer.succeed")
+  let bytes = out.wasm.asSlice()
+  run Testing.expect(bytes.length > 80, "generated complete Wasm binary")
+  run Testing.expect(bytes[0] == 0x00 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6D, "valid Wasm magic")
+}

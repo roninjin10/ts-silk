@@ -1,10 +1,12 @@
+import aot.compiler { AotCompiler }
+import aot.wasm_encoder { WasmModule }
 import ast.kind { KindEndOfFile, kindToString }
 import ast.modifierflags { ModifierFlagsNone }
 import ast.nodeflags { NodeFlagsNone }
 import ast.tokenflags { TokenFlagsNone }
 import binder.binder { Binder }
 import checker.checker { Checker }
-import core.core { computeLineStarts }
+import core.core { Diagnostic, computeLineStarts }
 import jsnum.jsnum { parseIntegerLiteral }
 import parser.parser { Parser }
 import printer.emitter { Emitter }
@@ -13,47 +15,189 @@ import silk_ts.compiler { SilkCompiler }
 import silk_ts.types { TypePool }
 import stringutil.util { isWhiteSpaceLike }
 import tspath.path { fileExtensionIs }
+import silk.cli.command { Command, CommandLine, Opt }
+import silk.cli.parse { Cli }
+import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
-import silk.concurrency.sync { Arc }
 import silk.core.effect { Effect }
-import silk.io.logger { Logger }
-import silk.io.logger_native { StdoutLogger }
+import silk.core.result { Result }
+import silk.io.writer { Writer, WriterError }
+import silk.io.writer_native { StdoutWriter }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
-import silk.text.string { String }
+import silk.mem.arena { Arena }
+import silk.num.u32
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { InvalidUtf8, String }
 
-pub effect fn main() -> ()
-  ! OutOfMemoryError {
-  let mut allocator = Allocator.systemAllocatorProvider()
-  let logger = run Arc<StdoutLogger>.make(StdoutLogger.make())
-    |> Effect.provideMut<Allocator>(&mut allocator)
+struct TsSilkArgs {
+  pub command: String,
+  pub input: String,
+  pub out: String,
+}
 
-  let sample = "interface User { id: number }\nexport function program(x: number): Effect<number, never, never> { return Effect.gen(function* () { const n = yield* Effect.succeed(x); return n + 1; }); }"
-  let sf = run Parser.parseSourceFile("sample.ts", sample)
-    |> Effect.provideMut<Allocator>(&mut allocator)
-  let bound = run Binder.bindSourceFile(&sf)
-    |> Effect.provideMut<Allocator>(&mut allocator)
-  let checked = run Checker.checkSourceFile(&sf, &bound)
-    |> Effect.provideMut<Allocator>(&mut allocator)
-  let emitted = run Emitter.emitSourceFile(&sf)
-    |> Effect.provideMut<Allocator>(&mut allocator)
+impl CommandLine for TsSilkArgs {
+  static fn command() -> Command<TsSilkArgs> {
+    return Command<TsSilkArgs>.make("ts-silk", "TypeScript & Effect.ts AOT-to-WebAssembly compiler written in Silk")
+      |> Command.withVersion("0.1.0")
+      |> Command.option("out", Opt.about("Output path for compiled .wasm or .js") |> Opt.short("o") |> Opt.default("out.wasm"))
+      |> Command.arg("command", Opt.about("Command: aot | check | emit | info") |> Opt.default("info"))
+      |> Command.arg("input", Opt.about("Input .ts or .vibe source file") |> Opt.default(""))
+  }
+}
 
-  let nodeCount = sf.arena.nodeCount()
-  let symCount = bound.symbolCount()
-  let diagCount = List.length(&checked.diagnostics)
-  let jsBytes = String.ownedByteLength(&emitted)
+effect fn resolveInputPath(pathStr: string, cwdBytes: &[u8]) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  if String.startsWith(pathStr, "/") {
+    return run Path.make(pathStr)
+  }
+  let base = run Path.fromBytes(cwdBytes)
+  return run Path.resolve(&base, pathStr)
+}
 
-  drop ModifierFlagsNone
-  drop NodeFlagsNone
-  drop TokenFlagsNone
-  drop isWhiteSpaceLike(0x20)
-  drop kindToString(KindEndOfFile)
-  drop Scanner.make(sample, true)
-  drop parseIntegerLiteral("42")
-  drop fileExtensionIs("sample.ts", ".ts")
-  drop TypePool.numberId()
-  drop SilkCompiler {}
-  drop run computeLineStarts(sample) |> Effect.provideMut<Allocator>(&mut allocator)
+effect fn readUtf8File(pathStr: string, cwdBytes: &[u8]) -> String
+  ! FileError | InvalidUtf8 | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let path = run resolveInputPath(pathStr, cwdBytes)
+  let raw = run FileSystem.readFile(&path)
+  match String.fromBytes(move raw) {
+    Result.Success { value } => { return move value }
+    Result.Failure { error } => { fail move error }
+  }
+}
 
-  run Effect.log("ts-silk: {nodeCount} AST nodes, {symCount} symbols, {diagCount} errors, {jsBytes} emitted JS bytes\n", &.{ nodeCount, symCount, diagCount, jsBytes })
-    |> Effect.provideAmbient<Logger>(&logger)
+effect fn writeBinaryFile(pathStr: string, cwdBytes: &[u8], data: &[u8]) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let path = run resolveInputPath(pathStr, cwdBytes)
+  run FileSystem.writeFile(&path, data)
+}
+
+pub effect fn main() -> i32
+  ! FileError | HostInputError | InvalidUtf8 | OutOfMemoryError | WriterError
+  ? &mut HostInput {
+  let mut arena = Arena.make(Allocator.systemAllocatorProvider())
+  let mut out = StdoutWriter.make()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut arena)
+  let cwd = run HostInput.workingDirectory() |> Effect.provideMut<Allocator>(&mut arena)
+  let cwdSlice = cwd.asSlice()
+
+  let parsedArgs = run Cli.read<TsSilkArgs>() |> Effect.provideMut<Allocator>(&mut arena)
+  match move parsedArgs {
+    Result.Failure { error: code } => { return code }
+    Result.Success { value: args } => {
+      let cmd = String.view(&args.command)
+      let inputPath = String.view(&args.input)
+      let outPath = String.view(&args.out)
+
+      if cmd == "aot" {
+        if String.byteLength(inputPath) == 0 {
+          run Writer.writeString("usage: ts-silk aot <input.ts|input.vibe> -o <out.wasm>\n")
+            |> Effect.provideMut<Writer>(&mut out)
+          return 2
+        }
+        let source = run readUtf8File(inputPath, cwdSlice)
+          |> Effect.provideMut<FileSystem>(&mut fs)
+          |> Effect.provideMut<Allocator>(&mut arena)
+        let sf = run Parser.parseSourceFile(inputPath, String.view(&source))
+          |> Effect.provideMut<Allocator>(&mut arena)
+        if sf.errorCount > 0 {
+          run Writer.writeString("ts-silk aot: parse failed\n") |> Effect.provideMut<Writer>(&mut out)
+          return 1
+        }
+        let aotOut = run AotCompiler.compileToWasm(&sf)
+          |> Effect.provideMut<Allocator>(&mut arena)
+        run writeBinaryFile(outPath, cwdSlice, aotOut.wasm.asSlice())
+          |> Effect.provideMut<FileSystem>(&mut fs)
+          |> Effect.provideMut<Allocator>(&mut arena)
+        run Writer.writeString("ts-silk aot: compiled ") |> Effect.provideMut<Writer>(&mut out)
+        run Writer.writeString(inputPath) |> Effect.provideMut<Writer>(&mut out)
+        run Writer.writeString(" -> ") |> Effect.provideMut<Writer>(&mut out)
+        run Writer.writeString(outPath) |> Effect.provideMut<Writer>(&mut out)
+        run Writer.writeString("\n") |> Effect.provideMut<Writer>(&mut out)
+        return 0
+      }
+
+      if cmd == "check" {
+        if String.byteLength(inputPath) == 0 {
+          run Writer.writeString("usage: ts-silk check <input.ts|input.vibe>\n")
+            |> Effect.provideMut<Writer>(&mut out)
+          return 2
+        }
+        let source = run readUtf8File(inputPath, cwdSlice)
+          |> Effect.provideMut<FileSystem>(&mut fs)
+          |> Effect.provideMut<Allocator>(&mut arena)
+        let sf = run Parser.parseSourceFile(inputPath, String.view(&source))
+          |> Effect.provideMut<Allocator>(&mut arena)
+        let bound = run Binder.bindSourceFile(&sf)
+          |> Effect.provideMut<Allocator>(&mut arena)
+        let checked = run Checker.checkSourceFile(&sf, &bound)
+          |> Effect.provideMut<Allocator>(&mut arena)
+        let totalErrors = u32.toUsize(sf.errorCount)
+          + List<Diagnostic>.length(&bound.diagnostics)
+          + List<Diagnostic>.length(&checked.diagnostics)
+        if totalErrors > 0 {
+          let bSlice = List<Diagnostic>.asSlice(&bound.diagnostics)
+          let mut i: usize = 0
+          while i < bSlice.length {
+            run Writer.writeString("error: ") |> Effect.provideMut<Writer>(&mut out)
+            run Writer.writeString(String.view(&bSlice[i].message)) |> Effect.provideMut<Writer>(&mut out)
+            run Writer.writeString("\n") |> Effect.provideMut<Writer>(&mut out)
+            i = i + 1
+          }
+          let cSlice = List<Diagnostic>.asSlice(&checked.diagnostics)
+          let mut j: usize = 0
+          while j < cSlice.length {
+            run Writer.writeString("error: ") |> Effect.provideMut<Writer>(&mut out)
+            run Writer.writeString(String.view(&cSlice[j].message)) |> Effect.provideMut<Writer>(&mut out)
+            run Writer.writeString("\n") |> Effect.provideMut<Writer>(&mut out)
+            j = j + 1
+          }
+          return 1
+        }
+        run Writer.writeString("ts-silk check: 0 errors\n") |> Effect.provideMut<Writer>(&mut out)
+        return 0
+      }
+
+      if cmd == "emit" {
+        if String.byteLength(inputPath) == 0 {
+          run Writer.writeString("usage: ts-silk emit <input.ts>\n")
+            |> Effect.provideMut<Writer>(&mut out)
+          return 2
+        }
+        let source = run readUtf8File(inputPath, cwdSlice)
+          |> Effect.provideMut<FileSystem>(&mut fs)
+          |> Effect.provideMut<Allocator>(&mut arena)
+        let sf = run Parser.parseSourceFile(inputPath, String.view(&source))
+          |> Effect.provideMut<Allocator>(&mut arena)
+        let emitted = run Emitter.emitSourceFile(&sf)
+          |> Effect.provideMut<Allocator>(&mut arena)
+        run Writer.writeString(String.view(&emitted)) |> Effect.provideMut<Writer>(&mut out)
+        return 0
+      }
+
+      // Default `info` command + keep all phase modules referenced for `silk test`
+      drop ModifierFlagsNone
+      drop NodeFlagsNone
+      drop TokenFlagsNone
+      drop isWhiteSpaceLike(0x20)
+      drop kindToString(KindEndOfFile)
+      drop Scanner.make("", true)
+      drop parseIntegerLiteral("42")
+      drop fileExtensionIs("a.ts", ".ts")
+      drop TypePool.numberId()
+      drop SilkCompiler {}
+      drop WasmModule.make()
+      drop run computeLineStarts("") |> Effect.provideMut<Allocator>(&mut arena)
+      drop Bytes.make()
+
+      run Writer.writeString("ts-silk v0.1.0 — TypeScript & Effect.ts AOT-to-Wasm compiler in Silk\n")
+        |> Effect.provideMut<Writer>(&mut out)
+      run Writer.writeString("Commands: ts-silk aot <file> -o <out.wasm> | check <file> | emit <file>\n")
+        |> Effect.provideMut<Writer>(&mut out)
+      return 0
+    }
+  }
 }

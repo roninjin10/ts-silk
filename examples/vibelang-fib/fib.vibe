@@ -1,0 +1,25 @@
+// VibeLang-style Effect program compiled AOT to WebAssembly by ts-silk
+const MultiplierLayer = Layer.succeed(Scale, 3);
+
+export function fib(n: number): number {
+  let a = 0;
+  let b = 1;
+  let i = 0;
+  while (i < n) {
+    const next = a + b;
+    a = b;
+    b = next;
+    i = i + 1;
+  }
+  return a;
+}
+
+export function scaledFib(n: number): Effect<number, number, Scale> {
+  return Effect.gen(function* () {
+    if (n < 0) {
+      throw 422;
+    }
+    const k = yield* Scale;
+    return fib(n) * k;
+  });
+}
