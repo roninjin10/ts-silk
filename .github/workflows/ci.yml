@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Silk
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh
+          echo "$HOME/.silk/bin" >> "$GITHUB_PATH"
+      - name: Check & Test (Silk)
+        run: |
+          silk check
+          silk test
+      - name: Build Release & Verify Wasm Examples
+        run: |
+          silk build --release
+          bun examples/run-examples.mjs
+      - name: Verify NPM Binary Packaging
+        run: |
+          bun scripts/pack-npm.mjs
+          node bin/ts-silk.mjs check examples/effect-pricing/pricing.ts

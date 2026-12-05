@@ -1,2 +1,5 @@
 /build/
-/silk.local.toml
+/dist/
+/node_modules/
+/.ts-sync-plan.json
+examples/**/*.wasm
