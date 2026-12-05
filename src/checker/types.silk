@@ -1,0 +1,244 @@
+//! Port of `typescript-go/internal/checker/types.go` (Phase 1 Go-style type tables).
+//!
+//! Go's `*Type` pointers become `TypeId` handles into `Checker.types`. Variable-length payloads
+//! (union members, type arguments, properties, parameters) live in side tables and a `TypeEntry`
+//! addresses them with `start`/`count` ranges, so every entry stays `Copy`.
+
+import silk.core.ownership { Copy }
+import silk.num.u32
+
+pub type TypeKind = u32
+pub const TypeKindAny: TypeKind = 0
+pub const TypeKindUnknown: TypeKind = 1
+pub const TypeKindNever: TypeKind = 2
+pub const TypeKindVoid: TypeKind = 3
+pub const TypeKindNull: TypeKind = 4
+pub const TypeKindUndefined: TypeKind = 5
+pub const TypeKindBoolean: TypeKind = 6
+pub const TypeKindNumber: TypeKind = 7
+pub const TypeKindBigInt: TypeKind = 8
+pub const TypeKindString: TypeKind = 9
+/// The `object` keyword type (any non-primitive).
+pub const TypeKindObject: TypeKind = 10
+pub const TypeKindArray: TypeKind = 11
+pub const TypeKindFunction: TypeKind = 12
+pub const TypeKindUnion: TypeKind = 13
+pub const TypeKindIntersection: TypeKind = 14
+/// Opaque nominal type for a name with no declaration in the file (interned by name).
+pub const TypeKindNamed: TypeKind = 15
+pub const TypeKindEffect: TypeKind = 16
+pub const TypeKindStringLiteral: TypeKind = 17
+pub const TypeKindNumberLiteral: TypeKind = 18
+/// `true` (`extra == 1`) or `false` (`extra == 0`).
+pub const TypeKindBooleanLiteral: TypeKind = 19
+pub const TypeKindTypeParameter: TypeKind = 20
+/// Structural object type: interface, object literal, type literal, or generic instantiation.
+pub const TypeKindStructured: TypeKind = 21
+
+pub const TYPE_ANY: u32 = 0
+pub const TYPE_UNKNOWN: u32 = 1
+pub const TYPE_NEVER: u32 = 2
+pub const TYPE_VOID: u32 = 3
+pub const TYPE_NULL: u32 = 4
+pub const TYPE_UNDEFINED: u32 = 5
+pub const TYPE_BOOLEAN: u32 = 6
+pub const TYPE_NUMBER: u32 = 7
+pub const TYPE_BIGINT: u32 = 8
+pub const TYPE_STRING: u32 = 9
+pub const TYPE_OBJECT: u32 = 10
+pub const TYPE_TRUE: u32 = 11
+pub const TYPE_FALSE: u32 = 12
+/// Sentinel for "no type" (Go `nil`).
+pub const NO_TYPE: u32 = u32.MAX
+
+/// Object flags mirroring `ObjectFlags` in `types.go`.
+pub type ObjectFlags = u32
+pub const ObjectFlagsNone: ObjectFlags = 0
+pub const ObjectFlagsInterface: ObjectFlags = 0x0001
+pub const ObjectFlagsReference: ObjectFlags = 0x0002
+pub const ObjectFlagsAnonymous: ObjectFlags = 0x0004
+pub const ObjectFlagsObjectLiteral: ObjectFlags = 0x0008
+pub const ObjectFlagsFreshLiteral: ObjectFlags = 0x0010
+/// Built-in namespace whose member list is partial: unknown members have type `any`.
+pub const ObjectFlagsOpen: ObjectFlags = 0x0020
+
+/// Member resolution state of a structured type.
+pub const MembersUnresolved: u32 = 0
+pub const MembersResolving: u32 = 1
+pub const MembersResolved: u32 = 2
+
+pub struct TypeId {
+  pub index: u32,
+}
+
+impl Copy for TypeId {}
+
+impl TypeId {
+  pub fn none() -> TypeId {
+    return TypeId { index: NO_TYPE }
+  }
+
+  pub fn isNone(self: Self) -> bool {
+    return self.index == NO_TYPE
+  }
+
+  pub fn isSome(self: Self) -> bool {
+    return self.index != NO_TYPE
+  }
+}
+
+/// Interned name handle into `Checker.atomSpans`.
+pub type Atom = u32
+pub const NO_ATOM: Atom = u32.MAX
+
+pub struct AtomSpan {
+  pub start: u32,
+  pub length: u32,
+}
+
+impl Copy for AtomSpan {}
+
+/// One property of a structured type.
+pub struct PropEntry {
+  pub name: Atom,
+  pub typeId: TypeId,
+  pub optional: bool,
+  pub readonly: bool,
+}
+
+impl Copy for PropEntry {}
+
+/// One parameter of a function signature.
+pub struct ParamEntry {
+  pub name: Atom,
+  pub typeId: TypeId,
+  pub optional: bool,
+  pub rest: bool,
+}
+
+impl Copy for ParamEntry {}
+
+pub struct TypeEntry {
+  pub kind: TypeKind,
+  /// Element type (Array), return type (Function), `A` (Effect), constraint (TypeParameter).
+  pub a: TypeId,
+  /// `E` of `Effect<A, E, R>`.
+  pub b: TypeId,
+  /// `R` of `Effect<A, E, R>`.
+  pub c: TypeId,
+  /// `1`/`0` for BooleanLiteral.
+  pub extra: u32,
+  /// Interface, type parameter, or named type name; literal text for literal types.
+  pub name: Atom,
+  /// Range in `Checker.typeLists`: union/intersection members, type arguments of a structured
+  /// type, or type parameters of a generic function.
+  pub listStart: u32,
+  pub listCount: u32,
+  /// Range in `Checker.props` (Structured) or `Checker.params` (Function).
+  pub memberStart: u32,
+  pub memberCount: u32,
+  /// Generic declaration a structured type instantiates; itself for the declaration.
+  pub target: TypeId,
+  pub objectFlags: ObjectFlags,
+  pub state: u32,
+}
+
+impl Copy for TypeEntry {}
+
+impl TypeEntry {
+  pub fn make(kind: TypeKind) -> TypeEntry {
+    return TypeEntry {
+      kind: kind,
+      a: TypeId.none(),
+      b: TypeId.none(),
+      c: TypeId.none(),
+      extra: 0,
+      name: NO_ATOM,
+      listStart: 0,
+      listCount: 0,
+      memberStart: 0,
+      memberCount: 0,
+      target: TypeId.none(),
+      objectFlags: ObjectFlagsNone,
+      state: MembersResolved,
+    }
+  }
+}
+
+/// Result of a property lookup (`getPropertyOfType`).
+pub struct PropLookup {
+  pub found: bool,
+  pub typeId: TypeId,
+  pub optional: bool,
+  pub readonly: bool,
+}
+
+impl Copy for PropLookup {}
+
+impl PropLookup {
+  pub fn missing() -> PropLookup {
+    return PropLookup { found: false, typeId: TypeId.none(), optional: false, readonly: false }
+  }
+}
+
+/// Per-symbol checker state mirroring `ValueSymbolLinks` / `DeclaredTypeLinks`.
+pub struct SymbolLinks {
+  /// Type of the symbol as a value (`getTypeOfSymbol`).
+  pub resolvedType: TypeId,
+  /// Type of the symbol as a type (`getDeclaredTypeOfSymbol`).
+  pub declaredType: TypeId,
+  pub resolving: bool,
+  pub isConst: bool,
+  /// Type parameters of a generic type alias (range in `Checker.typeLists`).
+  pub typeParamStart: u32,
+  pub typeParamCount: u32,
+}
+
+impl Copy for SymbolLinks {}
+
+/// Function currently being checked: declared return type and where its collected return types,
+/// and (for `Effect.gen` generators) yielded error/requirement types, start.
+pub struct FunctionContext {
+  pub declaredReturn: TypeId,
+  pub isGenerator: bool,
+  pub returnsStart: usize,
+  pub errorsStart: usize,
+  pub requirementsStart: usize,
+}
+
+impl Copy for FunctionContext {}
+
+/// Outcome of checking a function body: the union of its `return` types and, for an
+/// `Effect.gen` generator, the unions of the yielded `E` and `R` types.
+pub struct FunctionResult {
+  pub returnType: TypeId,
+  pub errors: TypeId,
+  pub requirements: TypeId,
+  pub returnCount: usize,
+}
+
+impl Copy for FunctionResult {}
+
+/// Narrowed type of one reference on the current control-flow path.
+pub struct FlowEntry {
+  pub key: u32,
+  pub typeId: TypeId,
+}
+
+impl Copy for FlowEntry {}
+
+/// Name binding the checker tracks itself: a type parameter in scope, or a parameter the binder
+/// did not declare.
+pub struct NameBinding {
+  pub name: Atom,
+  pub typeId: TypeId,
+}
+
+impl Copy for NameBinding {}
+
+pub struct TypePair {
+  pub source: TypeId,
+  pub target: TypeId,
+}
+
+impl Copy for TypePair {}
