@@ -24,7 +24,7 @@
 //! generic signatures unless the file declares its own `Effect`. `Effect.gen` accumulates the `E`
 //! and `R` of every `yield*` into the type of the generator call.
 
-import ast.ast { Node, NodeId, NodeList, SourceFile }
+import ast.ast { Node, NodeId, NodeList, SourceFile, SyntaxFlagsOptional, SyntaxFlagsRest }
 import ast.kind {
   Kind,
   KindAnyKeyword,
@@ -2809,8 +2809,18 @@ impl Checker {
       return links.resolvedType
     }
     let symbols = List<Symbol>.asSlice(&bound.symbols)
-    let flags = symbols[u32.toUsize(symbolIndex)].flags
-    let declaration = symbols[u32.toUsize(symbolIndex)].valueDeclaration
+    let mut resolvedIdx = symbolIndex
+    if symbols[u32.toUsize(resolvedIdx)].exportSymbol.isSome() {
+      resolvedIdx = symbols[u32.toUsize(resolvedIdx)].exportSymbol.index
+    }
+    let flags = symbols[u32.toUsize(resolvedIdx)].flags
+    let mut declaration = symbols[u32.toUsize(resolvedIdx)].valueDeclaration
+    if declaration.isNone() {
+      let decls = List<NodeId>.asSlice(&symbols[u32.toUsize(resolvedIdx)].declarations)
+      if decls.length > 0 {
+        declaration = decls[0]
+      }
+    }
     if (flags & SymbolFlagsFunction) == 0 || declaration.isNone() {
       return tid(TYPE_ANY)
     }
@@ -2947,8 +2957,18 @@ impl Checker {
       return tid(TYPE_ANY)
     }
     let symbols = List<Symbol>.asSlice(&bound.symbols)
-    let flags = symbols[u32.toUsize(symbolIndex)].flags
-    let declaration = symbols[u32.toUsize(symbolIndex)].valueDeclaration
+    let mut resolvedIdx = symbolIndex
+    if symbols[u32.toUsize(resolvedIdx)].exportSymbol.isSome() {
+      resolvedIdx = symbols[u32.toUsize(resolvedIdx)].exportSymbol.index
+    }
+    let flags = symbols[u32.toUsize(resolvedIdx)].flags
+    let mut declaration = symbols[u32.toUsize(resolvedIdx)].valueDeclaration
+    if declaration.isNone() {
+      let decls = List<NodeId>.asSlice(&symbols[u32.toUsize(resolvedIdx)].declarations)
+      if decls.length > 0 {
+        declaration = decls[0]
+      }
+    }
     let scopeId = symbols[u32.toUsize(symbolIndex)].scopeId
     if declaration.isNone() || (flags & (SymbolFlagsInterface | SymbolFlagsTypeAlias)) == 0 {
       return tid(TYPE_ANY)
@@ -5333,7 +5353,7 @@ fn isAssignmentOperator(kind: Kind) -> bool {
 /// Returns `true` if a parameter or property is optional: the parser marked it, or a `?`
 /// follows its name in the source.
 fn hasQuestionToken<'src>(sf: &SourceFile<'src>, node: Node) -> bool {
-  if node.operatorKind == KindQuestionToken {
+  if node.operatorKind == KindQuestionToken || (node.syntaxFlags & SyntaxFlagsOptional) != 0 {
     return true
   }
   if node.a.isNone() {
@@ -5363,6 +5383,9 @@ fn hasQuestionToken<'src>(sf: &SourceFile<'src>, node: Node) -> bool {
 
 /// Returns `true` if a parameter's source text starts with `...`.
 fn isRestParameter<'src>(sf: &SourceFile<'src>, node: Node) -> bool {
+  if (node.syntaxFlags & SyntaxFlagsRest) != 0 {
+    return true
+  }
   let bytes = String.utf8Bytes(sf.text)
   if node.pos + 3 > bytes.length {
     return false
