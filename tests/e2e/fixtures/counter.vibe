@@ -1,0 +1,41 @@
+// E2E fixture: VibeLang program compiled AOT to Wasm by `ts-silk aot`.
+error Negative
+error TooLarge
+
+let cleanups = 0
+
+export function getCleanups(): number { return cleanups }
+
+export function triangle(n: number): number {
+  let acc = 0
+  let i = 1
+  while (i <= n) {
+    acc = acc + i
+    i = i + 1
+  }
+  return acc
+}
+
+export effect function checked(n: number): number {
+  if (n < 0) throw Negative(n)
+  if (n > 1000) throw new TooLarge({ limit: 1000, got: n })
+  return triangle(n)
+}
+
+export function safe(n: number): number {
+  try {
+    return checked(n)
+  } catch (e) {
+    if (e._tag === "Negative") {
+      return 0 - 1
+    }
+    return 0 - e.got
+  }
+}
+
+export function scopedTriangle(n: number): number {
+  return scoped(gen(function* () {
+    const r = yield* acquireRelease(succeed(n), (x) => { cleanups = cleanups + 1 })
+    return checked(r)
+  }))
+}

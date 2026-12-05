@@ -1,0 +1,20 @@
+// Valid VibeLang: `ts-silk check` must report 0 errors.
+error Negative
+
+export function fib(n: number): number {
+  let a = 0
+  let b = 1
+  let i = 0
+  while (i < n) {
+    const next = a + b
+    a = b
+    b = next
+    i = i + 1
+  }
+  return a
+}
+
+export effect function checked(n: number): number {
+  if (n < 0) throw Negative(n)
+  return fib(n)
+}
