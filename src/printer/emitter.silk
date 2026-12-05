@@ -197,6 +197,16 @@ impl Emitter {
     if k == KindNewExpression {
       run self.write("new ")
       run self.emitExpr(sf, node.a)
+      if node.list.count > 0 {
+        run self.write("(")
+        let mut i: u32 = 0
+        while i < node.list.count {
+          if i > 0 { run self.write(", ") }
+          run self.emitExpr(sf, sf.arena.listAt(node.list, i))
+          i = i + 1
+        }
+        run self.write(")")
+      }
       return ()
     }
     if k == KindYieldExpression {
@@ -265,8 +275,12 @@ impl Emitter {
     }
     if k == KindArrowFunction {
       run self.write("(")
-      if node.a.isSome() {
-        run self.emitExpr(sf, node.a)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        if i > 0 { run self.write(", ") }
+        let p = sf.arena.get(sf.arena.listAt(node.list, i))
+        run self.write(sf.nodeText(p.a))
+        i = i + 1
       }
       run self.write(") => ")
       let bodyNode = sf.arena.get(node.c)

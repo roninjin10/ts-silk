@@ -231,7 +231,7 @@ pub fn isLeftHandSideExpressionKind(kind: Kind) -> bool {
 pub fn skipTrivia(bytes: &[u8], pos: usize, end: usize) -> usize {
   let mut p = pos
   while p < end {
-    let ch = u8.toU32(bytes[p])
+    let ch = u8.toI32(bytes[p])
     if isLineBreak(ch) || isWhiteSpaceSingleLine(ch) {
       p = p + 1
       continue
@@ -240,7 +240,7 @@ pub fn skipTrivia(bytes: &[u8], pos: usize, end: usize) -> usize {
       let next = u8.toU32(bytes[p + 1])
       if next == 0x2F {
         p = p + 2
-        while p < end && !isLineBreak(u8.toU32(bytes[p])) {
+        while p < end && !isLineBreak(u8.toI32(bytes[p])) {
           p = p + 1
         }
         continue

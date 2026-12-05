@@ -566,7 +566,7 @@ impl<'src> Parser<'src> {
     // A shebang line is trivia.
     if scanner.end >= 2 && u8.toU32(scanner.bytes[0]) == 0x23 && u8.toU32(scanner.bytes[1]) == 0x21 {
       let mut p: usize = 2
-      while p < scanner.end && !isLineBreak(u8.toU32(scanner.bytes[p])) {
+      while p < scanner.end && !isLineBreak(u8.toI32(scanner.bytes[p])) {
         p = p + 1
       }
       scanner.pos = p
@@ -712,8 +712,9 @@ impl<'src> Parser<'src> {
   // calls `reScanGreaterThanToken`. This scanner reads the longest token, so the parser splits it
   // where a type argument or type parameter list closes.
 
-  /// Mirrors `reScanGreaterThanToken`. The scanner already read the longest `>` token.
-  fn reScanGreaterThanToken(self: &Self) -> Kind {
+  /// Mirrors `reScanGreaterThanToken`: merges `>` into `>>`, `>>>`, `>=`, `>>=` or `>>>=`.
+  fn reScanGreaterThanToken(self: &mut Self) -> Kind {
+    self.currentToken = self.scanner.reScanGreaterThanToken()
     return self.currentToken
   }
 
@@ -756,7 +757,7 @@ impl<'src> Parser<'src> {
     let mut inCharacterClass = false
     let mut terminated = false
     while p < self.scanner.end {
-      let ch = u8.toU32(self.scanner.bytes[p])
+      let ch = u8.toI32(self.scanner.bytes[p])
       if isLineBreak(ch) {
         break
       }
@@ -778,7 +779,7 @@ impl<'src> Parser<'src> {
     if !terminated {
       self.parseErrorAtCurrentToken()
     }
-    while p < self.scanner.end && isIdentifierPart(u8.toU32(self.scanner.bytes[p])) {
+    while p < self.scanner.end && isIdentifierPart(u8.toI32(self.scanner.bytes[p])) {
       p = p + 1
     }
     self.scanner.pos = p
@@ -2027,7 +2028,7 @@ impl<'src> Parser<'src> {
     let mut p = start
     let end = self.scanner.fullStartPos
     while p < end {
-      if isLineBreak(u8.toU32(self.scanner.bytes[p])) {
+      if isLineBreak(u8.toI32(self.scanner.bytes[p])) {
         return true
       }
       p = p + 1
@@ -6570,9 +6571,10 @@ impl<'src> Parser<'src> {
     }
     if self.isVibeLangRelationalPatternOperator() {
       // A relational pattern: `< 10`, `>= 10`, `instanceof Map`.
+      let relOp = if k == KindGreaterThanToken { self.reScanGreaterThanToken() } else { k }
       drop self.nextToken()
       let mut relation = Node.make(KindVibeRelationalPattern, pos, pos)
-      relation.operatorKind = k
+      relation.operatorKind = relOp
       relation.a = run self.parseBinaryExpressionOrHigher(OperatorPrecedenceRelational)
       return run self.finishNode(relation)
     }
