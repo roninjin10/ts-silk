@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Compiles the Effect.ts and VibeLang examples to WebAssembly with `ts-silk aot`, runs them, and
 // asserts every result. The benchmark checksums are verified against plain-JavaScript references.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import os from "node:os";
@@ -413,7 +413,9 @@ console.log(`  ✓ review.wasm + closure-param.wasm: all ${assertions - reviewSt
     const input = path.join(dir, `${c.name}.ts`);
     const output = path.join(dir, `${c.name}.wasm`);
     writeFileSync(input, c.source);
-    execFileSync(bin, ["aot", input, "-o", output], { stdio: "pipe" });
+    // `aot` exits 1 exactly when it refuses the program; it still writes the module.
+    const run = spawnSync(bin, ["aot", input, "-o", output], { encoding: "utf8" });
+    assert.equal(run.status, c.diagnostic ? 1 : 0, `${c.name}: exit status\n${run.stdout}${run.stderr}`);
     const module = new WebAssembly.Module(readFileSync(output)); // must validate even when refused
     const diagnostics = WebAssembly.Module.customSections(module, "ts-silk.diagnostics")
       .map((buf) => new TextDecoder().decode(buf).trim())

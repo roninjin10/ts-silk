@@ -81,7 +81,7 @@ export function handlerF64(): f64 { return Effect.catchTag(pay(1.0), "Bad", (e) 
     name: "f06",
     about: "a float Layer.succeed value makes an f64 service slot",
     source: F + `const TaxLive = Layer.succeed(TaxRate, 0.15);
-export function svcFloat(price: f64): f64 { const r = yield* TaxRate; return price * r; }
+export function svcFloat(price: f64): f64 { return Effect.gen(function* () { const r = yield* TaxRate; return price * r; }); }
 export function provFloat(): f64 { return Effect.provideService(svcFloat(100.0), TaxRate, 0.5); }`,
     checks: [[e => e.svcFloat(100), 15], [e => e.provFloat(), 50], [e => e.svcFloat(100), 15]],
   },

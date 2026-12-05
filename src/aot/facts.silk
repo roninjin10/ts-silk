@@ -9,7 +9,7 @@
 //! (`catchAll`, `catchTag`, `try`/`catch`, `provideService`, `scoped`) subtract precisely.
 
 import aot.wasm_encoder { ByteBuf }
-import ast.ast { NodeId, NodeList, SourceFile }
+import ast.ast { KindVibeErrorDeclaration, NodeId, SourceFile }
 import ast.kind {
   Kind,
   KindAsteriskEqualsToken,
@@ -24,16 +24,16 @@ import ast.kind {
   KindBarBarToken,
   KindBarToken,
   KindBinaryExpression,
-  KindBlock,
+  KindBreakStatement,
   KindCallExpression,
   KindCaretToken,
   KindConditionalExpression,
+  KindContinueStatement,
   KindEqualsEqualsEqualsToken,
   KindEqualsEqualsToken,
   KindExclamationEqualsEqualsToken,
   KindExclamationEqualsToken,
   KindExclamationToken,
-  KindExpressionStatement,
   KindFalseKeyword,
   KindFunctionDeclaration,
   KindFunctionExpression,
@@ -70,6 +70,7 @@ import ast.kind {
   KindThrowStatement,
   KindTildeToken,
   KindTrueKeyword,
+  KindTryStatement,
   KindTypeReference,
   KindVariableDeclaration,
   KindVariableStatement,
@@ -472,31 +473,14 @@ pub fn isLambda(sf: &SourceFile<'_>, id: NodeId) -> bool {
 
 /// Number of parameters of an arrow function or function expression.
 ///
-/// A function expression lists `Parameter` nodes. The Phase 1 parser gives an arrow function at most
-/// one parameter, as a bare identifier in slot `a`; an arrow with a parameter list is read the same
-/// way as a function expression.
+/// Both kinds list `Parameter` nodes in `list`; `x => x` has one `Parameter` like `(x) => x`.
 pub fn lambdaParamCount(sf: &SourceFile<'_>, id: NodeId) -> u32 {
-  let node = sf.arena.get(id)
-  if node.kind == KindFunctionExpression || node.list.count > 0 {
-    return node.list.count
-  }
-  if node.a.isSome() && sf.arena.get(node.a).kind == KindIdentifier {
-    return 1
-  }
-  return 0
+  return sf.arena.get(id).list.count
 }
 
 /// Name node of parameter `index` of an arrow function or function expression.
 pub fn lambdaParamName(sf: &SourceFile<'_>, id: NodeId, index: u32) -> NodeId {
-  let node = sf.arena.get(id)
-  if node.kind == KindFunctionExpression || node.list.count > 0 {
-    let item = sf.arena.listAt(node.list, index)
-    if sf.arena.get(item).kind == KindParameter {
-      return sf.arena.get(item).a
-    }
-    return item
-  }
-  return node.a
+  return sf.arena.get(sf.arena.listAt(sf.arena.get(id).list, index)).a
 }
 
 /// Whether `op` is `=` or a compound assignment operator.
@@ -533,7 +517,7 @@ pub effect fn valueChildren(sf: &SourceFile<'_>, id: NodeId, out: &mut List<Node
     }
     return ()
   }
-  if k == KindFunctionDeclaration || k == KindFunctionExpression {
+  if k == KindFunctionDeclaration || k == KindFunctionExpression || k == KindArrowFunction {
     let mut p: u32 = 0
     while p < node.list.count {
       run List<NodeId>.append(&mut out, sf.arena.listAt(node.list, p))
@@ -544,17 +528,8 @@ pub effect fn valueChildren(sf: &SourceFile<'_>, id: NodeId, out: &mut List<Node
     }
     return ()
   }
-  if k == KindArrowFunction {
-    let mut p: u32 = 0
-    while p < node.list.count {
-      if sf.arena.get(sf.arena.listAt(node.list, p)).kind == KindParameter {
-        run List<NodeId>.append(&mut out, sf.arena.listAt(node.list, p))
-      }
-      p = p + 1
-    }
-    if node.c.isSome() {
-      run List<NodeId>.append(&mut out, node.c)
-    }
+  // `break label` / `continue label`: the label is not a variable use.
+  if k == KindBreakStatement || k == KindContinueStatement {
     return ()
   }
   if k == KindInterfaceDeclaration || k == KindTypeReference || k == KindPropertySignature {
@@ -576,7 +551,7 @@ pub effect fn valueChildren(sf: &SourceFile<'_>, id: NodeId, out: &mut List<Node
   }
 }
 
-/// Counts declarations of `name` (variables, parameters, arrow parameters) under `id`.
+/// Counts declarations of `name` (variables, parameters, `catch` bindings) under `id`.
 pub effect fn countDecls(sf: &SourceFile<'_>, id: NodeId, name: string) -> u32
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -589,24 +564,6 @@ pub effect fn countDecls(sf: &SourceFile<'_>, id: NodeId, name: string) -> u32
     if sf.nodeText(node.a) == name {
       count = count + 1
     }
-  }
-  if node.kind == KindArrowFunction && node.a.isSome() && sf.nodeText(node.a) == name {
-    count = count + 1
-  }
-  if node.kind == KindArrowFunction {
-    let mut p: u32 = 0
-    while p < node.list.count {
-      let item = sf.arena.listAt(node.list, p)
-      if sf.arena.get(item).kind == KindIdentifier && sf.nodeText(item) == name {
-        count = count + 1
-      }
-      p = p + 1
-    }
-  }
-  // `catch (e)` arrives as a call to `catch` with the binding as its argument (see `tryPatternAt`).
-  if node.kind == KindCallExpression && node.list.count == 1 && sf.arena.get(node.a).kind == KindIdentifier
-    && sf.nodeText(node.a) == "catch" && sf.nodeText(sf.arena.listAt(node.list, 0)) == name {
-    count = count + 1
   }
   let mut kids = List<NodeId>.make()
   run valueChildren(sf, id, &mut kids)
@@ -723,39 +680,6 @@ pub fn tagBit(id: u32) -> u64 {
 pub fn slotBit(slot: u32) -> u64 {
   let bit = if slot > 63 { 63 } else { slot }
   return u64.shiftLeft(1, u32.toU64(bit))
-}
-
-/// Recognizes `try { ... } catch (e) { ... }` in a statement list. The Phase 1 parser has no
-/// `TryStatement`, so the four statements arrive as `try`, `Block`, `catch(e)` / `catch`, `Block`.
-/// Returns `0` for no match, `1` for a catch with a binding, `2` for a bare catch.
-pub fn tryPatternAt(sf: &SourceFile<'_>, list: NodeList, index: u32) -> u32 {
-  if index + 3 >= list.count {
-    return 0
-  }
-  let s0 = sf.arena.get(sf.arena.listAt(list, index))
-  if s0.kind != KindExpressionStatement || sf.arena.get(s0.a).kind != KindIdentifier
-    || sf.nodeText(s0.a) != "try" {
-    return 0
-  }
-  if sf.arena.get(sf.arena.listAt(list, index + 1)).kind != KindBlock {
-    return 0
-  }
-  if sf.arena.get(sf.arena.listAt(list, index + 3)).kind != KindBlock {
-    return 0
-  }
-  let s2 = sf.arena.get(sf.arena.listAt(list, index + 2))
-  if s2.kind != KindExpressionStatement {
-    return 0
-  }
-  let e2 = sf.arena.get(s2.a)
-  if e2.kind == KindIdentifier && sf.nodeText(s2.a) == "catch" {
-    return 2
-  }
-  if e2.kind == KindCallExpression && sf.arena.get(e2.a).kind == KindIdentifier
-    && sf.nodeText(e2.a) == "catch" && e2.list.count == 1 {
-    return 1
-  }
-  return 0
 }
 
 /// Whole-program facts shared by Plan, Walk, and Emit.
@@ -1391,15 +1315,9 @@ impl ProgramFacts {
     }
     let node = sf.arena.get(id)
     // `new Tag(payload)` / `new Tag`
-    if node.kind == KindNewExpression {
-      let target = sf.arena.get(node.a)
-      if target.kind == KindCallExpression && sf.arena.get(target.a).kind == KindIdentifier {
-        let payload = if target.list.count >= 1 { sf.arena.listAt(target.list, 0) } else { NodeId.none() }
-        return FailSite { kind: 1, nameNode: target.a, payload: payload }
-      }
-      if target.kind == KindIdentifier {
-        return FailSite { kind: 1, nameNode: node.a, payload: NodeId.none() }
-      }
+    if node.kind == KindNewExpression && sf.arena.get(node.a).kind == KindIdentifier {
+      let payload = if node.list.count >= 1 { sf.arena.listAt(node.list, 0) } else { NodeId.none() }
+      return FailSite { kind: 1, nameNode: node.a, payload: payload }
     }
     // `Tag(payload)` where `Tag` is a registered error tag and not a function or module binding
     if node.kind == KindCallExpression && sf.arena.get(node.a).kind == KindIdentifier {
@@ -1572,12 +1490,10 @@ impl ProgramFacts {
     }
 
     // Pass A: declarations in source order (functions, interfaces, VibeLang `error Tag`).
-    let mut exportNext = false
     let mut i: u32 = 0
     while i < root.list.count {
       let stmtId = sf.arena.listAt(root.list, i)
       let stmt = sf.arena.get(stmtId)
-      let mut nextExport = false
       if stmt.kind == KindFunctionDeclaration {
         let ownedName = run String.copy(sf.nodeText(stmt.a))
         let fnIdx = usize.toU32(List<FnSummary>.length(&self.functions))
@@ -1585,7 +1501,7 @@ impl ProgramFacts {
           name: move ownedName,
           nodeId: stmtId,
           paramCount: stmt.list.count,
-          exported: (stmt.modifiers & ModifierFlagsExport) != 0 || exportNext,
+          exported: (stmt.modifiers & ModifierFlagsExport) != 0,
           isEffectGen: false,
           canFail: false,
           usesEnv: false,
@@ -1599,19 +1515,9 @@ impl ProgramFacts {
         })
       } else if stmt.kind == KindInterfaceDeclaration {
         run self.registerInterface(sf, stmtId)
-      } else if stmt.kind == KindExpressionStatement && sf.arena.get(stmt.a).kind == KindIdentifier {
-        let word = sf.nodeText(stmt.a)
-        if word == "effect" {
-          // VibeLang `export effect function f()`: the export modifier lands on the `effect` word.
-          nextExport = (stmt.modifiers & ModifierFlagsExport) != 0
-        } else if word == "error" && i + 1 < root.list.count {
-          let nameStmt = sf.arena.get(sf.arena.listAt(root.list, i + 1))
-          if nameStmt.kind == KindExpressionStatement && sf.arena.get(nameStmt.a).kind == KindIdentifier {
-            drop run self.registerTag(sf.nodeText(nameStmt.a))
-          }
-        }
+      } else if stmt.kind == KindVibeErrorDeclaration {
+        drop run self.registerTag(sf.nodeText(stmt.a))
       }
-      exportNext = nextExport
       i = i + 1
     }
     self.userFunctionCount = usize.toU32(List<FnSummary>.length(&self.functions))
@@ -2113,19 +2019,15 @@ impl ProgramFacts {
     let node = sf.arena.get(id)
     let k = node.kind
 
-    if k == KindBlock {
-      let mut s: u32 = 0
-      while s < node.list.count {
-        if tryPatternAt(sf, node.list, s) != 0 {
-          // `try` body: every tag is caught. `catch` body: failures escape normally.
-          run self.summarize(sf, sf.arena.listAt(node.list, s + 1), fnIdx, fnRoot, 0, envPass, inScoped)
-          run self.summarize(sf, sf.arena.listAt(node.list, s + 3), fnIdx, fnRoot, errPass, envPass, inScoped)
-          s = s + 4
-        } else {
-          run self.summarize(sf, sf.arena.listAt(node.list, s), fnIdx, fnRoot, errPass, envPass, inScoped)
-          s = s + 1
-        }
+    if k == KindTryStatement {
+      // `try` body: a `catch` clause catches every tag. `catch` and `finally` bodies: failures
+      // escape normally.
+      let tryPass = if node.b.isSome() { 0 } else { errPass }
+      run self.summarize(sf, node.a, fnIdx, fnRoot, tryPass, envPass, inScoped)
+      if node.b.isSome() {
+        run self.summarize(sf, sf.arena.get(node.b).b, fnIdx, fnRoot, errPass, envPass, inScoped)
       }
+      run self.summarize(sf, node.c, fnIdx, fnRoot, errPass, envPass, inScoped)
       return ()
     }
 

@@ -112,6 +112,20 @@ pub effect fn main() -> i32
         run writeBinaryFile(outPath, cwdSlice, aotOut.wasm.asSlice())
           |> Effect.provideMut<FileSystem>(&mut fs)
           |> Effect.provideMut<Allocator>(&mut arena)
+        // A refused program still gets a valid module (with the diagnostics in a custom section),
+        // but the command fails so a build never ships it by accident.
+        let diagCount = List<String>.length(&aotOut.diagnostics)
+        if diagCount > 0 {
+          let dSlice = List<String>.asSlice(&aotOut.diagnostics)
+          let mut d: usize = 0
+          while d < diagCount {
+            run Writer.writeString("error: ") |> Effect.provideMut<Writer>(&mut out)
+            run Writer.writeString(String.view(&dSlice[d])) |> Effect.provideMut<Writer>(&mut out)
+            run Writer.writeString("\n") |> Effect.provideMut<Writer>(&mut out)
+            d = d + 1
+          }
+          return 1
+        }
         run Writer.writeString("ts-silk aot: compiled ") |> Effect.provideMut<Writer>(&mut out)
         run Writer.writeString(inputPath) |> Effect.provideMut<Writer>(&mut out)
         run Writer.writeString(" -> ") |> Effect.provideMut<Writer>(&mut out)

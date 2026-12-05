@@ -73,7 +73,6 @@ import aot.facts {
   slotBit,
   stringLiteralText,
   tagBit,
-  tryPatternAt,
   unwrapEffect,
   unwrapParens,
   valueChildren,
@@ -146,7 +145,7 @@ import aot.wasm_encoder {
   WasmModule,
   findSection,
 }
-import ast.ast { NodeId, NodeList, SourceFile }
+import ast.ast { KindVibeErrorDeclaration, NodeId, NodeList, SourceFile }
 import ast.kind {
   Kind,
   KindBigIntLiteral,
@@ -164,9 +163,11 @@ import ast.kind {
   KindBarToken,
   KindBinaryExpression,
   KindBlock,
+  KindBreakStatement,
   KindCallExpression,
   KindCaretToken,
   KindConditionalExpression,
+  KindContinueStatement,
   KindEmptyStatement,
   KindEqualsEqualsEqualsToken,
   KindEqualsEqualsToken,
@@ -206,6 +207,7 @@ import ast.kind {
   KindSlashToken,
   KindThrowStatement,
   KindTildeToken,
+  KindTryStatement,
   KindTypeAliasDeclaration,
   KindVariableStatement,
   KindWhileStatement,
@@ -1098,6 +1100,14 @@ impl AotCompiler {
     }
     if k == KindWhileStatement {
       return run self.blockReturnTy(sf, node.b, ctx)
+    }
+    if k == KindTryStatement {
+      let tryTy = run self.blockReturnTy(sf, node.a, ctx)
+      if node.b.isNone() {
+        return tryTy
+      }
+      let catchTy = run self.blockReturnTy(sf, sf.arena.get(node.b).b, ctx)
+      return joinTy(tryTy, catchTy)
     }
     return TY_I64
   }
@@ -2810,19 +2820,13 @@ impl AotCompiler {
     let mut terminated = false
     let mut i: u32 = 0
     while i < block.list.count {
-      let pattern = tryPatternAt(sf, block.list, i)
-      if pattern != 0 {
-        run self.emitTryCatch(sf, block.list, i, pattern, &mut ctx)
-        i = i + 4
-      } else {
-        terminated = run self.emitStmt(sf, sf.arena.listAt(block.list, i), &mut ctx)
-        i = i + 1
-        if terminated {
-          if i < block.list.count {
-            self.deadBranches = self.deadBranches + 1
-          }
-          break
+      terminated = run self.emitStmt(sf, sf.arena.listAt(block.list, i), &mut ctx)
+      i = i + 1
+      if terminated {
+        if i < block.list.count {
+          self.deadBranches = self.deadBranches + 1
         }
+        break
       }
     }
     List<LocalVar>.truncate(&mut ctx.vars, mark)
@@ -2831,18 +2835,27 @@ impl AotCompiler {
 
   /// `try { A } catch (e) { B }`: failures in `A` branch to the end of its block, then `B` runs with
   /// `e` bound to the payload and `e._tag` to the tag id.
-  effect fn emitTryCatch(self: &mut Self, sf: &SourceFile<'_>, list: NodeList, index: u32, pattern: u32, ctx: &mut FnCtx) -> ()
+  effect fn emitTryCatch(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
+    let node = sf.arena.get(id)
+    if node.b.isNone() || node.c.isSome() {
+      run self.facts.diag(sf, id, "try / finally is not supported; use Effect.acquireRelease")
+      run ctx.op(OP_UNREACHABLE)
+      return ()
+    }
+    let clause = sf.arena.get(node.b)
+    if clause.a.isSome() && sf.arena.get(sf.arena.get(clause.a).a).kind != KindIdentifier {
+      run self.facts.diag(sf, clause.a, "destructuring catch binding is not supported")
+    }
     self.facts.eliminatedOps = self.facts.eliminatedOps + 1
     run ctx.openFailBlock()
-    drop run self.emitStatements(sf, sf.arena.listAt(list, index + 1), &mut ctx)
+    drop run self.emitStatements(sf, node.a, &mut ctx)
     run ctx.closeFailBlock()
     run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
     run ctx.openIf(WASM_VOID)
     let mark = List<LocalVar>.length(&ctx.vars)
-    if pattern == 1 {
-      let catchCall = sf.arena.get(sf.arena.get(sf.arena.listAt(list, index + 2)).a)
+    if clause.a.isSome() {
       let payload = run ctx.newLocal(WASM_I64)
       let tagLocal = run ctx.newLocal(WASM_I64)
       run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_VAL)
@@ -2850,11 +2863,11 @@ impl AotCompiler {
       run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
       run ctx.op(OP_I64_EXTEND_I32_U)
       run ctx.op1(OP_LOCAL_SET, tagLocal)
-      run ctx.bind(sf.nodeText(sf.arena.listAt(catchCall.list, 0)), payload, TY_I64, -1, u32.wrappingToI32(tagLocal))
+      run ctx.bind(sf.nodeText(sf.arena.get(clause.a).a), payload, TY_I64, -1, u32.wrappingToI32(tagLocal))
     }
     run ctx.i32c(0)
     run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
-    drop run self.emitStatements(sf, sf.arena.listAt(list, index + 3), &mut ctx)
+    drop run self.emitStatements(sf, clause.b, &mut ctx)
     List<LocalVar>.truncate(&mut ctx.vars, mark)
     run ctx.end()
   }
@@ -2971,26 +2984,33 @@ impl AotCompiler {
       return false
     }
 
-    if k == KindExpressionStatement {
-      let expr = sf.arena.get(node.a)
-      if expr.kind == KindIdentifier {
-        let word = sf.nodeText(node.a)
-        let loopCount = List<LoopTarget>.length(&ctx.loops)
-        if (word == "break" || word == "continue") && ctx.find(word) < 0 {
-          if loopCount == 0 {
-            run self.facts.diag(sf, id, "break / continue outside a loop")
-            run ctx.op(OP_UNREACHABLE)
-            return true
-          }
-          let target = List<LoopTarget>.get(&ctx.loops, loopCount - 1)
-          if word == "break" {
-            run ctx.br(target.breakDepth)
-          } else {
-            run ctx.br(target.continueDepth)
-          }
-          return true
-        }
+    if k == KindTryStatement {
+      run self.emitTryCatch(sf, id, &mut ctx)
+      return false
+    }
+
+    if k == KindBreakStatement || k == KindContinueStatement {
+      let loopCount = List<LoopTarget>.length(&ctx.loops)
+      if loopCount == 0 {
+        run self.facts.diag(sf, id, "break / continue outside a loop")
+        run ctx.op(OP_UNREACHABLE)
+        return true
       }
+      if node.a.isSome() {
+        run self.facts.diag(sf, id, "labeled break / continue is not supported")
+        run ctx.op(OP_UNREACHABLE)
+        return true
+      }
+      let target = List<LoopTarget>.get(&ctx.loops, loopCount - 1)
+      if k == KindBreakStatement {
+        run ctx.br(target.breakDepth)
+      } else {
+        run ctx.br(target.continueDepth)
+      }
+      return true
+    }
+
+    if k == KindExpressionStatement {
       drop run self.emitExpr(sf, node.a, &mut ctx, false)
       run ctx.op(OP_DROP)
       return false
@@ -3359,8 +3379,7 @@ impl AotCompiler {
     drop run self.module.addFuncTyped(name, &params, WASM_I32, &locals, &b, true)
   }
 
-  /// Reports top-level statements that would not run: only declarations are compiled. VibeLang's
-  /// `error Name { ... }` and the `effect` word before a function are declaration syntax.
+  /// Reports top-level statements that would not run: only declarations are compiled.
   effect fn checkTopLevel(self: &mut Self, sf: &SourceFile<'_>) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
@@ -3370,23 +3389,9 @@ impl AotCompiler {
       let stmtId = sf.arena.listAt(root.list, i)
       let stmt = sf.arena.get(stmtId)
       let k = stmt.kind
-      let mut ok = k == KindFunctionDeclaration || k == KindVariableStatement || k == KindInterfaceDeclaration
+      let ok = k == KindFunctionDeclaration || k == KindVariableStatement || k == KindInterfaceDeclaration
         || k == KindTypeAliasDeclaration || k == KindImportDeclaration || k == KindEmptyStatement
-      if k == KindExpressionStatement && sf.arena.get(stmt.a).kind == KindIdentifier {
-        let word = sf.nodeText(stmt.a)
-        if word == "effect" && i + 1 < root.list.count
-          && sf.arena.get(sf.arena.listAt(root.list, i + 1)).kind == KindFunctionDeclaration {
-          ok = true
-        }
-        if word == "error" && i + 1 < root.list.count {
-          // `error Name` and its optional `{ fields }` block.
-          ok = true
-          i = i + 1
-          if i + 1 < root.list.count && sf.arena.get(sf.arena.listAt(root.list, i + 1)).kind == KindBlock {
-            i = i + 1
-          }
-        }
-      }
+        || k == KindVibeErrorDeclaration
       if !ok {
         run self.facts.diag(sf, stmtId, "top-level statement is not executed; only declarations are compiled")
       }
@@ -3854,7 +3859,27 @@ test effect fn refusesWhatItCannotLowerFaithfully() -> ()
   let reserved = run diagnosticCount("export function memory(): number { return 1; }\n")
     |> Effect.provideMut<Allocator>(&mut allocator)
   run Testing.expect(reserved == 1, "reserved export name")
-  let vibeDecls = run diagnosticCount("error Negative\nerror TooLarge { limit: number }\nexport effect function f(n: number): number { if (n < 0) throw Negative(n)\n return n }\n")
+  // VibeLang declarations are syntax only in a `.vibe` file.
+  let vibeSf = run Parser.parseSourceFile("test.vibe", "error Negative\nerror TooLarge { limit: number }\nexport effect function f(n: number): number { if (n < 0) throw Negative(n)\n return n }\n")
     |> Effect.provideMut<Allocator>(&mut allocator)
+  let vibeOut = run AotCompiler.compileToWasm(&vibeSf) |> Effect.provideMut<Allocator>(&mut allocator)
+  let vibeDecls = List<String>.length(&vibeOut.diagnostics)
   run Testing.expect(vibeDecls == 0, "VibeLang error and effect declarations are not stray statements")
+}
+
+test effect fn lowersParserStatementNodes() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  // Real `BreakStatement`, `ContinueStatement`, `TryStatement` / `CatchClause`, `NewExpression`
+  // with its own argument list, and arrow `Parameter` lists.
+  let ok = "function mayFail(x: number): number { if (x < 0) { throw new Neg(x); } return x; }\nexport function f(n: number): number {\n  let i = 0;\n  let sum = 0;\n  while (true) {\n    i = i + 1;\n    if (i > n) { break; }\n    if (i == 2) { continue; }\n    sum = sum + i;\n  }\n  const twice = x => x * 2;\n  const add = (a, b) => a + b;\n  try { return mayFail(add(twice(sum), 0 - n)); } catch (e) { return e; }\n}\n"
+  let out = run compileSource(ok) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(List<String>.length(&out.diagnostics) == 0, "break, continue, try/catch, new, and arrows lower")
+  run Testing.expect(out.errorTagCount == 1, "`new Neg(x)` registers Neg from the callee slot")
+  let finallyCount = run diagnosticCount("export function f(x: number): number { try { return x; } finally { x = 1; } }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(finallyCount == 1, "try / finally is refused")
+  let labeled = run diagnosticCount("export function f(x: number): number { outer: while (x > 0) { break outer; } return x; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(labeled >= 1, "labeled break is refused")
 }

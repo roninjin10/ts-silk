@@ -101,7 +101,8 @@ Exports:
 | `__ts_silk_heap_base()` / `__ts_silk_heap_ptr()` / `__ts_silk_heap_reset()` | Heap bounds; reset frees every heap object |
 
 A construct the compiler cannot lower becomes an `unreachable` trap, and its message is written to
-the `ts-silk.diagnostics` custom section. `run-examples.mjs` fails when that section is present.
+the `ts-silk.diagnostics` custom section. `ts-silk aot` still writes the module, prints each
+diagnostic as `error: ...`, and exits 1. `run-examples.mjs` fails when that section is present.
 
 ## Lowering
 
@@ -125,9 +126,11 @@ stored in that field. Any other operand uses the `Error` tag with the value as p
 
 ## Limits
 
-- The Phase 1 parser decides what parses. `for`, classes, template substitutions, postfix `++`,
-  typed arrow parameters, and VibeLang's `try f()`, `catch (e) => match`, and `service` blocks do
-  not parse yet.
+- The parser is the full typescript-go port, so everything parses; the compiler lowers a subset.
+  `for`, classes, template substitutions, postfix `++`, `try` / `finally`, labeled `break` /
+  `continue`, and VibeLang's `try f()`, `catch (e) => match`, and `service` blocks are compile
+  diagnostics.
+- `yield*` is valid only inside `Effect.gen(function* () { ... })`, as in TypeScript.
 - Effects run eagerly in direct style. An effect stored in a variable has already run.
 - Closures capture by value. Capturing a variable that is reassigned anywhere is a compile
   diagnostic.

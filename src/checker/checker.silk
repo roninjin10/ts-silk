@@ -115,6 +115,7 @@ import ast.modifierflags { ModifierFlagsReadonly }
 import ast.nodeflags { NodeFlagsConst }
 import ast.symbol {
   Symbol,
+  SymbolFlags,
   SymbolFlagsFunction,
   SymbolFlagsInterface,
   SymbolFlagsTypeAlias,
@@ -3107,7 +3108,7 @@ impl Checker {
       }
       return run self.getNamedType(name)
     }
-    let flags = List<Symbol>.asSlice(&bound.symbols)[u32.toUsize(symbol.index)].flags
+    let flags = declaredFlags(bound, symbol.index)
     if (flags & (SymbolFlagsInterface | SymbolFlagsTypeAlias)) == 0 {
       // A value used as a type, such as a service tag: an opaque nominal type.
       return run self.getNamedType(name)
@@ -3902,7 +3903,7 @@ impl Checker {
       }
       return run self.getNamedType(name)
     }
-    let flags = List<Symbol>.asSlice(&bound.symbols)[u32.toUsize(symbol.index)].flags
+    let flags = declaredFlags(bound, symbol.index)
     if (flags & (SymbolFlagsInterface | SymbolFlagsTypeAlias)) != 0 {
       return run self.getDeclaredTypeOfSymbol(sf, bound, symbol.index)
     }
@@ -5324,6 +5325,17 @@ impl Checker {
 
 // ---- AST helpers ----
 
+/// Flags of the declaration behind symbol `index`. An exported declaration has a local symbol
+/// that carries at most `ExportValue`; the real flags are on its export symbol.
+fn declaredFlags(bound: &BoundFile, index: u32) -> SymbolFlags {
+  let symbols = List<Symbol>.asSlice(&bound.symbols)
+  let symbol = &symbols[u32.toUsize(index)]
+  if symbol.exportSymbol.isSome() {
+    return symbols[u32.toUsize(symbol.exportSymbol.index)].flags
+  }
+  return symbol.flags
+}
+
 fn skipParentheses<'src>(sf: &SourceFile<'src>, id: NodeId) -> NodeId {
   let mut current = id
   while current.isSome() && sf.arena.get(current).kind == KindParenthesizedExpression {
@@ -6101,5 +6113,22 @@ test effect fn effectDirectStyleExamplesStayClean() -> ()
   run Testing.expect(
     hasMessage(&bad, 2322, "Type 'number' is not assignable to type 'string'."),
     "a direct-style return still checks A against the declared type",
+  )
+}
+
+test effect fn exportedTypeDeclarationsResolveInTypePositions() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  // An exported type has a flagless local symbol; its flags live on the export symbol.
+  let valid = "export interface Point { x: number; y: number }\nexport type Coord = number | string;\nexport const p: Point = { x: 1, y: 2 };\nexport const label: Coord = \"origin\";\n"
+  let ok = run checkSource(valid) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(diagnosticCount(&ok) == 0, "exported interface and alias are structural, not opaque")
+
+  let invalid = "export interface Point { x: number; y: number }\nexport type Coord = number | string;\nexport const p: Point = { x: 1 };\nexport const label: Coord = true;\n"
+  let bad = run checkSource(invalid) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(diagnosticCount(&bad) == 2, "two errors against exported types")
+  run Testing.expect(
+    hasMessage(&bad, 2741, "Property 'y' is missing in type '{ x: number; }' but required in type 'Point'."),
+    "TS2741 against an exported interface",
   )
 }
