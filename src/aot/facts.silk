@@ -46,6 +46,7 @@ import ast.kind {
   KindLessThanEqualsToken,
   KindLessThanLessThanToken,
   KindLessThanToken,
+  KindMinusMinusToken,
   KindMinusToken,
   KindNewExpression,
   KindNoSubstitutionTemplateLiteral,
@@ -56,6 +57,7 @@ import ast.kind {
   KindParameter,
   KindParenthesizedExpression,
   KindPercentToken,
+  KindPlusPlusToken,
   KindPlusToken,
   KindPrefixUnaryExpression,
   KindPropertyAccessExpression,
@@ -77,6 +79,7 @@ import ast.nodeflags { NodeFlagsConst }
 import jsnum.jsnum { parseIntegerLiteral }
 import silk.collections.list { List }
 import silk.core.ownership { Copy }
+import silk.core.result { Result }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.f64
 import silk.num.i32
@@ -85,6 +88,8 @@ import silk.num.u8
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.format { Format }
 import silk.text.string { String }
 
 // ---- Value types ----
@@ -320,8 +325,14 @@ pub fn isFloatLiteralText(text: string) -> bool {
   return false
 }
 
-/// Parses a decimal float literal. Exact for mantissas below 2^53 with exponents within `+-22`.
+/// Parses a decimal float literal, correctly rounded. A literal the standard parser rejects (for
+/// example one with `_` separators) falls back to digit accumulation, which is exact for mantissas
+/// below 2^53 with exponents within `+-22`.
 pub fn parseFloatLiteral(text: string) -> f64 {
+  match Format.f64Value(text) {
+    Result.Success { value } => { return value }
+    Result.Failure { error } => { drop error }
+  }
   let bytes = String.utf8Bytes(text)
   let mut mantissa: f64 = 0.0
   let mut scale: i64 = 0
@@ -430,9 +441,13 @@ pub fn isLambda(sf: &SourceFile<'_>, id: NodeId) -> bool {
 }
 
 /// Number of parameters of an arrow function or function expression.
+///
+/// A function expression lists `Parameter` nodes. The Phase 1 parser gives an arrow function at most
+/// one parameter, as a bare identifier in slot `a`; an arrow with a parameter list is read the same
+/// way as a function expression.
 pub fn lambdaParamCount(sf: &SourceFile<'_>, id: NodeId) -> u32 {
   let node = sf.arena.get(id)
-  if node.kind == KindFunctionExpression {
+  if node.kind == KindFunctionExpression || node.list.count > 0 {
     return node.list.count
   }
   if node.a.isSome() && sf.arena.get(node.a).kind == KindIdentifier {
@@ -444,8 +459,12 @@ pub fn lambdaParamCount(sf: &SourceFile<'_>, id: NodeId) -> u32 {
 /// Name node of parameter `index` of an arrow function or function expression.
 pub fn lambdaParamName(sf: &SourceFile<'_>, id: NodeId, index: u32) -> NodeId {
   let node = sf.arena.get(id)
-  if node.kind == KindFunctionExpression {
-    return sf.arena.get(sf.arena.listAt(node.list, index)).a
+  if node.kind == KindFunctionExpression || node.list.count > 0 {
+    let item = sf.arena.listAt(node.list, index)
+    if sf.arena.get(item).kind == KindParameter {
+      return sf.arena.get(item).a
+    }
+    return item
   }
   return node.a
 }
@@ -496,6 +515,13 @@ pub effect fn valueChildren(sf: &SourceFile<'_>, id: NodeId, out: &mut List<Node
     return ()
   }
   if k == KindArrowFunction {
+    let mut p: u32 = 0
+    while p < node.list.count {
+      if sf.arena.get(sf.arena.listAt(node.list, p)).kind == KindParameter {
+        run List<NodeId>.append(&mut out, sf.arena.listAt(node.list, p))
+      }
+      p = p + 1
+    }
     if node.c.isSome() {
       run List<NodeId>.append(&mut out, node.c)
     }
@@ -536,6 +562,16 @@ pub effect fn countDecls(sf: &SourceFile<'_>, id: NodeId, name: string) -> u32
   }
   if node.kind == KindArrowFunction && node.a.isSome() && sf.nodeText(node.a) == name {
     count = count + 1
+  }
+  if node.kind == KindArrowFunction {
+    let mut p: u32 = 0
+    while p < node.list.count {
+      let item = sf.arena.listAt(node.list, p)
+      if sf.arena.get(item).kind == KindIdentifier && sf.nodeText(item) == name {
+        count = count + 1
+      }
+      p = p + 1
+    }
   }
   // `catch (e)` arrives as a call to `catch` with the binding as its argument (see `tryPatternAt`).
   if node.kind == KindCallExpression && node.list.count == 1 && sf.arena.get(node.a).kind == KindIdentifier
@@ -606,6 +642,38 @@ pub effect fn escapes(sf: &SourceFile<'_>, id: NodeId, name: string, inLambda: b
   let mut i: usize = 0
   while i < n {
     if run escapes(sf, List<NodeId>.get(&kids, i), name, nested) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+/// Whether `name` is the target of an assignment, `++`, or `--` anywhere under `id`.
+pub effect fn assigns(sf: &SourceFile<'_>, id: NodeId, name: string) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if id.isNone() {
+    return false
+  }
+  let node = sf.arena.get(id)
+  let mut target = NodeId.none()
+  if node.kind == KindBinaryExpression && isAssignKind(node.operatorKind) {
+    target = unwrapParens(sf, node.a)
+  }
+  if node.kind == KindPrefixUnaryExpression
+    && (node.operatorKind == KindPlusPlusToken || node.operatorKind == KindMinusMinusToken) {
+    target = unwrapParens(sf, node.a)
+  }
+  if target.isSome() && sf.arena.get(target).kind == KindIdentifier && sf.nodeText(target) == name {
+    return true
+  }
+  let mut kids = List<NodeId>.make()
+  run valueChildren(sf, id, &mut kids)
+  let n = List<NodeId>.length(&kids)
+  let mut i: usize = 0
+  while i < n {
+    if run assigns(sf, List<NodeId>.get(&kids, i), name) {
       return true
     }
     i = i + 1
@@ -2077,4 +2145,14 @@ fn foldFloat(op: Kind, a: f64, b: f64) -> ConstVal {
   if op == KindGreaterThanToken { return ConstVal.boolean(a > b) }
   if op == KindGreaterThanEqualsToken { return ConstVal.boolean(a >= b) }
   return ConstVal.unknown()
+}
+
+test effect fn floatLiteralsParseCorrectlyRounded() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(isFloatLiteralText("1.5") && isFloatLiteralText("2e3"), "float literal forms")
+  run Testing.expect(!isFloatLiteralText("0xe5") && !isFloatLiteralText("42"), "integer literal forms")
+  run Testing.expect(f64.toBits(parseFloatLiteral("0.1")) == 0x3FB999999999999A, "0.1 is correctly rounded")
+  run Testing.expect(f64.toBits(parseFloatLiteral("1.7976931348623157e308")) == 0x7FEFFFFFFFFFFFFF, "f64 max")
+  run Testing.expect(parseFloatLiteral("1_000.5") == 1000.5, "separator fallback")
+  run Testing.expect(parseFloatLiteral("2.5e-3") == 0.0025, "negative exponent")
 }
