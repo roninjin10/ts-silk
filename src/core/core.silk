@@ -1,0 +1,121 @@
+//! Port of `typescript-go/internal/core/` (Phase 1 verbatim Go-style port).
+
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+pub type ScriptTarget = i32
+pub const ScriptTargetES3: ScriptTarget = 0
+pub const ScriptTargetES5: ScriptTarget = 1
+pub const ScriptTargetES2015: ScriptTarget = 2
+pub const ScriptTargetES2016: ScriptTarget = 3
+pub const ScriptTargetES2017: ScriptTarget = 4
+pub const ScriptTargetES2018: ScriptTarget = 5
+pub const ScriptTargetES2019: ScriptTarget = 6
+pub const ScriptTargetES2020: ScriptTarget = 7
+pub const ScriptTargetES2021: ScriptTarget = 8
+pub const ScriptTargetES2022: ScriptTarget = 9
+pub const ScriptTargetESNext: ScriptTarget = 99
+pub const ScriptTargetLatest: ScriptTarget = ScriptTargetESNext
+
+pub type ScriptKind = i32
+pub const ScriptKindUnknown: ScriptKind = 0
+pub const ScriptKindJS: ScriptKind = 1
+pub const ScriptKindJSX: ScriptKind = 2
+pub const ScriptKindTS: ScriptKind = 3
+pub const ScriptKindTSX: ScriptKind = 4
+pub const ScriptKindJSON: ScriptKind = 6
+pub const ScriptKindVibe: ScriptKind = 8
+
+pub type DiagnosticCategory = i32
+pub const DiagnosticCategoryWarning: DiagnosticCategory = 0
+pub const DiagnosticCategoryError: DiagnosticCategory = 1
+pub const DiagnosticCategorySuggestion: DiagnosticCategory = 2
+pub const DiagnosticCategoryMessage: DiagnosticCategory = 3
+
+pub struct TextRange {
+  pub pos: usize,
+  pub end: usize,
+}
+
+impl Copy for TextRange {}
+
+pub struct LineAndCharacter {
+  pub line: u32,
+  pub character: u32,
+}
+
+impl Copy for LineAndCharacter {}
+
+pub struct Diagnostic {
+  pub code: u32,
+  pub category: DiagnosticCategory,
+  pub pos: usize,
+  pub length: usize,
+  pub message: String,
+}
+
+/// Computes byte offsets of each line start in `text` (matching `core.ComputeLineStarts`).
+pub effect fn computeLineStarts(text: string) -> List<usize>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut result = List<usize>.make()
+  run List<usize>.append(&mut result, 0)
+  let bytes = String.utf8Bytes(text)
+  let mut pos: usize = 0
+  while pos < bytes.length {
+    let ch = u8.toU32(bytes[pos])
+    pos = pos + 1
+    if ch == 0x0D {
+      if pos < bytes.length && u8.toU32(bytes[pos]) == 0x0A {
+        pos = pos + 1
+      }
+      run List<usize>.append(&mut result, pos)
+    } else if ch == 0x0A {
+      run List<usize>.append(&mut result, pos)
+    }
+  }
+  return move result
+}
+
+/// Binary searches `lineStarts` to compute 0-based (line, character) for a byte offset.
+pub fn getLineAndCharacterOfPosition(lineStarts: &List<usize>, position: usize) -> LineAndCharacter {
+  let slice = List<usize>.asSlice(lineStarts)
+  if slice.length == 0 {
+    return LineAndCharacter { line: 0, character: 0 }
+  }
+  let mut low: usize = 0
+  let mut high: usize = slice.length
+  while low + 1 < high {
+    let mid = low + (high - low) / 2
+    if slice[mid] <= position {
+      low = mid
+    } else {
+      high = mid
+    }
+  }
+  return LineAndCharacter {
+    line: usize.toU32(low),
+    character: usize.toU32(position - slice[low]),
+  }
+}
+
+test effect fn lineMapBasic() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let text = "line0\nline1\r\nline2"
+  let starts = run computeLineStarts(text) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(List<usize>.length(&starts) == 3, "3 lines")
+  let lc0 = getLineAndCharacterOfPosition(&starts, 0)
+  run Testing.expect(lc0.line == 0 && lc0.character == 0, "pos 0 is 0:0")
+  let lc1 = getLineAndCharacterOfPosition(&starts, 8)
+  run Testing.expect(lc1.line == 1 && lc1.character == 2, "pos 8 is 1:2")
+  let lc2 = getLineAndCharacterOfPosition(&starts, 14)
+  run Testing.expect(lc2.line == 2 && lc2.character == 1, "pos 14 is 2:1")
+}

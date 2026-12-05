@@ -1,0 +1,714 @@
+//! Port of `typescript-go/internal/checker/checker.go` (Phase 1 verbatim Go-style type checker).
+
+import ast.ast { NodeId, SourceFile }
+import ast.kind {
+  KindAnyKeyword,
+  KindArrayLiteralExpression,
+  KindArrayType,
+  KindArrowFunction,
+  KindAwaitExpression,
+  KindBigIntKeyword,
+  KindBigIntLiteral,
+  KindBinaryExpression,
+  KindBlock,
+  KindBooleanKeyword,
+  KindCallExpression,
+  KindConditionalExpression,
+  KindExpressionStatement,
+  KindFalseKeyword,
+  KindFunctionDeclaration,
+  KindFunctionExpression,
+  KindIdentifier,
+  KindIfStatement,
+  KindInterfaceDeclaration,
+  KindIntersectionType,
+  KindNeverKeyword,
+  KindNoSubstitutionTemplateLiteral,
+  KindNullKeyword,
+  KindNumberKeyword,
+  KindNumericLiteral,
+  KindObjectKeyword,
+  KindObjectLiteralExpression,
+  KindParenthesizedExpression,
+  KindPrefixUnaryExpression,
+  KindPropertyAccessExpression,
+  KindReturnStatement,
+  KindStringKeyword,
+  KindStringLiteral,
+  KindTrueKeyword,
+  KindTypeAliasDeclaration,
+  KindTypeReference,
+  KindUndefinedKeyword,
+  KindUnionType,
+  KindUnknownKeyword,
+  KindVariableStatement,
+  KindVoidKeyword,
+  KindWhileStatement,
+  KindYieldExpression,
+  KindPlusToken,
+  KindMinusToken,
+  KindAsteriskToken,
+  KindSlashToken,
+  KindPercentToken,
+  KindEqualsEqualsToken,
+  KindEqualsEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindLessThanToken,
+  KindGreaterThanToken,
+  KindLessThanEqualsToken,
+  KindGreaterThanEqualsToken,
+  KindAmpersandAmpersandToken,
+  KindBarBarToken,
+  KindExclamationToken,
+}
+import binder.binder { Binder, BoundFile }
+import core.core { Diagnostic, DiagnosticCategoryError }
+import parser.parser { Parser }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+pub type TypeKind = u32
+pub const TypeKindAny: TypeKind = 0
+pub const TypeKindUnknown: TypeKind = 1
+pub const TypeKindNever: TypeKind = 2
+pub const TypeKindVoid: TypeKind = 3
+pub const TypeKindNull: TypeKind = 4
+pub const TypeKindUndefined: TypeKind = 5
+pub const TypeKindBoolean: TypeKind = 6
+pub const TypeKindNumber: TypeKind = 7
+pub const TypeKindBigInt: TypeKind = 8
+pub const TypeKindString: TypeKind = 9
+pub const TypeKindObject: TypeKind = 10
+pub const TypeKindArray: TypeKind = 11
+pub const TypeKindFunction: TypeKind = 12
+pub const TypeKindUnion: TypeKind = 13
+pub const TypeKindIntersection: TypeKind = 14
+pub const TypeKindNamed: TypeKind = 15
+pub const TypeKindEffect: TypeKind = 16
+
+pub const TYPE_ANY: u32 = 0
+pub const TYPE_UNKNOWN: u32 = 1
+pub const TYPE_NEVER: u32 = 2
+pub const TYPE_VOID: u32 = 3
+pub const TYPE_NULL: u32 = 4
+pub const TYPE_UNDEFINED: u32 = 5
+pub const TYPE_BOOLEAN: u32 = 6
+pub const TYPE_NUMBER: u32 = 7
+pub const TYPE_BIGINT: u32 = 8
+pub const TYPE_STRING: u32 = 9
+pub const TYPE_OBJECT: u32 = 10
+
+pub struct TypeId {
+  pub index: u32,
+}
+
+impl Copy for TypeId {}
+
+pub struct TypeEntry {
+  pub kind: TypeKind,
+  /// Primary type payload (element type for Array, return type for Function, A for Effect<A,E,R>).
+  pub a: TypeId,
+  /// Secondary type payload (E for Effect<A,E,R>, first union member).
+  pub b: TypeId,
+  /// Tertiary type payload (R for Effect<A,E,R>, second union member).
+  pub c: TypeId,
+  /// Parameter count for Function types, or symbol index for Named types.
+  pub extra: u32,
+  pub name: String,
+}
+
+pub struct CheckResult {
+  pub diagnostics: List<Diagnostic>,
+  pub typeCount: usize,
+}
+
+/// Phase 1 Go-style TypeScript Checker.
+pub struct Checker {
+  pub types: List<TypeEntry>,
+  pub diagnostics: List<Diagnostic>,
+  /// Symbol index -> resolved TypeId.
+  pub symbolTypes: List<TypeId>,
+}
+
+impl Checker {
+  effect fn addBuiltin(self: &mut Self, kind: TypeKind, name: string) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<TypeEntry>.length(&self.types))
+    let owned = run String.copy(name)
+    run List<TypeEntry>.append(&mut self.types, TypeEntry {
+      kind: kind,
+      a: TypeId { index: TYPE_ANY },
+      b: TypeId { index: TYPE_NEVER },
+      c: TypeId { index: TYPE_NEVER },
+      extra: 0,
+      name: move owned,
+    })
+    return TypeId { index: idx }
+  }
+
+  pub effect fn make(symbolCount: usize) -> Checker
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut c = Checker {
+      types: List<TypeEntry>.make(),
+      diagnostics: List<Diagnostic>.make(),
+      symbolTypes: List<TypeId>.make(),
+    }
+    drop run c.addBuiltin(TypeKindAny, "any")
+    drop run c.addBuiltin(TypeKindUnknown, "unknown")
+    drop run c.addBuiltin(TypeKindNever, "never")
+    drop run c.addBuiltin(TypeKindVoid, "void")
+    drop run c.addBuiltin(TypeKindNull, "null")
+    drop run c.addBuiltin(TypeKindUndefined, "undefined")
+    drop run c.addBuiltin(TypeKindBoolean, "boolean")
+    drop run c.addBuiltin(TypeKindNumber, "number")
+    drop run c.addBuiltin(TypeKindBigInt, "bigint")
+    drop run c.addBuiltin(TypeKindString, "string")
+    drop run c.addBuiltin(TypeKindObject, "object")
+    let mut i: usize = 0
+    while i < symbolCount {
+      run List<TypeId>.append(&mut c.symbolTypes, TypeId { index: TYPE_ANY })
+      i = i + 1
+    }
+    return move c
+  }
+
+  pub fn typeKindOf(self: &Self, id: TypeId) -> TypeKind {
+    return List<TypeEntry>.asSlice(&self.types)[u32.toUsize(id.index)].kind
+  }
+
+  pub fn typeNameOf<'a>(self: &'a Self, id: TypeId) -> string<'a> {
+    return String.view(&List<TypeEntry>.asSlice(&self.types)[u32.toUsize(id.index)].name)
+  }
+
+  effect fn makeEffectType(self: &mut Self, a: TypeId, e: TypeId, r: TypeId) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<TypeEntry>.length(&self.types))
+    let owned = run String.copy("Effect")
+    run List<TypeEntry>.append(&mut self.types, TypeEntry {
+      kind: TypeKindEffect,
+      a: a,
+      b: e,
+      c: r,
+      extra: 0,
+      name: move owned,
+    })
+    return TypeId { index: idx }
+  }
+
+  effect fn makeFunctionType(self: &mut Self, retTy: TypeId, paramCount: u32) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<TypeEntry>.length(&self.types))
+    let owned = run String.copy("function")
+    run List<TypeEntry>.append(&mut self.types, TypeEntry {
+      kind: TypeKindFunction,
+      a: retTy,
+      b: TypeId { index: TYPE_NEVER },
+      c: TypeId { index: TYPE_NEVER },
+      extra: paramCount,
+      name: move owned,
+    })
+    return TypeId { index: idx }
+  }
+
+  effect fn makeArrayType(self: &mut Self, elemTy: TypeId) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<TypeEntry>.length(&self.types))
+    let owned = run String.copy("Array")
+    run List<TypeEntry>.append(&mut self.types, TypeEntry {
+      kind: TypeKindArray,
+      a: elemTy,
+      b: TypeId { index: TYPE_NEVER },
+      c: TypeId { index: TYPE_NEVER },
+      extra: 0,
+      name: move owned,
+    })
+    return TypeId { index: idx }
+  }
+
+  effect fn makeUnionType(self: &mut Self, first: TypeId, second: TypeId) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<TypeEntry>.length(&self.types))
+    let owned = run String.copy("union")
+    run List<TypeEntry>.append(&mut self.types, TypeEntry {
+      kind: TypeKindUnion,
+      a: first,
+      b: second,
+      c: TypeId { index: TYPE_NEVER },
+      extra: 0,
+      name: move owned,
+    })
+    return TypeId { index: idx }
+  }
+
+  effect fn makeNamedType(self: &mut Self, name: string, symIdx: u32) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<TypeEntry>.length(&self.types))
+    let owned = run String.copy(name)
+    run List<TypeEntry>.append(&mut self.types, TypeEntry {
+      kind: TypeKindNamed,
+      a: TypeId { index: TYPE_OBJECT },
+      b: TypeId { index: TYPE_NEVER },
+      c: TypeId { index: TYPE_NEVER },
+      extra: symIdx,
+      name: move owned,
+    })
+    return TypeId { index: idx }
+  }
+
+  /// Checks whether `source` is assignable to `target`.
+  pub fn isTypeAssignableTo(self: &Self, source: TypeId, target: TypeId) -> bool {
+    if source.index == target.index {
+      return true
+    }
+    let sk = self.typeKindOf(source)
+    let tk = self.typeKindOf(target)
+    if sk == TypeKindAny || tk == TypeKindAny || tk == TypeKindUnknown || sk == TypeKindNever {
+      return true
+    }
+    if tk == TypeKindUnion {
+      let a = List<TypeEntry>.asSlice(&self.types)[u32.toUsize(target.index)].a
+      let b = List<TypeEntry>.asSlice(&self.types)[u32.toUsize(target.index)].b
+      return self.isTypeAssignableTo(source, a) || self.isTypeAssignableTo(source, b)
+    }
+    if sk == TypeKindEffect && tk == TypeKindEffect {
+      let se = &List<TypeEntry>.asSlice(&self.types)[u32.toUsize(source.index)]
+      let te = &List<TypeEntry>.asSlice(&self.types)[u32.toUsize(target.index)]
+      return self.isTypeAssignableTo(se.a, te.a)
+        && self.isTypeAssignableTo(se.b, te.b)
+        && self.isTypeAssignableTo(se.c, te.c)
+    }
+    if sk == TypeKindArray && tk == TypeKindArray {
+      let sa = List<TypeEntry>.asSlice(&self.types)[u32.toUsize(source.index)].a
+      let ta = List<TypeEntry>.asSlice(&self.types)[u32.toUsize(target.index)].a
+      return self.isTypeAssignableTo(sa, ta)
+    }
+    if sk == TypeKindNamed && tk == TypeKindNamed {
+      let sn = List<TypeEntry>.asSlice(&self.types)[u32.toUsize(source.index)].extra
+      let tn = List<TypeEntry>.asSlice(&self.types)[u32.toUsize(target.index)].extra
+      return sn == tn
+    }
+    return false
+  }
+
+  effect fn reportError(self: &mut Self, code: u32, pos: usize, length: usize, message: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let owned = run String.copy(message)
+    run List<Diagnostic>.append(&mut self.diagnostics, Diagnostic {
+      code: code,
+      category: DiagnosticCategoryError,
+      pos: pos,
+      length: length,
+      message: move owned,
+    })
+  }
+
+  effect fn resolveTypeNode<'src>(
+    self: &mut Self,
+    sf: &SourceFile<'src>,
+    bound: &BoundFile,
+    scopeId: u32,
+    id: NodeId,
+  ) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return TypeId { index: TYPE_ANY }
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindAnyKeyword { return TypeId { index: TYPE_ANY } }
+    if k == KindUnknownKeyword { return TypeId { index: TYPE_UNKNOWN } }
+    if k == KindNeverKeyword { return TypeId { index: TYPE_NEVER } }
+    if k == KindVoidKeyword { return TypeId { index: TYPE_VOID } }
+    if k == KindNullKeyword { return TypeId { index: TYPE_NULL } }
+    if k == KindUndefinedKeyword { return TypeId { index: TYPE_UNDEFINED } }
+    if k == KindBooleanKeyword { return TypeId { index: TYPE_BOOLEAN } }
+    if k == KindNumberKeyword { return TypeId { index: TYPE_NUMBER } }
+    if k == KindBigIntKeyword { return TypeId { index: TYPE_BIGINT } }
+    if k == KindStringKeyword { return TypeId { index: TYPE_STRING } }
+    if k == KindObjectKeyword { return TypeId { index: TYPE_OBJECT } }
+    if k == KindArrayType {
+      let elem = run self.resolveTypeNode(sf, bound, scopeId, node.a)
+      return run self.makeArrayType(elem)
+    }
+    if k == KindUnionType {
+      if node.list.count >= 2 {
+        let t0 = run self.resolveTypeNode(sf, bound, scopeId, sf.arena.listAt(node.list, 0))
+        let t1 = run self.resolveTypeNode(sf, bound, scopeId, sf.arena.listAt(node.list, 1))
+        return run self.makeUnionType(t0, t1)
+      }
+      return TypeId { index: TYPE_ANY }
+    }
+    if k == KindIntersectionType {
+      return TypeId { index: TYPE_OBJECT }
+    }
+    if k == KindTypeReference {
+      let name = sf.nodeText(node.a)
+      if name == "Effect" {
+        let mut a = TypeId { index: TYPE_ANY }
+        let mut e = TypeId { index: TYPE_NEVER }
+        let mut r = TypeId { index: TYPE_NEVER }
+        if node.list.count >= 1 {
+          a = run self.resolveTypeNode(sf, bound, scopeId, sf.arena.listAt(node.list, 0))
+        }
+        if node.list.count >= 2 {
+          e = run self.resolveTypeNode(sf, bound, scopeId, sf.arena.listAt(node.list, 1))
+        }
+        if node.list.count >= 3 {
+          r = run self.resolveTypeNode(sf, bound, scopeId, sf.arena.listAt(node.list, 2))
+        }
+        return run self.makeEffectType(a, e, r)
+      }
+      let sym = bound.resolveInScope(scopeId, name)
+      if sym.isSome() {
+        return List<TypeId>.get(&self.symbolTypes, u32.toUsize(sym.index))
+      }
+      return run self.makeNamedType(name, u32.MAX)
+    }
+    return TypeId { index: TYPE_ANY }
+  }
+
+  effect fn checkExpression<'src>(
+    self: &mut Self,
+    sf: &SourceFile<'src>,
+    bound: &BoundFile,
+    scopeId: u32,
+    id: NodeId,
+  ) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return TypeId { index: TYPE_ANY }
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindNumericLiteral { return TypeId { index: TYPE_NUMBER } }
+    if k == KindBigIntLiteral { return TypeId { index: TYPE_BIGINT } }
+    if k == KindStringLiteral || k == KindNoSubstitutionTemplateLiteral { return TypeId { index: TYPE_STRING } }
+    if k == KindTrueKeyword || k == KindFalseKeyword { return TypeId { index: TYPE_BOOLEAN } }
+    if k == KindNullKeyword { return TypeId { index: TYPE_NULL } }
+    if k == KindParenthesizedExpression {
+      return run self.checkExpression(sf, bound, scopeId, node.a)
+    }
+    if k == KindIdentifier {
+      let name = sf.nodeText(id)
+      if name == "Effect" || name == "Layer" || name == "Context" || name == "console" || name == "Math" {
+        return TypeId { index: TYPE_ANY }
+      }
+      let sym = bound.resolveInScope(scopeId, name)
+      if sym.isSome() {
+        return List<TypeId>.get(&self.symbolTypes, u32.toUsize(sym.index))
+      }
+      return TypeId { index: TYPE_ANY }
+    }
+    if k == KindPrefixUnaryExpression {
+      let operandTy = run self.checkExpression(sf, bound, scopeId, node.a)
+      if node.operatorKind == KindExclamationToken {
+        return TypeId { index: TYPE_BOOLEAN }
+      }
+      return operandTy
+    }
+    if k == KindBinaryExpression {
+      let lt = run self.checkExpression(sf, bound, scopeId, node.a)
+      let rt = run self.checkExpression(sf, bound, scopeId, node.b)
+      let op = node.operatorKind
+      if op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken
+        || op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken
+        || op == KindLessThanToken || op == KindGreaterThanToken
+        || op == KindLessThanEqualsToken || op == KindGreaterThanEqualsToken {
+        return TypeId { index: TYPE_BOOLEAN }
+      }
+      if op == KindAmpersandAmpersandToken || op == KindBarBarToken {
+        return rt
+      }
+      if op == KindPlusToken {
+        if self.typeKindOf(lt) == TypeKindString || self.typeKindOf(rt) == TypeKindString {
+          return TypeId { index: TYPE_STRING }
+        }
+        return TypeId { index: TYPE_NUMBER }
+      }
+      if op == KindMinusToken || op == KindAsteriskToken || op == KindSlashToken || op == KindPercentToken {
+        return TypeId { index: TYPE_NUMBER }
+      }
+      return rt
+    }
+    if k == KindConditionalExpression {
+      drop run self.checkExpression(sf, bound, scopeId, node.a)
+      let t = run self.checkExpression(sf, bound, scopeId, node.b)
+      let f = run self.checkExpression(sf, bound, scopeId, node.c)
+      if t.index == f.index {
+        return t
+      }
+      return run self.makeUnionType(t, f)
+    }
+    if k == KindYieldExpression {
+      let inner = run self.checkExpression(sf, bound, scopeId, node.a)
+      if self.typeKindOf(inner) == TypeKindEffect {
+        return List<TypeEntry>.asSlice(&self.types)[u32.toUsize(inner.index)].a
+      }
+      return inner
+    }
+    if k == KindAwaitExpression {
+      return run self.checkExpression(sf, bound, scopeId, node.a)
+    }
+    if k == KindCallExpression {
+      let callee = sf.arena.get(node.a)
+      // Recognize Effect.succeed(x) -> Effect<typeof(x), never, never>
+      if callee.kind == KindPropertyAccessExpression {
+        let objName = sf.nodeText(callee.a)
+        let methodName = sf.nodeText(callee.b)
+        if objName == "Effect" && methodName == "succeed" && node.list.count >= 1 {
+          let argTy = run self.checkExpression(sf, bound, scopeId, sf.arena.listAt(node.list, 0))
+          return run self.makeEffectType(argTy, TypeId { index: TYPE_NEVER }, TypeId { index: TYPE_NEVER })
+        }
+        if objName == "Effect" && methodName == "fail" && node.list.count >= 1 {
+          let errTy = run self.checkExpression(sf, bound, scopeId, sf.arena.listAt(node.list, 0))
+          return run self.makeEffectType(TypeId { index: TYPE_NEVER }, errTy, TypeId { index: TYPE_NEVER })
+        }
+      }
+      let calleeTy = run self.checkExpression(sf, bound, scopeId, node.a)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        drop run self.checkExpression(sf, bound, scopeId, sf.arena.listAt(node.list, i))
+        i = i + 1
+      }
+      if self.typeKindOf(calleeTy) == TypeKindFunction {
+        let expectedArgs = List<TypeEntry>.asSlice(&self.types)[u32.toUsize(calleeTy.index)].extra
+        let retTy = List<TypeEntry>.asSlice(&self.types)[u32.toUsize(calleeTy.index)].a
+        if node.list.count != expectedArgs {
+          run self.reportError(2554, node.pos, node.end - node.pos, "Expected different number of arguments.")
+        }
+        return retTy
+      }
+      return TypeId { index: TYPE_ANY }
+    }
+    if k == KindArrayLiteralExpression {
+      if node.list.count > 0 {
+        let firstTy = run self.checkExpression(sf, bound, scopeId, sf.arena.listAt(node.list, 0))
+        return run self.makeArrayType(firstTy)
+      }
+      return run self.makeArrayType(TypeId { index: TYPE_ANY })
+    }
+    if k == KindObjectLiteralExpression {
+      return TypeId { index: TYPE_OBJECT }
+    }
+    if k == KindPropertyAccessExpression {
+      drop run self.checkExpression(sf, bound, scopeId, node.a)
+      return TypeId { index: TYPE_ANY }
+    }
+    if k == KindFunctionExpression || k == KindArrowFunction {
+      let fnScope = bound.scopeForNode(id)
+      let retTy = run self.resolveTypeNode(sf, bound, fnScope, node.b)
+      run self.checkStatement(sf, bound, fnScope, node.c, retTy)
+      return run self.makeFunctionType(retTy, node.list.count)
+    }
+    return TypeId { index: TYPE_ANY }
+  }
+
+  effect fn checkStatement<'src>(
+    self: &mut Self,
+    sf: &SourceFile<'src>,
+    bound: &BoundFile,
+    scopeId: u32,
+    id: NodeId,
+    expectedReturn: TypeId,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+
+    if k == KindBlock {
+      let blockScope = bound.scopeForNode(id)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        run self.checkStatement(sf, bound, blockScope, sf.arena.listAt(node.list, i), expectedReturn)
+        i = i + 1
+      }
+      return ()
+    }
+
+    if k == KindVariableStatement {
+      let listNode = sf.arena.get(node.a)
+      let mut i: u32 = 0
+      while i < listNode.list.count {
+        let declId = sf.arena.listAt(listNode.list, i)
+        let decl = sf.arena.get(declId)
+        let name = sf.nodeText(decl.a)
+        let sym = bound.lookupLocal(scopeId, name)
+        let declaredTy = if decl.b.isSome() {
+          run self.resolveTypeNode(sf, bound, scopeId, decl.b)
+        } else {
+          TypeId { index: TYPE_ANY }
+        }
+        let initTy = if decl.c.isSome() {
+          run self.checkExpression(sf, bound, scopeId, decl.c)
+        } else {
+          TypeId { index: TYPE_ANY }
+        }
+        if decl.b.isSome() && decl.c.isSome() {
+          if !self.isTypeAssignableTo(initTy, declaredTy) {
+            run self.reportError(2322, decl.pos, decl.end - decl.pos, "Type is not assignable to declared variable type.")
+          }
+        }
+        let finalTy = if decl.b.isSome() { declaredTy } else { initTy }
+        if sym.isSome() {
+          drop List<TypeId>.set(&mut self.symbolTypes, u32.toUsize(sym.index), finalTy)
+        }
+        i = i + 1
+      }
+      return ()
+    }
+
+    if k == KindFunctionDeclaration {
+      let fnScope = bound.scopeForNode(id)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        let pId = sf.arena.listAt(node.list, i)
+        let p = sf.arena.get(pId)
+        let pName = sf.nodeText(p.a)
+        let pSym = bound.lookupLocal(fnScope, pName)
+        let pTy = run self.resolveTypeNode(sf, bound, fnScope, p.b)
+        if pSym.isSome() {
+          drop List<TypeId>.set(&mut self.symbolTypes, u32.toUsize(pSym.index), pTy)
+        }
+        i = i + 1
+      }
+      let retTy = run self.resolveTypeNode(sf, bound, fnScope, node.b)
+      run self.checkStatement(sf, bound, fnScope, node.c, retTy)
+      return ()
+    }
+
+    if k == KindReturnStatement {
+      if node.a.isSome() {
+        let retValTy = run self.checkExpression(sf, bound, scopeId, node.a)
+        if expectedReturn.index != TYPE_ANY && !self.isTypeAssignableTo(retValTy, expectedReturn) {
+          run self.reportError(2322, node.pos, node.end - node.pos, "Return expression type is not assignable to function return type.")
+        }
+      }
+      return ()
+    }
+
+    if k == KindIfStatement {
+      drop run self.checkExpression(sf, bound, scopeId, node.a)
+      run self.checkStatement(sf, bound, scopeId, node.b, expectedReturn)
+      run self.checkStatement(sf, bound, scopeId, node.c, expectedReturn)
+      return ()
+    }
+
+    if k == KindWhileStatement {
+      drop run self.checkExpression(sf, bound, scopeId, node.a)
+      run self.checkStatement(sf, bound, scopeId, node.b, expectedReturn)
+      return ()
+    }
+
+    if k == KindExpressionStatement {
+      drop run self.checkExpression(sf, bound, scopeId, node.a)
+      return ()
+    }
+  }
+
+  /// Checks a bound `SourceFile` and returns diagnostics + type table stats.
+  pub effect fn checkSourceFile<'src>(sf: &SourceFile<'src>, bound: &BoundFile) -> CheckResult
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut checker = run Checker.make(bound.symbolCount())
+
+    // Pre-populate top-level declarations (interfaces, type aliases, functions) for forward references
+    let root = sf.arena.get(sf.root)
+    let mut i: u32 = 0
+    while i < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, i)
+      let stmt = sf.arena.get(stmtId)
+      if stmt.kind == KindInterfaceDeclaration {
+        let name = sf.nodeText(stmt.a)
+        let sym = bound.lookupLocal(0, name)
+        if sym.isSome() {
+          let named = run checker.makeNamedType(name, sym.index)
+          drop List<TypeId>.set(&mut checker.symbolTypes, u32.toUsize(sym.index), named)
+        }
+      } else if stmt.kind == KindTypeAliasDeclaration {
+        let name = sf.nodeText(stmt.a)
+        let sym = bound.lookupLocal(0, name)
+        if sym.isSome() {
+          let resolved = run checker.resolveTypeNode(sf, bound, 0, stmt.b)
+          drop List<TypeId>.set(&mut checker.symbolTypes, u32.toUsize(sym.index), resolved)
+        }
+      } else if stmt.kind == KindFunctionDeclaration {
+        let name = sf.nodeText(stmt.a)
+        let sym = bound.lookupLocal(0, name)
+        if sym.isSome() {
+          let retTy = run checker.resolveTypeNode(sf, bound, 0, stmt.b)
+          let fnTy = run checker.makeFunctionType(retTy, stmt.list.count)
+          drop List<TypeId>.set(&mut checker.symbolTypes, u32.toUsize(sym.index), fnTy)
+        }
+      }
+      i = i + 1
+    }
+
+    // Check all top-level statements
+    let mut j: u32 = 0
+    while j < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, j)
+      run checker.checkStatement(sf, bound, 0, stmtId, TypeId { index: TYPE_ANY })
+      j = j + 1
+    }
+
+    let typeCount = List<TypeEntry>.length(&checker.types)
+    return CheckResult {
+      diagnostics: move checker.diagnostics,
+      typeCount: typeCount,
+    }
+  }
+}
+
+test effect fn checkValidAndInvalidTypes() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "function add(a: number, b: number): number { return a + b; }\nconst ok: number = add(1, 2);\nconst bad: string = 42;\nconst wrongArity: number = add(1);\n"
+  let sf = run Parser.parseSourceFile("check.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let bound = run Binder.bindSourceFile(&sf)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let checked = run Checker.checkSourceFile(&sf, &bound)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+
+  let diags = List<Diagnostic>.asSlice(&checked.diagnostics)
+  run Testing.expect(diags.length == 2, "expected 2 type errors: TS2322 + TS2554")
+  run Testing.expect(diags[0].code == 2322, "first error is TS2322")
+  run Testing.expect(diags[1].code == 2554, "second error is TS2554")
+}
+
+test effect fn checkEffectTypes() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "function ok(): Effect<number, never, never> { return Effect.succeed(42); }\nfunction bad(): Effect<string, never, never> { return Effect.succeed(42); }\n"
+  let sf = run Parser.parseSourceFile("effect.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let bound = run Binder.bindSourceFile(&sf)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let checked = run Checker.checkSourceFile(&sf, &bound)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+
+  let diags = List<Diagnostic>.asSlice(&checked.diagnostics)
+  run Testing.expect(diags.length == 1, "expected 1 Effect<A,E,R> mismatch error")
+  run Testing.expect(diags[0].code == 2322, "error code is TS2322")
+}

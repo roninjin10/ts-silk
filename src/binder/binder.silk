@@ -1,0 +1,356 @@
+//! Port of `typescript-go/internal/binder/binder.go` (Phase 1 verbatim Go-style binder).
+
+import ast.ast { Node, NodeId, NodeList, SourceFile }
+import ast.kind {
+  KindBlock,
+  KindClassDeclaration,
+  KindEnumDeclaration,
+  KindForStatement,
+  KindFunctionDeclaration,
+  KindFunctionExpression,
+  KindArrowFunction,
+  KindIfStatement,
+  KindInterfaceDeclaration,
+  KindSourceFile,
+  KindTryStatement,
+  KindTypeAliasDeclaration,
+  KindVariableStatement,
+  KindWhileStatement,
+}
+import ast.modifierflags { ModifierFlagsExport }
+import ast.nodeflags { NodeFlagsBlockScoped }
+import ast.symbol {
+  Symbol,
+  SymbolFlags,
+  SymbolFlagsBlockScopedVariable,
+  SymbolFlagsClass,
+  SymbolFlagsFunction,
+  SymbolFlagsFunctionScopedVariable,
+  SymbolFlagsInterface,
+  SymbolFlagsRegularEnum,
+  SymbolFlagsTypeAlias,
+  SymbolId,
+}
+import core.core { Diagnostic, DiagnosticCategoryError }
+import parser.parser { Parser }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+pub const NO_SCOPE: u32 = u32.MAX
+
+/// Lexical scope holding parent pointer and owning AST container node.
+pub struct Scope {
+  pub id: u32,
+  pub parent: u32,
+  pub container: NodeId,
+}
+
+impl Copy for Scope {}
+
+/// Result of binding a `SourceFile`: symbols, lexical scopes, and binding diagnostics.
+pub struct BoundFile {
+  pub symbols: List<Symbol>,
+  pub scopes: List<Scope>,
+  pub diagnostics: List<Diagnostic>,
+}
+
+impl BoundFile {
+  /// Looks up a symbol by name starting from `scopeId` and walking parent scopes.
+  pub fn resolveInScope(self: &Self, scopeId: u32, name: string) -> SymbolId {
+    let mut cur = scopeId
+    let syms = List<Symbol>.asSlice(&self.symbols)
+    let scopes = List<Scope>.asSlice(&self.scopes)
+    while cur != NO_SCOPE {
+      let mut i: usize = 0
+      while i < syms.length {
+        if syms[i].scopeId == cur && String.view(&syms[i].name) == name {
+          return syms[i].id
+        }
+        i = i + 1
+      }
+      cur = scopes[u32.toUsize(cur)].parent
+    }
+    return SymbolId.none()
+  }
+
+  /// Looks up a symbol directly in `scopeId` without walking parents.
+  pub fn lookupLocal(self: &Self, scopeId: u32, name: string) -> SymbolId {
+    let syms = List<Symbol>.asSlice(&self.symbols)
+    let mut i: usize = 0
+    while i < syms.length {
+      if syms[i].scopeId == scopeId && String.view(&syms[i].name) == name {
+        return syms[i].id
+      }
+      i = i + 1
+    }
+    return SymbolId.none()
+  }
+
+  /// Finds the scope created for a given container AST node.
+  pub fn scopeForNode(self: &Self, container: NodeId) -> u32 {
+    let scopes = List<Scope>.asSlice(&self.scopes)
+    let mut i: usize = 0
+    while i < scopes.length {
+      if scopes[i].container.index == container.index {
+        return scopes[i].id
+      }
+      i = i + 1
+    }
+    return 0
+  }
+
+  pub fn symbolCount(self: &Self) -> usize {
+    return List<Symbol>.length(&self.symbols)
+  }
+}
+
+/// Phase 1 Go-style Binder walking a `SourceFile` to populate scopes and symbols.
+pub struct Binder {
+  pub symbols: List<Symbol>,
+  pub scopes: List<Scope>,
+  pub diagnostics: List<Diagnostic>,
+  pub currentScope: u32,
+}
+
+impl Binder {
+  pub fn make() -> Binder {
+    return Binder {
+      symbols: List<Symbol>.make(),
+      scopes: List<Scope>.make(),
+      diagnostics: List<Diagnostic>.make(),
+      currentScope: NO_SCOPE,
+    }
+  }
+
+  effect fn pushScope(self: &mut Self, container: NodeId) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = usize.toU32(List<Scope>.length(&self.scopes))
+    let parent = self.currentScope
+    run List<Scope>.append(&mut self.scopes, Scope {
+      id: id,
+      parent: parent,
+      container: container,
+    })
+    self.currentScope = id
+    return parent
+  }
+
+  fn popScope(self: &mut Self, previous: u32) -> () {
+    self.currentScope = previous
+  }
+
+  effect fn declareSymbol(
+    self: &mut Self,
+    name: string,
+    flags: SymbolFlags,
+    declNode: NodeId,
+    pos: usize,
+    isExported: bool,
+  ) -> SymbolId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if String.byteLength(name) == 0 {
+      return SymbolId.none()
+    }
+    // Check duplicate block-scoped declarations in current scope (TS2451)
+    let syms = List<Symbol>.asSlice(&self.symbols)
+    let mut i: usize = 0
+    while i < syms.length {
+      if syms[i].scopeId == self.currentScope && String.view(&syms[i].name) == name {
+        if (flags & SymbolFlagsBlockScopedVariable) != 0 && (syms[i].flags & SymbolFlagsBlockScopedVariable) != 0 {
+          let mut msg = run String.copy("Cannot redeclare block-scoped variable '")
+          run String.append(&mut msg, name)
+          run String.append(&mut msg, "'.")
+          run List<Diagnostic>.append(&mut self.diagnostics, Diagnostic {
+            code: 2451,
+            category: DiagnosticCategoryError,
+            pos: pos,
+            length: String.byteLength(name),
+            message: move msg,
+          })
+          return syms[i].id
+        }
+      }
+      i = i + 1
+    }
+    let id = SymbolId { index: usize.toU32(List<Symbol>.length(&self.symbols)) }
+    let ownedName = run String.copy(name)
+    run List<Symbol>.append(&mut self.symbols, Symbol {
+      id: id,
+      flags: flags,
+      name: move ownedName,
+      valueDeclaration: declNode,
+      scopeId: self.currentScope,
+      isExported: isExported,
+    })
+    return id
+  }
+
+  effect fn bindList<'src>(self: &mut Self, sf: &SourceFile<'src>, list: NodeList) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut i: u32 = 0
+    while i < list.count {
+      let child = sf.arena.listAt(list, i)
+      run self.bindNode(sf, child)
+      i = i + 1
+    }
+  }
+
+  effect fn bindNode<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let node: Node = sf.arena.get(id)
+    let k = node.kind
+    let isExported = (node.modifiers & ModifierFlagsExport) != 0
+
+    if k == KindSourceFile {
+      let prev = run self.pushScope(id)
+      run self.bindList(sf, node.list)
+      self.popScope(prev)
+      return ()
+    }
+
+    if k == KindBlock {
+      let prev = run self.pushScope(id)
+      run self.bindList(sf, node.list)
+      self.popScope(prev)
+      return ()
+    }
+
+    if k == KindVariableStatement {
+      let listNode = sf.arena.get(node.a)
+      let isBlockScoped = (listNode.flags & NodeFlagsBlockScoped) != 0
+      let flags = if isBlockScoped { SymbolFlagsBlockScopedVariable } else { SymbolFlagsFunctionScopedVariable }
+      let mut i: u32 = 0
+      while i < listNode.list.count {
+        let declId = sf.arena.listAt(listNode.list, i)
+        let decl = sf.arena.get(declId)
+        let name = sf.nodeText(decl.a)
+        drop run self.declareSymbol(name, flags, declId, decl.pos, isExported)
+        run self.bindNode(sf, decl.c)
+        i = i + 1
+      }
+      return ()
+    }
+
+    if k == KindFunctionDeclaration {
+      let name = sf.nodeText(node.a)
+      drop run self.declareSymbol(name, SymbolFlagsFunction, id, node.pos, isExported)
+      let prev = run self.pushScope(id)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        let paramId = sf.arena.listAt(node.list, i)
+        let p = sf.arena.get(paramId)
+        let pname = sf.nodeText(p.a)
+        drop run self.declareSymbol(pname, SymbolFlagsFunctionScopedVariable, paramId, p.pos, false)
+        i = i + 1
+      }
+      run self.bindNode(sf, node.c)
+      self.popScope(prev)
+      return ()
+    }
+
+    if k == KindInterfaceDeclaration {
+      let name = sf.nodeText(node.a)
+      drop run self.declareSymbol(name, SymbolFlagsInterface, id, node.pos, isExported)
+      return ()
+    }
+
+    if k == KindTypeAliasDeclaration {
+      let name = sf.nodeText(node.a)
+      drop run self.declareSymbol(name, SymbolFlagsTypeAlias, id, node.pos, isExported)
+      return ()
+    }
+
+    if k == KindClassDeclaration {
+      let name = sf.nodeText(node.a)
+      drop run self.declareSymbol(name, SymbolFlagsClass, id, node.pos, isExported)
+      let prev = run self.pushScope(id)
+      run self.bindList(sf, node.list)
+      self.popScope(prev)
+      return ()
+    }
+
+    if k == KindEnumDeclaration {
+      let name = sf.nodeText(node.a)
+      drop run self.declareSymbol(name, SymbolFlagsRegularEnum, id, node.pos, isExported)
+      return ()
+    }
+
+    if k == KindFunctionExpression || k == KindArrowFunction {
+      let prev = run self.pushScope(id)
+      let mut i: u32 = 0
+      while i < node.list.count {
+        let paramId = sf.arena.listAt(node.list, i)
+        let p = sf.arena.get(paramId)
+        let pname = sf.nodeText(p.a)
+        drop run self.declareSymbol(pname, SymbolFlagsFunctionScopedVariable, paramId, p.pos, false)
+        i = i + 1
+      }
+      run self.bindNode(sf, node.c)
+      self.popScope(prev)
+      return ()
+    }
+
+    if k == KindIfStatement {
+      run self.bindNode(sf, node.a)
+      run self.bindNode(sf, node.b)
+      run self.bindNode(sf, node.c)
+      return ()
+    }
+
+    if k == KindWhileStatement || k == KindForStatement || k == KindTryStatement {
+      run self.bindNode(sf, node.a)
+      run self.bindNode(sf, node.b)
+      run self.bindNode(sf, node.c)
+      return ()
+    }
+
+    // Generic child walk for expressions/statements
+    run self.bindNode(sf, node.a)
+    run self.bindNode(sf, node.b)
+    run self.bindNode(sf, node.c)
+    run self.bindList(sf, node.list)
+  }
+
+  /// Binds a parsed `SourceFile` and returns its `BoundFile`.
+  pub effect fn bindSourceFile<'src>(sf: &SourceFile<'src>) -> BoundFile
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut binder = Binder.make()
+    run binder.bindNode(sf, sf.root)
+    return BoundFile {
+      symbols: move binder.symbols,
+      scopes: move binder.scopes,
+      diagnostics: move binder.diagnostics,
+    }
+  }
+}
+
+test effect fn bindScopesAndRedeclaration() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "interface User { id: number }\nexport function greet(u: User): number { const x = u.id; return x; }\nconst dup = 1;\nconst dup = 2;\n"
+  let sf = run Parser.parseSourceFile("bind.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let bound = run Binder.bindSourceFile(&sf)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+
+  run Testing.expect(bound.resolveInScope(0, "User").isSome(), "User bound in file scope")
+  run Testing.expect(bound.resolveInScope(0, "greet").isSome(), "greet bound in file scope")
+  run Testing.expect(bound.resolveInScope(0, "dup").isSome(), "dup bound in file scope")
+  run Testing.expect(List<Diagnostic>.length(&bound.diagnostics) == 1, "TS2451 duplicate const diagnostic")
+  let diag = &List<Diagnostic>.asSlice(&bound.diagnostics)[0]
+  run Testing.expect(diag.code == 2451, "error code is TS2451")
+}

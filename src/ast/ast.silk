@@ -8,6 +8,7 @@ import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.usize
+import silk.text.string { String }
 
 /// Sentinel representing a nil `*ast.Node` pointer from Go.
 pub const NO_NODE: u32 = u32.MAX
@@ -148,4 +149,18 @@ pub struct SourceFile<'src> {
   pub root: NodeId,
   pub arena: NodeArena,
   pub errorCount: u32,
+}
+
+impl<'src> SourceFile<'src> {
+  /// Returns the exact source slice for `id`.
+  pub fn nodeText(self: &Self, id: NodeId) -> string<'src> {
+    if id.isNone() {
+      return ""
+    }
+    let node = self.arena.get(id)
+    if node.textEnd >= node.textStart && node.textEnd <= String.byteLength(self.text) {
+      return String.slice(self.text, node.textStart, node.textEnd - node.textStart)
+    }
+    return ""
+  }
 }

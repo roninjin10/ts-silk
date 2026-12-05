@@ -1,0 +1,91 @@
+//! Port of `typescript-go/internal/ast/symbolflags.go` and `symbol.go` (Phase 1 verbatim Go-style port).
+
+import ast.ast { NodeId }
+import silk.core.ownership { Copy }
+import silk.num.u32
+import silk.text.string { String }
+
+pub type SymbolFlags = u32
+
+pub const SymbolFlagsNone: SymbolFlags = 0
+pub const SymbolFlagsFunctionScopedVariable: SymbolFlags = 0x0000_0001
+pub const SymbolFlagsBlockScopedVariable: SymbolFlags = 0x0000_0002
+pub const SymbolFlagsProperty: SymbolFlags = 0x0000_0004
+pub const SymbolFlagsEnumMember: SymbolFlags = 0x0000_0008
+pub const SymbolFlagsFunction: SymbolFlags = 0x0000_0010
+pub const SymbolFlagsClass: SymbolFlags = 0x0000_0020
+pub const SymbolFlagsInterface: SymbolFlags = 0x0000_0040
+pub const SymbolFlagsConstEnum: SymbolFlags = 0x0000_0080
+pub const SymbolFlagsRegularEnum: SymbolFlags = 0x0000_0100
+pub const SymbolFlagsValueModule: SymbolFlags = 0x0000_0200
+pub const SymbolFlagsNamespaceModule: SymbolFlags = 0x0000_0400
+pub const SymbolFlagsTypeLiteral: SymbolFlags = 0x0000_0800
+pub const SymbolFlagsObjectLiteral: SymbolFlags = 0x0000_1000
+pub const SymbolFlagsMethod: SymbolFlags = 0x0000_2000
+pub const SymbolFlagsConstructor: SymbolFlags = 0x0000_4000
+pub const SymbolFlagsGetAccessor: SymbolFlags = 0x0000_8000
+pub const SymbolFlagsSetAccessor: SymbolFlags = 0x0001_0000
+pub const SymbolFlagsSignature: SymbolFlags = 0x0002_0000
+pub const SymbolFlagsTypeParameter: SymbolFlags = 0x0004_0000
+pub const SymbolFlagsTypeAlias: SymbolFlags = 0x0008_0000
+pub const SymbolFlagsExportValue: SymbolFlags = 0x0010_0000
+pub const SymbolFlagsAlias: SymbolFlags = 0x0020_0000
+pub const SymbolFlagsPrototype: SymbolFlags = 0x0040_0000
+pub const SymbolFlagsExportStar: SymbolFlags = 0x0080_0000
+pub const SymbolFlagsOptional: SymbolFlags = 0x0100_0000
+pub const SymbolFlagsService: SymbolFlags = 0x1000_0000
+pub const SymbolFlagsErrorDecl: SymbolFlags = 0x2000_0000
+
+pub const SymbolFlagsVariable: SymbolFlags =
+  SymbolFlagsFunctionScopedVariable | SymbolFlagsBlockScopedVariable
+pub const SymbolFlagsValue: SymbolFlags =
+  SymbolFlagsVariable
+    | SymbolFlagsProperty
+    | SymbolFlagsEnumMember
+    | SymbolFlagsObjectLiteral
+    | SymbolFlagsFunction
+    | SymbolFlagsClass
+    | SymbolFlagsRegularEnum
+    | SymbolFlagsValueModule
+    | SymbolFlagsMethod
+    | SymbolFlagsGetAccessor
+    | SymbolFlagsSetAccessor
+    | SymbolFlagsService
+    | SymbolFlagsErrorDecl
+pub const SymbolFlagsType: SymbolFlags =
+  SymbolFlagsClass
+    | SymbolFlagsInterface
+    | SymbolFlagsRegularEnum
+    | SymbolFlagsConstEnum
+    | SymbolFlagsTypeLiteral
+    | SymbolFlagsTypeParameter
+    | SymbolFlagsTypeAlias
+    | SymbolFlagsService
+    | SymbolFlagsErrorDecl
+
+pub const NO_SYMBOL: u32 = u32.MAX
+
+pub struct SymbolId {
+  pub index: u32,
+}
+
+impl Copy for SymbolId {}
+
+impl SymbolId {
+  pub fn none() -> SymbolId {
+    return SymbolId { index: NO_SYMBOL }
+  }
+
+  pub fn isSome(self: Self) -> bool {
+    return self.index != NO_SYMBOL
+  }
+}
+
+pub struct Symbol {
+  pub id: SymbolId,
+  pub flags: SymbolFlags,
+  pub name: String,
+  pub valueDeclaration: NodeId,
+  pub scopeId: u32,
+  pub isExported: bool,
+}

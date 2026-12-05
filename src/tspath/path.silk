@@ -1,0 +1,63 @@
+//! Port of `typescript-go/internal/tspath/path.go` (Phase 1 verbatim Go-style port).
+
+import silk.num.u8
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+/// Returns true if `path` ends with `extension`.
+pub fn fileExtensionIs(path: string, extension: string) -> bool {
+  let plen = String.byteLength(path)
+  let elen = String.byteLength(extension)
+  if plen <= elen {
+    return false
+  }
+  return String.endsWith(path, extension)
+}
+
+/// Returns the base filename after the last `/` or `\`.
+pub fn getBaseFileName<'p>(path: string<'p>) -> string<'p> {
+  let bytes = String.utf8Bytes(path)
+  let mut end = bytes.length
+  while end > 0 && (u8.toU32(bytes[end - 1]) == 0x2F || u8.toU32(bytes[end - 1]) == 0x5C) {
+    end = end - 1
+  }
+  let mut i = end
+  while i > 0 {
+    let ch = u8.toU32(bytes[i - 1])
+    if ch == 0x2F || ch == 0x5C {
+      return String.slice(path, i, end - i)
+    }
+    i = i - 1
+  }
+  return String.slice(path, 0, end)
+}
+
+/// Returns the directory portion of `path` before the last `/` or `\`.
+pub fn getDirectoryPath<'p>(path: string<'p>) -> string<'p> {
+  let bytes = String.utf8Bytes(path)
+  let mut end = bytes.length
+  while end > 0 && (u8.toU32(bytes[end - 1]) == 0x2F || u8.toU32(bytes[end - 1]) == 0x5C) {
+    end = end - 1
+  }
+  let mut i = end
+  while i > 0 {
+    let ch = u8.toU32(bytes[i - 1])
+    if ch == 0x2F || ch == 0x5C {
+      if i == 1 {
+        return String.slice(path, 0, 1)
+      }
+      return String.slice(path, 0, i - 1)
+    }
+    i = i - 1
+  }
+  return ""
+}
+
+test effect fn tspathHelpers() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(fileExtensionIs("src/app.ts", ".ts"), ".ts extension")
+  run Testing.expect(fileExtensionIs("src/app.vibe", ".vibe"), ".vibe extension")
+  run Testing.expect(!fileExtensionIs(".ts", ".ts"), "bare extension is not file")
+  run Testing.expect(getBaseFileName("/a/b/c.ts") == "c.ts", "base file name")
+  run Testing.expect(getDirectoryPath("/a/b/c.ts") == "/a/b", "directory path")
+}

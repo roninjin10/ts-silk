@@ -1,0 +1,432 @@
+//! Port of `typescript-go/internal/printer/printer.go` (Phase 1 verbatim Go-style TS-to-JS type-erasing emitter).
+
+import ast.ast { NodeId, SourceFile }
+import ast.kind {
+  Kind,
+  KindArrayLiteralExpression,
+  KindArrowFunction,
+  KindAwaitExpression,
+  KindBigIntLiteral,
+  KindBinaryExpression,
+  KindBlock,
+  KindCallExpression,
+  KindConditionalExpression,
+  KindElementAccessExpression,
+  KindEmptyStatement,
+  KindExpressionStatement,
+  KindFalseKeyword,
+  KindFunctionDeclaration,
+  KindFunctionExpression,
+  KindIdentifier,
+  KindIfStatement,
+  KindImportDeclaration,
+  KindInterfaceDeclaration,
+  KindNewExpression,
+  KindNoSubstitutionTemplateLiteral,
+  KindNullKeyword,
+  KindNumericLiteral,
+  KindObjectLiteralExpression,
+  KindParenthesizedExpression,
+  KindPrefixUnaryExpression,
+  KindPropertyAccessExpression,
+  KindPropertyAssignment,
+  KindReturnStatement,
+  KindShorthandPropertyAssignment,
+  KindSourceFile,
+  KindStringLiteral,
+  KindThisKeyword,
+  KindThrowStatement,
+  KindTrueKeyword,
+  KindTypeAliasDeclaration,
+  KindVariableStatement,
+  KindWhileStatement,
+  KindYieldExpression,
+  KindPlusToken,
+  KindMinusToken,
+  KindAsteriskToken,
+  KindAsteriskAsteriskToken,
+  KindSlashToken,
+  KindPercentToken,
+  KindEqualsToken,
+  KindEqualsEqualsToken,
+  KindEqualsEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindLessThanToken,
+  KindGreaterThanToken,
+  KindLessThanEqualsToken,
+  KindGreaterThanEqualsToken,
+  KindAmpersandAmpersandToken,
+  KindBarBarToken,
+  KindQuestionQuestionToken,
+  KindQuestionDotToken,
+  KindExclamationToken,
+}
+import ast.modifierflags { ModifierFlagsAsync, ModifierFlagsDefault, ModifierFlagsExport }
+import ast.nodeflags { NodeFlagsConst, NodeFlagsLet }
+import parser.parser { Parser }
+import silk.core.effect { Effect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+
+fn opText(kind: Kind) -> string<'static> {
+  if kind == KindPlusToken { return "+" }
+  if kind == KindMinusToken { return "-" }
+  if kind == KindAsteriskToken { return "*" }
+  if kind == KindAsteriskAsteriskToken { return "**" }
+  if kind == KindSlashToken { return "/" }
+  if kind == KindPercentToken { return "%" }
+  if kind == KindEqualsToken { return "=" }
+  if kind == KindEqualsEqualsToken { return "==" }
+  if kind == KindEqualsEqualsEqualsToken { return "===" }
+  if kind == KindExclamationEqualsToken { return "!=" }
+  if kind == KindExclamationEqualsEqualsToken { return "!==" }
+  if kind == KindLessThanToken { return "<" }
+  if kind == KindGreaterThanToken { return ">" }
+  if kind == KindLessThanEqualsToken { return "<=" }
+  if kind == KindGreaterThanEqualsToken { return ">=" }
+  if kind == KindAmpersandAmpersandToken { return "&&" }
+  if kind == KindBarBarToken { return "||" }
+  if kind == KindQuestionQuestionToken { return "??" }
+  if kind == KindExclamationToken { return "!" }
+  return "?"
+}
+
+/// Phase 1 Go-style Emitter producing type-erased JavaScript from a TypeScript AST.
+pub struct Emitter {
+  pub out: String,
+}
+
+impl Emitter {
+  pub fn make() -> Emitter {
+    return Emitter { out: String.make() }
+  }
+
+  effect fn write(self: &mut Self, text: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run String.append(&mut self.out, text)
+  }
+
+  effect fn emitExpr<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindIdentifier || k == KindNumericLiteral || k == KindBigIntLiteral
+      || k == KindStringLiteral || k == KindNoSubstitutionTemplateLiteral {
+      run self.write(sf.nodeText(id))
+      return ()
+    }
+    if k == KindTrueKeyword {
+      run self.write("true")
+      return ()
+    }
+    if k == KindFalseKeyword {
+      run self.write("false")
+      return ()
+    }
+    if k == KindNullKeyword {
+      run self.write("null")
+      return ()
+    }
+    if k == KindThisKeyword {
+      run self.write("this")
+      return ()
+    }
+    if k == KindParenthesizedExpression {
+      run self.write("(")
+      run self.emitExpr(sf, node.a)
+      run self.write(")")
+      return ()
+    }
+    if k == KindPrefixUnaryExpression {
+      run self.write(opText(node.operatorKind))
+      run self.emitExpr(sf, node.a)
+      return ()
+    }
+    if k == KindBinaryExpression {
+      run self.emitExpr(sf, node.a)
+      run self.write(" ")
+      run self.write(opText(node.operatorKind))
+      run self.write(" ")
+      run self.emitExpr(sf, node.b)
+      return ()
+    }
+    if k == KindConditionalExpression {
+      run self.emitExpr(sf, node.a)
+      run self.write(" ? ")
+      run self.emitExpr(sf, node.b)
+      run self.write(" : ")
+      run self.emitExpr(sf, node.c)
+      return ()
+    }
+    if k == KindPropertyAccessExpression {
+      run self.emitExpr(sf, node.a)
+      if node.operatorKind == KindQuestionDotToken {
+        run self.write("?.")
+      } else {
+        run self.write(".")
+      }
+      run self.write(sf.nodeText(node.b))
+      return ()
+    }
+    if k == KindElementAccessExpression {
+      run self.emitExpr(sf, node.a)
+      run self.write("[")
+      run self.emitExpr(sf, node.b)
+      run self.write("]")
+      return ()
+    }
+    if k == KindCallExpression {
+      run self.emitExpr(sf, node.a)
+      run self.write("(")
+      let mut i: u32 = 0
+      while i < node.list.count {
+        if i > 0 { run self.write(", ") }
+        run self.emitExpr(sf, sf.arena.listAt(node.list, i))
+        i = i + 1
+      }
+      run self.write(")")
+      return ()
+    }
+    if k == KindNewExpression {
+      run self.write("new ")
+      run self.emitExpr(sf, node.a)
+      return ()
+    }
+    if k == KindYieldExpression {
+      if node.operatorKind == KindAsteriskToken {
+        run self.write("yield* ")
+      } else {
+        run self.write("yield ")
+      }
+      run self.emitExpr(sf, node.a)
+      return ()
+    }
+    if k == KindAwaitExpression {
+      run self.write("await ")
+      run self.emitExpr(sf, node.a)
+      return ()
+    }
+    if k == KindArrayLiteralExpression {
+      run self.write("[")
+      let mut i: u32 = 0
+      while i < node.list.count {
+        if i > 0 { run self.write(", ") }
+        run self.emitExpr(sf, sf.arena.listAt(node.list, i))
+        i = i + 1
+      }
+      run self.write("]")
+      return ()
+    }
+    if k == KindObjectLiteralExpression {
+      run self.write("{ ")
+      let mut i: u32 = 0
+      while i < node.list.count {
+        if i > 0 { run self.write(", ") }
+        let prop = sf.arena.get(sf.arena.listAt(node.list, i))
+        if prop.kind == KindPropertyAssignment {
+          run self.write(sf.nodeText(prop.a))
+          run self.write(": ")
+          run self.emitExpr(sf, prop.b)
+        } else if prop.kind == KindShorthandPropertyAssignment {
+          run self.write(sf.nodeText(prop.a))
+        }
+        i = i + 1
+      }
+      run self.write(" }")
+      return ()
+    }
+    if k == KindFunctionExpression {
+      if node.operatorKind == KindAsteriskToken {
+        run self.write("function* ")
+      } else {
+        run self.write("function ")
+      }
+      if node.a.isSome() {
+        run self.write(sf.nodeText(node.a))
+      }
+      run self.write("(")
+      let mut i: u32 = 0
+      while i < node.list.count {
+        if i > 0 { run self.write(", ") }
+        let p = sf.arena.get(sf.arena.listAt(node.list, i))
+        run self.write(sf.nodeText(p.a))
+        i = i + 1
+      }
+      run self.write(") ")
+      run self.emitStmt(sf, node.c)
+      return ()
+    }
+    if k == KindArrowFunction {
+      run self.write("(")
+      if node.a.isSome() {
+        run self.emitExpr(sf, node.a)
+      }
+      run self.write(") => ")
+      let bodyNode = sf.arena.get(node.c)
+      if bodyNode.kind == KindBlock {
+        run self.emitStmt(sf, node.c)
+      } else {
+        run self.emitExpr(sf, node.c)
+      }
+      return ()
+    }
+  }
+
+  effect fn emitStmt<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    // Erase TypeScript-only declarations
+    if k == KindInterfaceDeclaration || k == KindTypeAliasDeclaration {
+      return ()
+    }
+    if k == KindEmptyStatement {
+      run self.write(";\n")
+      return ()
+    }
+    if k == KindImportDeclaration {
+      run self.write("import ")
+      run self.emitExpr(sf, node.a)
+      run self.write(";\n")
+      return ()
+    }
+    if k == KindBlock {
+      run self.write("{\n")
+      let mut i: u32 = 0
+      while i < node.list.count {
+        run self.emitStmt(sf, sf.arena.listAt(node.list, i))
+        i = i + 1
+      }
+      run self.write("}\n")
+      return ()
+    }
+    if k == KindVariableStatement {
+      if (node.modifiers & ModifierFlagsExport) != 0 {
+        run self.write("export ")
+      }
+      let listNode = sf.arena.get(node.a)
+      if (listNode.flags & NodeFlagsConst) != 0 {
+        run self.write("const ")
+      } else if (listNode.flags & NodeFlagsLet) != 0 {
+        run self.write("let ")
+      } else {
+        run self.write("var ")
+      }
+      let mut i: u32 = 0
+      while i < listNode.list.count {
+        if i > 0 { run self.write(", ") }
+        let decl = sf.arena.get(sf.arena.listAt(listNode.list, i))
+        run self.write(sf.nodeText(decl.a))
+        if decl.c.isSome() {
+          run self.write(" = ")
+          run self.emitExpr(sf, decl.c)
+        }
+        i = i + 1
+      }
+      run self.write(";\n")
+      return ()
+    }
+    if k == KindFunctionDeclaration {
+      if (node.modifiers & ModifierFlagsExport) != 0 { run self.write("export ") }
+      if (node.modifiers & ModifierFlagsDefault) != 0 { run self.write("default ") }
+      if (node.modifiers & ModifierFlagsAsync) != 0 { run self.write("async ") }
+      if node.operatorKind == KindAsteriskToken {
+        run self.write("function* ")
+      } else {
+        run self.write("function ")
+      }
+      run self.write(sf.nodeText(node.a))
+      run self.write("(")
+      let mut i: u32 = 0
+      while i < node.list.count {
+        if i > 0 { run self.write(", ") }
+        let p = sf.arena.get(sf.arena.listAt(node.list, i))
+        run self.write(sf.nodeText(p.a))
+        i = i + 1
+      }
+      run self.write(") ")
+      run self.emitStmt(sf, node.c)
+      return ()
+    }
+    if k == KindReturnStatement {
+      run self.write("return")
+      if node.a.isSome() {
+        run self.write(" ")
+        run self.emitExpr(sf, node.a)
+      }
+      run self.write(";\n")
+      return ()
+    }
+    if k == KindThrowStatement {
+      run self.write("throw ")
+      run self.emitExpr(sf, node.a)
+      run self.write(";\n")
+      return ()
+    }
+    if k == KindIfStatement {
+      run self.write("if (")
+      run self.emitExpr(sf, node.a)
+      run self.write(") ")
+      run self.emitStmt(sf, node.b)
+      if node.c.isSome() {
+        run self.write("else ")
+        run self.emitStmt(sf, node.c)
+      }
+      return ()
+    }
+    if k == KindWhileStatement {
+      run self.write("while (")
+      run self.emitExpr(sf, node.a)
+      run self.write(") ")
+      run self.emitStmt(sf, node.b)
+      return ()
+    }
+    if k == KindExpressionStatement {
+      run self.emitExpr(sf, node.a)
+      run self.write(";\n")
+      return ()
+    }
+  }
+
+  pub effect fn emitSourceFile<'src>(sf: &SourceFile<'src>) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut emitter = Emitter.make()
+    let root = sf.arena.get(sf.root)
+    if root.kind == KindSourceFile {
+      let mut i: u32 = 0
+      while i < root.list.count {
+        run emitter.emitStmt(sf, sf.arena.listAt(root.list, i))
+        i = i + 1
+      }
+    }
+    return move emitter.out
+  }
+}
+
+test effect fn emitErasesTypeScriptTypes() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "interface User { id: number }\ntype Id = number;\nexport function double(x: number): number { return x + x; }\n"
+  let sf = run Parser.parseSourceFile("emit.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let js = run Emitter.emitSourceFile(&sf)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let view = String.view(&js)
+  run Testing.expect(!String.contains(view, "interface"), "interface erased")
+  run Testing.expect(!String.contains(view, "type Id"), "type alias erased")
+  run Testing.expect(!String.contains(view, ": number"), "type annotations erased")
+  run Testing.expect(String.contains(view, "export function double(x)"), "function preserved")
+  run Testing.expect(String.contains(view, "return x + x;"), "body preserved")
+}
