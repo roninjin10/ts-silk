@@ -745,6 +745,10 @@ pub struct ProgramFacts {
   pub eliminatedOps: u32,
   pub linkIterations: u32,
   pub hasUntaggedFail: bool,
+  /// Number of source functions. `functions[userFunctionCount]` is the closure pseudo-function: the
+  /// union of every lifted lambda and every function used as a value. The module has no imports, so
+  /// each `call_indirect` target is one of them, and an indirect call is an edge to this node.
+  pub userFunctionCount: u32,
 }
 
 impl ProgramFacts {
@@ -765,6 +769,7 @@ impl ProgramFacts {
       eliminatedOps: 0,
       linkIterations: 0,
       hasUntaggedFail: false,
+      userFunctionCount: 0,
     }
   }
 
@@ -1473,6 +1478,24 @@ impl ProgramFacts {
       exportNext = nextExport
       i = i + 1
     }
+    self.userFunctionCount = usize.toU32(List<FnSummary>.length(&self.functions))
+    let closureName = run String.copy("$closure")
+    run List<FnSummary>.append(&mut self.functions, FnSummary {
+      name: move closureName,
+      nodeId: NodeId.none(),
+      paramCount: 0,
+      exported: false,
+      isEffectGen: false,
+      canFail: false,
+      usesEnv: false,
+      usesScope: false,
+      tier: TierPure,
+      wasmFuncIdx: 0,
+      errSet: 0,
+      envSet: 0,
+      retTy: TY_I64,
+      retShape: -1,
+    })
     self.resolveInterfaceFieldShapes(sf)
 
     // Pass B: closed-world registries that need the whole program (tags, layouts, services).
@@ -1487,7 +1510,7 @@ impl ProgramFacts {
     }
 
     // Return types need every interface layout.
-    let fnCount = List<FnSummary>.length(&self.functions)
+    let fnCount = u32.toUsize(self.userFunctionCount)
     let mut f: usize = 0
     while f < fnCount {
       let fnNode = sf.arena.get(List<FnSummary>.asSlice(&self.functions)[f].nodeId)
@@ -1516,6 +1539,44 @@ impl ProgramFacts {
       let body = sf.arena.get(fnNodeId).c
       run self.summarize(sf, body, usize.toU32(f), fnNodeId, MASK_ALL, MASK_ALL, false)
       f = f + 1
+    }
+    // Module-level lambdas (service methods) run only through closure calls.
+    i = 0
+    while i < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, i)
+      if sf.arena.get(stmtId).kind == KindVariableStatement {
+        let closureIdx = self.userFunctionCount
+        run self.summarize(sf, stmtId, closureIdx, stmtId, MASK_ALL, MASK_ALL, false)
+      }
+      i = i + 1
+    }
+  }
+
+  /// Index of the closure pseudo-function in `functions`.
+  pub fn closureNode(self: &Self) -> usize {
+    return u32.toUsize(self.userFunctionCount)
+  }
+
+  /// Summarizes argument `argId` of an intrinsic that inlines a lambda in that position
+  /// (`Effect.gen`, `Effect.sync`, catch handlers, `Effect.map` / `tap` mappers). An inlined lambda
+  /// body runs in the enclosing function; any other argument is summarized as an ordinary value.
+  effect fn summarizeInlined(
+    self: &mut Self,
+    sf: &SourceFile<'_>,
+    argId: NodeId,
+    fnIdx: u32,
+    fnRoot: NodeId,
+    errPass: u64,
+    envPass: u64,
+    inScoped: bool,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let inner = unwrapParens(sf, argId)
+    if isLambda(sf, inner) {
+      run self.summarize(sf, sf.arena.get(inner).c, fnIdx, fnRoot, errPass, envPass, inScoped)
+    } else {
+      run self.summarize(sf, argId, fnIdx, fnRoot, errPass, envPass, inScoped)
     }
   }
 
@@ -1893,6 +1954,14 @@ impl ProgramFacts {
       fns[u32.toUsize(fnIdx)].isEffectGen = true
     }
 
+    if k == KindArrowFunction || k == KindFunctionExpression {
+      // A lambda in value position is lifted to a closure. Its body runs when the closure is
+      // called, from an unknown context: attribute it to the closure node with nothing discharged.
+      let closureIdx = self.userFunctionCount
+      run self.summarize(sf, node.c, closureIdx, fnRoot, MASK_ALL, MASK_ALL, false)
+      return ()
+    }
+
     if k == KindIdentifier {
       let name = sf.nodeText(id)
       if (run countDecls(sf, fnRoot, name)) == 0 {
@@ -1910,6 +1979,14 @@ impl ProgramFacts {
             errPass: errPass,
             envPass: envPass,
             inScoped: inScoped,
+          })
+          // As a closure value it can also be called from anywhere.
+          run List<CallEdge>.append(&mut self.edges, CallEdge {
+            caller: self.userFunctionCount,
+            callee: i32.toU32(referenced),
+            errPass: MASK_ALL,
+            envPass: MASK_ALL,
+            inScoped: false,
           })
         }
       }
@@ -1931,7 +2008,16 @@ impl ProgramFacts {
         }
         if intrinsic == I_CATCH_ALL {
           run self.summarize(sf, arg0, fnIdx, fnRoot, 0, envPass, inScoped)
-          run self.summarize(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped)
+          run self.summarizeInlined(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped)
+          return ()
+        }
+        if intrinsic == I_GEN || intrinsic == I_SYNC {
+          run self.summarizeInlined(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          return ()
+        }
+        if intrinsic == I_MAP || intrinsic == I_TAP {
+          run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          run self.summarizeInlined(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped)
           return ()
         }
         if intrinsic == I_CATCH_TAG {
@@ -1943,7 +2029,7 @@ impl ProgramFacts {
             }
           }
           run self.summarize(sf, arg0, fnIdx, fnRoot, inner, envPass, inScoped)
-          run self.summarize(sf, arg2, fnIdx, fnRoot, errPass, envPass, inScoped)
+          run self.summarizeInlined(sf, arg2, fnIdx, fnRoot, errPass, envPass, inScoped)
           return ()
         }
         if intrinsic == I_PROVIDE_SERVICE {
@@ -1965,9 +2051,10 @@ impl ProgramFacts {
             let fns2 = List<FnSummary>.asMutSlice(&mut self.functions)
             fns2[u32.toUsize(fnIdx)].usesScope = true
           }
+          // The finalizer is a closure value: a lambda goes to the closure node, a function name
+          // becomes an edge. `$scope_close` discards a finalizer's own failure.
           if intrinsic == I_ACQUIRE_RELEASE {
             run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
-            // A failing finalizer never surfaces: `$scope_close` swallows it.
             run self.summarize(sf, arg1, fnIdx, fnRoot, 0, envPass, inScoped)
           } else {
             run self.summarize(sf, arg0, fnIdx, fnRoot, 0, envPass, inScoped)
@@ -2011,13 +2098,15 @@ impl ProgramFacts {
           inScoped: inScoped,
         })
       } else if !builtin {
-        // Closure call: the target is unknown, so assume it can raise and read anything.
-        self.addLocalErr(fnIdx, errPass)
-        self.addLocalEnv(fnIdx, envPass)
-        if !inScoped {
-          let fns3 = List<FnSummary>.asMutSlice(&mut self.functions)
-          fns3[u32.toUsize(fnIdx)].usesScope = true
-        }
+        // Closure call: the target is some lifted lambda or function value, so it is an edge to
+        // the closure node.
+        run List<CallEdge>.append(&mut self.edges, CallEdge {
+          caller: fnIdx,
+          callee: self.userFunctionCount,
+          errPass: errPass,
+          envPass: envPass,
+          inScoped: inScoped,
+        })
         run self.summarize(sf, node.a, fnIdx, fnRoot, errPass, envPass, inScoped)
       }
       let mut a: u32 = 0

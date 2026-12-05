@@ -41,6 +41,11 @@ service, and `scoped` clears scope use. Link uses the result three ways:
   the callee never reads, and a `scoped` around code that registers no finalizer.
 - An exported function that can leave finalizers pending is exported through a root-scope wrapper.
 
+Closure calls are closed-world too. The module has no imports, so every `call_indirect` target is a
+lifted lambda or a function used as a value. Link keeps one closure node holding the union of their
+facts, and each closure call is an edge to it. A closure call needs no `$err_tag` test when no
+closure in the program can fail.
+
 ## Runtime ABI v2
 
 Values are `i64` (integers, booleans, pointers) or `f64`. A value is `f64` when it is annotated

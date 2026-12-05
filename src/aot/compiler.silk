@@ -745,6 +745,16 @@ impl AotCompiler {
     return GLOBAL_ENV_BASE + usize.toU32(List<ServiceSlot>.length(&self.facts.services)) + slot
   }
 
+  /// Whether any closure in the program can leave a finalizer pending.
+  fn closureUsesScope(self: &Self) -> bool {
+    return List<FnSummary>.asSlice(&self.facts.functions)[self.facts.closureNode()].usesScope
+  }
+
+  /// Whether any closure in the program can end in a typed failure.
+  fn closureCanFail(self: &Self) -> bool {
+    return List<FnSummary>.asSlice(&self.facts.functions)[self.facts.closureNode()].canFail
+  }
+
   // ---- Static typing helpers (no code is emitted) ----
 
   /// Struct layout of `id` without lowering it, or `-1`.
@@ -953,10 +963,15 @@ impl AotCompiler {
               return true
             }
           } else if name != "Number" && name != "BigInt" && self.facts.findTag(name) == 0 {
-            return true
+            // Closure call: some closure in the program registers a finalizer.
+            if self.closureUsesScope() {
+              return true
+            }
           }
         } else if !(callee.kind == KindPropertyAccessExpression && sf.nodeText(callee.a) == "Math") {
-          return true
+          if self.closureUsesScope() {
+            return true
+          }
         }
       }
     }
@@ -1544,8 +1559,13 @@ impl AotCompiler {
       a = a + 1
     }
     run self.emitClosureInvoke(&mut ctx, closure, node.list.count)
-    if !tail {
-      run ctx.failCheck()
+    if self.closureCanFail() {
+      if !tail {
+        run ctx.failCheck()
+      }
+    } else {
+      // Closed world: no lifted lambda or function value in this module can fail.
+      self.elidedChecks = self.elidedChecks + 1
     }
     return Val { ty: TY_I64, shape: -1 }
   }
@@ -2833,10 +2853,12 @@ impl AotCompiler {
     let mut gi: usize = 0
     while gi < globalCount {
       let init = List<ModuleGlobal>.asSlice(&c.facts.globals)[gi].init
+      // A folded `const` is an immutable global; every read of it is already an immediate.
+      let mutable = !List<ModuleGlobal>.asSlice(&c.facts.globals)[gi].isConst
       if List<ModuleGlobal>.asSlice(&c.facts.globals)[gi].ty == TY_F64 {
-        drop run c.module.addGlobalF64(true, f64.toBits(init.f))
+        drop run c.module.addGlobalF64(mutable, f64.toBits(init.f))
       } else {
-        drop run c.module.addGlobal(WASM_I64, true, init.i)
+        drop run c.module.addGlobal(WASM_I64, mutable, init.i)
       }
       gi = gi + 1
     }
@@ -2847,7 +2869,7 @@ impl AotCompiler {
     drop run c.module.reserveFunc("$scope_push", &pushParams, WASM_VOID, false)
     drop run c.module.reserveFunc("$scope_close", &allocParams, WASM_VOID, false)
 
-    let fnCount = List<FnSummary>.length(&c.facts.functions)
+    let fnCount = u32.toUsize(c.facts.userFunctionCount)
     let mut pureCount: u32 = 0
     let mut syncFailCount: u32 = 0
     let mut fi: usize = 0
@@ -3141,4 +3163,27 @@ test effect fn closureCapturingReassignedVariableIsDiagnosed() -> ()
   let bad = "export function f(x: number): number {\n  let k = x + 1;\n  const add = (v) => v + k;\n  k = k + 1;\n  return add(x);\n}\n"
   let outBad = run compileSource(bad) |> Effect.provideMut<Allocator>(&mut allocator)
   run Testing.expect(List<String>.length(&outBad.diagnostics) == 1, "by-value capture of a reassigned variable is reported")
+}
+
+test effect fn linkClosureNodeIsClosedWorld() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  // The only closure that can fail is Users.find (NotFound). Unauthorized is raised by a plain function.
+  let src = "const UsersLive = Layer.succeed(Users, { find: (id) => id === 9 ? Effect.fail(new NotFound(id)) : id });\nfunction auth(t: number): number { if (t < 0) { return Effect.fail(new Unauthorized(t)); } return t; }\nfunction viaService(x: number): number {\n  return Effect.gen(function* () { const u = yield* Users; return yield* u.find(x); });\n}\nfunction handled(x: number): number { return Effect.catchTag(viaService(x), \"NotFound\", () => 0); }\n"
+  let sf = run Parser.parseSourceFile("closure.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut facts = ProgramFacts.make()
+  run facts.scan(&sf) |> Effect.provideMut<Allocator>(&mut allocator)
+  facts.link()
+  let fns = List<FnSummary>.asSlice(&facts.functions)
+  run Testing.expect(facts.userFunctionCount == 3, "three source functions")
+  run Testing.expect(fns[facts.closureNode()].errSet == 1, "closure node raises exactly NotFound")
+  run Testing.expect(!fns[facts.closureNode()].usesScope, "no closure registers a finalizer")
+  run Testing.expect(fns[1].errSet == 1, "a closure call inherits the closure node's tags, not every tag")
+  run Testing.expect(fns[2].errSet == 0, "catchTag(NotFound) discharges the service call")
+
+  let pureSrc = "export function f(x: number): number {\n  const k = x + 1;\n  const add = (v) => v + k;\n  return add(x) + add(1);\n}\n"
+  let out = run compileSource(pureSrc) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(out.pureCount == 1, "a function that only calls non-failing closures is Pure")
+  run Testing.expect(out.elidedErrorChecks == 2, "both closure calls skip the $err_tag test")
 }
