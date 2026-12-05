@@ -11,18 +11,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - name: Install Silk
+      - name: Install Silk, Z3, and wabt
         run: |
+          sudo apt-get update && sudo apt-get install -y z3 wabt
           curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh
           echo "$HOME/.silk/bin" >> "$GITHUB_PATH"
-      - name: Check & Test (Silk)
+      - name: Check & Unit Test (Silk)
         run: |
           silk check
           silk test
-      - name: Build Release & Verify Wasm Examples
+      - name: Formal Verification (Z3 SMT-LIB2 + Mutation Gate)
+        run: bun proofs/verify.mjs
+      - name: Build Release & Run Wasm Examples (575 assertions)
         run: |
           silk build --release
           bun examples/run-examples.mjs
+      - name: E2E Suite (Bun + Node)
+        run: |
+          bun tests/e2e/e2e.test.mjs
+          node tests/e2e/e2e.test.mjs
+      - name: Differential & Crash Fuzzing
+        run: |
+          bun tests/fuzz/fuzz-aot-wasm.mjs --cases=50
+          bun tests/fuzz/fuzz-parser-scanner.mjs
       - name: Verify NPM Binary Packaging
         run: |
           bun scripts/pack-npm.mjs

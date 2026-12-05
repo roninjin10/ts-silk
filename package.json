@@ -14,7 +14,11 @@
   ],
   "scripts": {
     "build": "silk build --release",
-    "test": "silk test && bun examples/run-examples.mjs",
+    "test": "silk test && bun proofs/verify.mjs && bun tests/e2e/e2e.test.mjs && bun examples/run-examples.mjs",
+    "test:e2e": "bun tests/e2e/e2e.test.mjs",
+    "test:fuzz": "bun tests/fuzz/fuzz-aot-wasm.mjs && bun tests/fuzz/fuzz-parser-scanner.mjs",
+    "test:proofs": "bun proofs/verify.mjs",
+    "test:diff": "bun scripts/diff-oracle.mjs",
     "examples": "bun examples/run-examples.mjs",
     "pack:npm": "bun scripts/pack-npm.mjs",
     "sync:ts": "bun scripts/sync-typescript.mjs"

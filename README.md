@@ -57,18 +57,22 @@ All checksums verified bit-for-bit against JavaScript reference implementations:
    - Lowers `Effect.scoped` + `Effect.acquireRelease` to a linear-memory LIFO finalizer stack running on both success and failure.
    - Direct WebAssembly 1.0 binary encoder (`src/aot/wasm_encoder.silk`) supporting linear memory, Data section, `f64`, and `Table`/`call_indirect`.
 
-## Development, CI & Upstream TypeScript Sync
+## Verification, Fuzzing & Formal Proofs
 
 ```sh
 silk check                        # Type-check & borrow-check all 31 Silk modules (0.38s)
 silk test                         # Run all 107 Silk unit tests (183 ms)
-silk build --release              # Build native release binary
+bun proofs/verify.mjs             # Z3 formal proofs: 32 obligations unsat, 36/36 seeded bugs refuted
+bun tests/e2e/e2e.test.mjs        # 53 E2E tests (CLI, emit, NPM, Bun+Node Wasm)
+bun tests/fuzz/fuzz-aot-wasm.mjs  # Differential AOT-to-Wasm fuzzer (150 cases, 25,140 assertions, 0 divergences)
+bun tests/fuzz/fuzz-parser-scanner.mjs # Adversarial parser/scanner crash fuzzer (200 inputs, 0 crashes)
 bun examples/run-examples.mjs     # Run all 575 Wasm assertions + benchmarks
-bun scripts/diff-oracle.mjs       # Differential check against upstream tsgo
+bun scripts/diff-oracle.mjs       # Differential check against upstream tsgo (26/26 agreed)
 bun scripts/pack-npm.mjs          # Stage platform NPM binary package
 bun scripts/sync-typescript.mjs   # Check upstream typescript-go commits since UPSTREAM_TSGO_COMMIT
 ```
 
+- **Formal Verification Strategy:** See [docs/formal-verification.md](docs/formal-verification.md) (Silk's native ownership/effect proofs + Z3 SMT-LIB2 ABI/optimizer proofs + seeded mutation gate + translation validation roadmap).
 - **Smithers CI:** `WORKSPACE.ts`, `PACKAGE.ts`, and `.github/workflows/`.
 - **TypeScript Rebase Workflow:** `UPSTREAM_TSGO_COMMIT` pins the synced `microsoft/typescript-go` commit. `.smithers/workflows/sync-typescript.tsx` and `.github/workflows/sync-typescript.yml` inspect commits since that SHA, map changed Go files to Silk modules, port deltas, and verify with `silk test` + Wasm examples.
 - **Upstream Silk Contributions:** Bugs/gaps hit while building `ts-silk` are tracked in `SILK_BUGS.md` and filed upstream (`silk-lang/silk#3450`, `silk-lang/silk#3451`).
