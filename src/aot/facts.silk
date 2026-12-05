@@ -1,0 +1,2468 @@
+//! Phase 3 Stages 1-2 (Scan + Link): whole-program facts for the Effect.ts / VibeLang AOT compiler.
+//!
+//! **Scan** walks every top-level declaration once and records thin summaries: functions, the
+//! closed-world `ErrorTag` registry (`1..N`), promoted service slots, module globals, fixed struct
+//! layouts (`Shape`), static data, and per-function call edges.
+//!
+//! **Link** runs a fixed-point propagation over the call edges. Every edge carries the set of error
+//! tags and services that would escape the *caller* if the callee needs them, so handlers
+//! (`catchAll`, `catchTag`, `try`/`catch`, `provideService`, `scoped`) subtract precisely.
+
+import aot.wasm_encoder { ByteBuf }
+import ast.ast { NodeId, NodeList, SourceFile }
+import ast.kind {
+  Kind,
+  KindAsteriskEqualsToken,
+  KindEqualsToken,
+  KindMinusEqualsToken,
+  KindPlusEqualsToken,
+  KindSlashEqualsToken,
+  KindAmpersandAmpersandToken,
+  KindAmpersandToken,
+  KindArrowFunction,
+  KindAsteriskToken,
+  KindBarBarToken,
+  KindBarToken,
+  KindBinaryExpression,
+  KindBlock,
+  KindCallExpression,
+  KindCaretToken,
+  KindConditionalExpression,
+  KindEqualsEqualsEqualsToken,
+  KindEqualsEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindExclamationToken,
+  KindExpressionStatement,
+  KindFalseKeyword,
+  KindFunctionDeclaration,
+  KindFunctionExpression,
+  KindGreaterThanEqualsToken,
+  KindGreaterThanGreaterThanGreaterThanToken,
+  KindGreaterThanGreaterThanToken,
+  KindGreaterThanToken,
+  KindIdentifier,
+  KindInterfaceDeclaration,
+  KindLessThanEqualsToken,
+  KindLessThanLessThanToken,
+  KindLessThanToken,
+  KindMinusMinusToken,
+  KindMinusToken,
+  KindNewExpression,
+  KindNoSubstitutionTemplateLiteral,
+  KindNullKeyword,
+  KindNumericLiteral,
+  KindBigIntLiteral,
+  KindObjectLiteralExpression,
+  KindParameter,
+  KindParenthesizedExpression,
+  KindPercentToken,
+  KindPlusPlusToken,
+  KindPlusToken,
+  KindPrefixUnaryExpression,
+  KindPropertyAccessExpression,
+  KindPropertyAssignment,
+  KindPropertySignature,
+  KindShorthandPropertyAssignment,
+  KindSlashToken,
+  KindStringKeyword,
+  KindStringLiteral,
+  KindThrowStatement,
+  KindTildeToken,
+  KindTrueKeyword,
+  KindTypeReference,
+  KindVariableDeclaration,
+  KindVariableStatement,
+  KindYieldExpression,
+}
+import ast.modifierflags { ModifierFlagsExport }
+import ast.nodeflags { NodeFlagsConst }
+import jsnum.jsnum { parseIntegerLiteral }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f64
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.format { Format }
+import silk.text.string { String }
+
+// ---- Value types ----
+
+/// Static value type of an expression: every `number` is an `i64` unless it is float-typed.
+pub type ValTy = u32
+pub const TY_I64: ValTy = 0
+pub const TY_F64: ValTy = 1
+
+/// First byte of static data in linear memory. Bytes `0..16` stay zero so a null pointer reads zeros.
+pub const DATA_BASE: u32 = 16
+
+/// Shape marker for a value known to be a string. It has no fields; string arithmetic is rejected.
+pub const SHAPE_STRING: i32 = -2
+
+/// Error-tag payload layout marker: fail sites disagree, so the layout is unknown.
+const SHAPE_MIXED: i32 = -3
+
+/// Every bit set: "any error tag" / "any service".
+pub const MASK_ALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+pub type EffectTier = u32
+pub const TierPure: EffectTier = 0
+pub const TierSyncFail: EffectTier = 1
+
+// ---- Effect intrinsics ----
+
+pub const I_NONE: u32 = 0
+pub const I_SUCCEED: u32 = 1
+pub const I_FAIL: u32 = 2
+pub const I_GEN: u32 = 3
+pub const I_CATCH_ALL: u32 = 4
+pub const I_CATCH_TAG: u32 = 5
+pub const I_PROVIDE_SERVICE: u32 = 6
+pub const I_SCOPED: u32 = 7
+pub const I_ACQUIRE_RELEASE: u32 = 8
+pub const I_ADD_FINALIZER: u32 = 9
+pub const I_SYNC: u32 = 10
+pub const I_MAP: u32 = 11
+pub const I_TAP: u32 = 12
+pub const I_PROVIDE: u32 = 13
+pub const I_RUN: u32 = 14
+pub const I_DIE: u32 = 15
+pub const I_UNKNOWN_EFFECT: u32 = 99
+
+/// A compile-time constant produced by constant folding.
+pub struct ConstVal {
+  pub known: bool,
+  pub ty: ValTy,
+  pub i: i64,
+  pub f: f64,
+}
+
+impl Copy for ConstVal {}
+
+impl ConstVal {
+  pub fn unknown() -> ConstVal {
+    return ConstVal { known: false, ty: TY_I64, i: 0, f: 0.0 }
+  }
+
+  pub fn int(value: i64) -> ConstVal {
+    return ConstVal { known: true, ty: TY_I64, i: value, f: 0.0 }
+  }
+
+  pub fn float(value: f64) -> ConstVal {
+    return ConstVal { known: true, ty: TY_F64, i: 0, f: value }
+  }
+
+  pub fn boolean(value: bool) -> ConstVal {
+    return ConstVal.int(if value { 1 } else { 0 })
+  }
+
+  pub fn truthy(self: Self) -> bool {
+    if self.ty == TY_F64 {
+      // NaN is falsy.
+      return self.f != 0.0 && self.f == self.f
+    }
+    return self.i != 0
+  }
+
+  pub fn asF64(self: Self) -> f64 {
+    if self.ty == TY_F64 {
+      return self.f
+    }
+    return i64.toF64(self.i)
+  }
+}
+
+/// One function-local binding visible to the walker and to constant folding.
+pub struct LocalVar {
+  pub name: String,
+  /// Wasm local index. For a scalar-replaced object this is the local of its first field.
+  pub index: u32,
+  pub ty: ValTy,
+  /// Fixed struct layout of the value, or `-1`.
+  pub shape: i32,
+  /// The object never escapes: its fields live in consecutive Wasm locals, with no allocation.
+  pub scalarObject: bool,
+  /// Known constant value of a `const` binding.
+  pub constant: ConstVal,
+  /// For a caught-error binding: the Wasm local holding the error tag, or `-1`.
+  pub errTagLocal: i32,
+  /// The binding is known to hold a closure (it was initialized from a lambda or a function).
+  pub closure: bool,
+  /// For a closure whose body is an object literal: the layout of the struct it returns, else `-1`.
+  pub retShape: i32,
+}
+
+/// Stage 1 thin summary for one function declaration, completed by Stage 2.
+pub struct FnSummary {
+  pub name: String,
+  pub nodeId: NodeId,
+  pub paramCount: u32,
+  pub exported: bool,
+  pub isEffectGen: bool,
+  pub canFail: bool,
+  pub usesEnv: bool,
+  pub usesScope: bool,
+  pub tier: EffectTier,
+  pub wasmFuncIdx: u32,
+  /// Error tags that can escape this function (bit `id - 1`).
+  pub errSet: u64,
+  /// Services this function reads without providing them itself (bit `slot`).
+  pub envSet: u64,
+  pub retTy: ValTy,
+  pub retShape: i32,
+}
+
+/// Stage 2 closed-world promoted service slot (`Context.Service` / `Layer.succeed`).
+pub struct ServiceSlot {
+  pub name: String,
+  pub globalIdx: u32,
+  /// Initial value: an integer, or raw IEEE-754 bits when `ty` is `TY_F64`.
+  pub defaultValue: i64,
+  /// Struct layout of a service object, or `-1` for a scalar service.
+  pub shape: i32,
+  /// Value type of the slot: `TY_F64` when its `Layer.succeed` value is a float constant.
+  pub ty: ValTy,
+}
+
+/// Closed-world error tag. `id` is its integer in `$err_tag` (`1..N`, in source order).
+pub struct ErrorTag {
+  pub name: String,
+  pub id: u32,
+  /// Struct layout of the error payload, or `-1` for a scalar payload.
+  pub shape: i32,
+}
+
+/// Module-level `let` / `const` promoted to a Wasm global.
+pub struct ModuleGlobal {
+  pub name: String,
+  pub slot: u32,
+  pub ty: ValTy,
+  pub shape: i32,
+  pub init: ConstVal,
+  /// The binding is `const` with a folded initializer, so reads become immediates.
+  pub isConst: bool,
+  /// The binding holds a closure record.
+  pub closure: bool,
+  /// For a closure whose body is an object literal: the layout of the struct it returns, else `-1`.
+  pub retShape: i32,
+}
+
+/// Fixed struct layout: fields are 8-byte slots at `index * 8`.
+pub struct Shape {
+  pub name: String,
+  pub fieldStart: u32,
+  pub fieldCount: u32,
+}
+
+pub struct ShapeField {
+  pub name: String,
+  pub ty: ValTy,
+  pub shape: i32,
+}
+
+/// Resolved field access.
+pub struct FieldInfo {
+  pub found: bool,
+  pub index: u32,
+  pub ty: ValTy,
+  pub shape: i32,
+}
+
+impl Copy for FieldInfo {}
+
+/// Call-graph edge. `errPass` / `envPass` are the tags and services that escape the caller when the
+/// callee raises or requires them at this call site.
+pub struct CallEdge {
+  pub caller: u32,
+  pub callee: u32,
+  pub errPass: u64,
+  pub envPass: u64,
+  pub inScoped: bool,
+}
+
+impl Copy for CallEdge {}
+
+pub struct StaticString {
+  pub text: String,
+  pub ptr: u32,
+}
+
+/// A module-level lambda the walker must lift. With `isRecord`, `slotAddr` is the closure record
+/// itself and receives the table slot. Otherwise `slotAddr` is an object field and receives the
+/// address of a new closure record.
+pub struct ClosurePatch {
+  pub slotAddr: u32,
+  pub lambda: NodeId,
+  pub isRecord: bool,
+}
+
+impl Copy for ClosurePatch {}
+
+/// The layout Scan assigned to one object-literal node.
+pub struct LiteralShape {
+  pub node: u32,
+  pub shape: i32,
+}
+
+impl Copy for LiteralShape {}
+
+/// A variable captured by value into a closure record.
+pub struct Capture {
+  pub outerIndex: u32,
+  pub ty: ValTy,
+}
+
+impl Copy for Capture {}
+
+/// Classified `Effect.fail(x)` / `throw x` operand.
+pub struct FailSite {
+  /// `0` untagged, `1` tag + payload expression, `2` tagged object literal, `3` bare tag string.
+  pub kind: u32,
+  /// Node whose text is the tag name.
+  pub nameNode: NodeId,
+  /// Payload expression, or none.
+  pub payload: NodeId,
+}
+
+impl Copy for FailSite {}
+
+// ---- Literal helpers ----
+
+/// Whether a numeric literal is float-typed (`1.5`, `2e3`), as opposed to an integer.
+pub fn isFloatLiteralText(text: string) -> bool {
+  let bytes = String.utf8Bytes(text)
+  if bytes.length >= 2 && u8.toU32(bytes[0]) == 0x30 {
+    let p = u8.toU32(bytes[1])
+    if p == 0x78 || p == 0x58 || p == 0x62 || p == 0x42 || p == 0x6F || p == 0x4F {
+      return false
+    }
+  }
+  let mut i: usize = 0
+  while i < bytes.length {
+    let ch = u8.toU32(bytes[i])
+    if ch == 0x2E || ch == 0x65 || ch == 0x45 {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+/// Parses a decimal float literal, correctly rounded. A literal the standard parser rejects (for
+/// example one with `_` separators) falls back to digit accumulation, which is exact for mantissas
+/// below 2^53 with exponents within `+-22`.
+pub fn parseFloatLiteral(text: string) -> f64 {
+  match Format.f64Value(text) {
+    Result.Success { value } => { return value }
+    Result.Failure { error } => { drop error }
+  }
+  let bytes = String.utf8Bytes(text)
+  let mut mantissa: f64 = 0.0
+  let mut scale: i64 = 0
+  let mut i: usize = 0
+  let mut seenDot = false
+  while i < bytes.length {
+    let ch = u8.toU32(bytes[i])
+    if ch >= 0x30 && ch <= 0x39 {
+      mantissa = mantissa * 10.0 + u32.toF64(ch - 0x30)
+      if seenDot {
+        scale = scale - 1
+      }
+    } else if ch == 0x2E {
+      seenDot = true
+    } else if ch == 0x65 || ch == 0x45 {
+      i = i + 1
+      let mut negExp = false
+      if i < bytes.length && u8.toU32(bytes[i]) == 0x2D {
+        negExp = true
+        i = i + 1
+      } else if i < bytes.length && u8.toU32(bytes[i]) == 0x2B {
+        i = i + 1
+      }
+      let mut exp: i64 = 0
+      while i < bytes.length {
+        let d = u8.toU32(bytes[i])
+        if d >= 0x30 && d <= 0x39 {
+          exp = exp * 10 + u32.toI64(d - 0x30)
+        }
+        i = i + 1
+      }
+      if negExp {
+        scale = scale - exp
+      } else {
+        scale = scale + exp
+      }
+      break
+    }
+    i = i + 1
+  }
+  let mut pow: f64 = 1.0
+  let mut n: i64 = if scale < 0 { 0 - scale } else { scale }
+  while n > 0 {
+    pow = pow * 10.0
+    n = n - 1
+  }
+  if scale < 0 {
+    return mantissa / pow
+  }
+  return mantissa * pow
+}
+
+/// Source text of a string literal without its quotes.
+pub fn stringLiteralText<'src>(sf: &SourceFile<'src>, id: NodeId) -> string<'src> {
+  let text = sf.nodeText(id)
+  let n = String.byteLength(text)
+  if n >= 2 {
+    let first = u8.toU32(String.utf8Bytes(text)[0])
+    if first == 0x22 || first == 0x27 || first == 0x60 {
+      return String.slice(text, 1, n - 2)
+    }
+  }
+  return text
+}
+
+pub fn isStringLiteralKind(sf: &SourceFile<'_>, id: NodeId) -> bool {
+  if id.isNone() {
+    return false
+  }
+  let k = sf.arena.get(id).kind
+  return k == KindStringLiteral || k == KindNoSubstitutionTemplateLiteral
+}
+
+/// Strips any number of enclosing parentheses.
+pub fn unwrapParens(sf: &SourceFile<'_>, id: NodeId) -> NodeId {
+  let mut cur = id
+  while cur.isSome() {
+    let node = sf.arena.get(cur)
+    if node.kind != KindParenthesizedExpression {
+      break
+    }
+    cur = node.a
+  }
+  return cur
+}
+
+/// Strips parentheses and `yield*` so `yield* f(x)` and `(f(x))` resolve to the call.
+pub fn unwrapEffect(sf: &SourceFile<'_>, id: NodeId) -> NodeId {
+  let mut cur = id
+  while cur.isSome() {
+    let node = sf.arena.get(cur)
+    if node.kind != KindParenthesizedExpression && node.kind != KindYieldExpression {
+      break
+    }
+    cur = node.a
+  }
+  return cur
+}
+
+pub fn isLambda(sf: &SourceFile<'_>, id: NodeId) -> bool {
+  if id.isNone() {
+    return false
+  }
+  let k = sf.arena.get(id).kind
+  return k == KindArrowFunction || k == KindFunctionExpression
+}
+
+/// Number of parameters of an arrow function or function expression.
+///
+/// A function expression lists `Parameter` nodes. The Phase 1 parser gives an arrow function at most
+/// one parameter, as a bare identifier in slot `a`; an arrow with a parameter list is read the same
+/// way as a function expression.
+pub fn lambdaParamCount(sf: &SourceFile<'_>, id: NodeId) -> u32 {
+  let node = sf.arena.get(id)
+  if node.kind == KindFunctionExpression || node.list.count > 0 {
+    return node.list.count
+  }
+  if node.a.isSome() && sf.arena.get(node.a).kind == KindIdentifier {
+    return 1
+  }
+  return 0
+}
+
+/// Name node of parameter `index` of an arrow function or function expression.
+pub fn lambdaParamName(sf: &SourceFile<'_>, id: NodeId, index: u32) -> NodeId {
+  let node = sf.arena.get(id)
+  if node.kind == KindFunctionExpression || node.list.count > 0 {
+    let item = sf.arena.listAt(node.list, index)
+    if sf.arena.get(item).kind == KindParameter {
+      return sf.arena.get(item).a
+    }
+    return item
+  }
+  return node.a
+}
+
+/// Whether `op` is `=` or a compound assignment operator.
+pub fn isAssignKind(op: Kind) -> bool {
+  return op == KindEqualsToken || op == KindPlusEqualsToken || op == KindMinusEqualsToken
+    || op == KindAsteriskEqualsToken || op == KindSlashEqualsToken
+}
+
+/// Appends the children of `id` that sit in value or statement position. Declaration names, property
+/// names, and type annotations are skipped, so every `Identifier` reached this way is a variable use.
+pub effect fn valueChildren(sf: &SourceFile<'_>, id: NodeId, out: &mut List<NodeId>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if id.isNone() {
+    return ()
+  }
+  let node = sf.arena.get(id)
+  let k = node.kind
+  if k == KindPropertyAccessExpression {
+    run List<NodeId>.append(&mut out, node.a)
+    return ()
+  }
+  if k == KindPropertyAssignment {
+    run List<NodeId>.append(&mut out, node.b)
+    return ()
+  }
+  if k == KindShorthandPropertyAssignment {
+    run List<NodeId>.append(&mut out, node.a)
+    return ()
+  }
+  if k == KindVariableDeclaration || k == KindParameter {
+    if node.c.isSome() {
+      run List<NodeId>.append(&mut out, node.c)
+    }
+    return ()
+  }
+  if k == KindFunctionDeclaration || k == KindFunctionExpression {
+    let mut p: u32 = 0
+    while p < node.list.count {
+      run List<NodeId>.append(&mut out, sf.arena.listAt(node.list, p))
+      p = p + 1
+    }
+    if node.c.isSome() {
+      run List<NodeId>.append(&mut out, node.c)
+    }
+    return ()
+  }
+  if k == KindArrowFunction {
+    let mut p: u32 = 0
+    while p < node.list.count {
+      if sf.arena.get(sf.arena.listAt(node.list, p)).kind == KindParameter {
+        run List<NodeId>.append(&mut out, sf.arena.listAt(node.list, p))
+      }
+      p = p + 1
+    }
+    if node.c.isSome() {
+      run List<NodeId>.append(&mut out, node.c)
+    }
+    return ()
+  }
+  if k == KindInterfaceDeclaration || k == KindTypeReference || k == KindPropertySignature {
+    return ()
+  }
+  if node.a.isSome() {
+    run List<NodeId>.append(&mut out, node.a)
+  }
+  if node.b.isSome() {
+    run List<NodeId>.append(&mut out, node.b)
+  }
+  if node.c.isSome() {
+    run List<NodeId>.append(&mut out, node.c)
+  }
+  let mut i: u32 = 0
+  while i < node.list.count {
+    run List<NodeId>.append(&mut out, sf.arena.listAt(node.list, i))
+    i = i + 1
+  }
+}
+
+/// Counts declarations of `name` (variables, parameters, arrow parameters) under `id`.
+pub effect fn countDecls(sf: &SourceFile<'_>, id: NodeId, name: string) -> u32
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if id.isNone() {
+    return 0
+  }
+  let node = sf.arena.get(id)
+  let mut count: u32 = 0
+  if node.kind == KindVariableDeclaration || node.kind == KindParameter {
+    if sf.nodeText(node.a) == name {
+      count = count + 1
+    }
+  }
+  if node.kind == KindArrowFunction && node.a.isSome() && sf.nodeText(node.a) == name {
+    count = count + 1
+  }
+  if node.kind == KindArrowFunction {
+    let mut p: u32 = 0
+    while p < node.list.count {
+      let item = sf.arena.listAt(node.list, p)
+      if sf.arena.get(item).kind == KindIdentifier && sf.nodeText(item) == name {
+        count = count + 1
+      }
+      p = p + 1
+    }
+  }
+  // `catch (e)` arrives as a call to `catch` with the binding as its argument (see `tryPatternAt`).
+  if node.kind == KindCallExpression && node.list.count == 1 && sf.arena.get(node.a).kind == KindIdentifier
+    && sf.nodeText(node.a) == "catch" && sf.nodeText(sf.arena.listAt(node.list, 0)) == name {
+    count = count + 1
+  }
+  let mut kids = List<NodeId>.make()
+  run valueChildren(sf, id, &mut kids)
+  let n = List<NodeId>.length(&kids)
+  let mut i: usize = 0
+  while i < n {
+    count = count + run countDecls(sf, List<NodeId>.get(&kids, i), name)
+    i = i + 1
+  }
+  return count
+}
+
+/// Escape analysis for scalar replacement: whether `name` is used as anything other than the base of
+/// a field access `name.field`, or is mentioned inside a lambda that may be lifted to a closure.
+pub effect fn escapes(sf: &SourceFile<'_>, id: NodeId, name: string, inLambda: bool) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if id.isNone() {
+    return false
+  }
+  let node = sf.arena.get(id)
+  let k = node.kind
+  if k == KindIdentifier {
+    return sf.nodeText(id) == name
+  }
+  if k == KindPropertyAccessExpression {
+    let base = sf.arena.get(node.a)
+    if base.kind == KindIdentifier && sf.nodeText(node.a) == name {
+      return inLambda
+    }
+  }
+  let mut nested = inLambda
+  if k == KindArrowFunction {
+    nested = true
+  }
+  if k == KindCallExpression && node.list.count >= 1 {
+    // `Effect.gen(function* () { ... })` is always inlined, so its body is not a closure.
+    let first = sf.arena.listAt(node.list, 0)
+    if sf.arena.get(first).kind == KindFunctionExpression
+      && sf.arena.get(first).operatorKind == KindAsteriskToken {
+      if run escapes(sf, node.a, name, inLambda) {
+        return true
+      }
+      if run escapes(sf, sf.arena.get(first).c, name, inLambda) {
+        return true
+      }
+      let mut a: u32 = 1
+      while a < node.list.count {
+        if run escapes(sf, sf.arena.listAt(node.list, a), name, inLambda) {
+          return true
+        }
+        a = a + 1
+      }
+      return false
+    }
+  }
+  if k == KindFunctionExpression {
+    nested = true
+  }
+  let mut kids = List<NodeId>.make()
+  run valueChildren(sf, id, &mut kids)
+  let n = List<NodeId>.length(&kids)
+  let mut i: usize = 0
+  while i < n {
+    if run escapes(sf, List<NodeId>.get(&kids, i), name, nested) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+/// Whether `name` is the target of an assignment, `++`, or `--` anywhere under `id`.
+pub effect fn assigns(sf: &SourceFile<'_>, id: NodeId, name: string) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if id.isNone() {
+    return false
+  }
+  let node = sf.arena.get(id)
+  let mut target = NodeId.none()
+  if node.kind == KindBinaryExpression && isAssignKind(node.operatorKind) {
+    target = unwrapParens(sf, node.a)
+  }
+  if node.kind == KindPrefixUnaryExpression
+    && (node.operatorKind == KindPlusPlusToken || node.operatorKind == KindMinusMinusToken) {
+    target = unwrapParens(sf, node.a)
+  }
+  if target.isSome() && sf.arena.get(target).kind == KindIdentifier && sf.nodeText(target) == name {
+    return true
+  }
+  let mut kids = List<NodeId>.make()
+  run valueChildren(sf, id, &mut kids)
+  let n = List<NodeId>.length(&kids)
+  let mut i: usize = 0
+  while i < n {
+    if run assigns(sf, List<NodeId>.get(&kids, i), name) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+/// Bit for error tag `id` (`1..`). Tags past 63 share the top bit, which only `catchAll` clears.
+pub fn tagBit(id: u32) -> u64 {
+  if id == 0 {
+    return 0
+  }
+  let bit = if id > 64 { 63 } else { id - 1 }
+  return u64.shiftLeft(1, u32.toU64(bit))
+}
+
+pub fn slotBit(slot: u32) -> u64 {
+  let bit = if slot > 63 { 63 } else { slot }
+  return u64.shiftLeft(1, u32.toU64(bit))
+}
+
+/// Recognizes `try { ... } catch (e) { ... }` in a statement list. The Phase 1 parser has no
+/// `TryStatement`, so the four statements arrive as `try`, `Block`, `catch(e)` / `catch`, `Block`.
+/// Returns `0` for no match, `1` for a catch with a binding, `2` for a bare catch.
+pub fn tryPatternAt(sf: &SourceFile<'_>, list: NodeList, index: u32) -> u32 {
+  if index + 3 >= list.count {
+    return 0
+  }
+  let s0 = sf.arena.get(sf.arena.listAt(list, index))
+  if s0.kind != KindExpressionStatement || sf.arena.get(s0.a).kind != KindIdentifier
+    || sf.nodeText(s0.a) != "try" {
+    return 0
+  }
+  if sf.arena.get(sf.arena.listAt(list, index + 1)).kind != KindBlock {
+    return 0
+  }
+  if sf.arena.get(sf.arena.listAt(list, index + 3)).kind != KindBlock {
+    return 0
+  }
+  let s2 = sf.arena.get(sf.arena.listAt(list, index + 2))
+  if s2.kind != KindExpressionStatement {
+    return 0
+  }
+  let e2 = sf.arena.get(s2.a)
+  if e2.kind == KindIdentifier && sf.nodeText(s2.a) == "catch" {
+    return 2
+  }
+  if e2.kind == KindCallExpression && sf.arena.get(e2.a).kind == KindIdentifier
+    && sf.nodeText(e2.a) == "catch" && e2.list.count == 1 {
+    return 1
+  }
+  return 0
+}
+
+/// Whole-program facts shared by Plan, Walk, and Emit.
+pub struct ProgramFacts {
+  pub functions: List<FnSummary>,
+  pub services: List<ServiceSlot>,
+  pub tags: List<ErrorTag>,
+  pub globals: List<ModuleGlobal>,
+  pub shapes: List<Shape>,
+  pub fields: List<ShapeField>,
+  pub edges: List<CallEdge>,
+  pub literalShapes: List<LiteralShape>,
+  pub strings: List<StaticString>,
+  pub layers: List<String>,
+  pub patches: List<ClosurePatch>,
+  pub staticData: ByteBuf,
+  pub diagnostics: List<String>,
+  pub eliminatedOps: u32,
+  pub linkIterations: u32,
+  pub hasUntaggedFail: bool,
+  /// Number of source functions. `functions[userFunctionCount]` is the closure pseudo-function: the
+  /// union of every lifted lambda and every function used as a value. The module has no imports, so
+  /// each `call_indirect` target is one of them, and an indirect call is an edge to this node.
+  pub userFunctionCount: u32,
+  /// VibeLang's unqualified intrinsics (`succeed(x)`, `scoped(e)`, ...) are recognized only when the
+  /// file declares no variable or parameter with one of those names.
+  pub bareIntrinsics: bool,
+}
+
+impl ProgramFacts {
+  pub fn make() -> ProgramFacts {
+    return ProgramFacts {
+      functions: List<FnSummary>.make(),
+      services: List<ServiceSlot>.make(),
+      tags: List<ErrorTag>.make(),
+      globals: List<ModuleGlobal>.make(),
+      shapes: List<Shape>.make(),
+      fields: List<ShapeField>.make(),
+      edges: List<CallEdge>.make(),
+      literalShapes: List<LiteralShape>.make(),
+      strings: List<StaticString>.make(),
+      layers: List<String>.make(),
+      patches: List<ClosurePatch>.make(),
+      staticData: ByteBuf.make(),
+      diagnostics: List<String>.make(),
+      eliminatedOps: 0,
+      linkIterations: 0,
+      hasUntaggedFail: false,
+      userFunctionCount: 0,
+      bareIntrinsics: true,
+    }
+  }
+
+  /// Records a compile diagnostic: `message` followed by the offending source snippet.
+  pub effect fn diag(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, message: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut text = run String.copy(message)
+    let snippet = sf.nodeText(id)
+    if String.byteLength(snippet) > 0 && String.byteLength(snippet) <= 48 {
+      run text.append(": `")
+      run text.append(snippet)
+      run text.append("`")
+    }
+    run List<String>.append(&mut self.diagnostics, move text)
+  }
+
+  // ---- Lookups ----
+
+  pub fn findFunc(self: &Self, name: string) -> i32 {
+    let slice = List<FnSummary>.asSlice(&self.functions)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == name {
+        return usize.toI32(i)
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  pub fn findService(self: &Self, name: string) -> i32 {
+    let slice = List<ServiceSlot>.asSlice(&self.services)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == name {
+        return usize.toI32(i)
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  /// Returns the error tag id (`1..N`) for `name`, or `0`.
+  pub fn findTag(self: &Self, name: string) -> u32 {
+    let slice = List<ErrorTag>.asSlice(&self.tags)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == name {
+        return slice[i].id
+      }
+      i = i + 1
+    }
+    return 0
+  }
+
+  pub fn findGlobal(self: &Self, name: string) -> i32 {
+    let slice = List<ModuleGlobal>.asSlice(&self.globals)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == name {
+        return usize.toI32(i)
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  pub fn isLayer(self: &Self, name: string) -> bool {
+    let slice = List<String>.asSlice(&self.layers)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i]) == name {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  pub fn findShapeByName(self: &Self, name: string) -> i32 {
+    if String.byteLength(name) == 0 {
+      return -1
+    }
+    let slice = List<Shape>.asSlice(&self.shapes)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == name {
+        return usize.toI32(i)
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  pub fn shapeFieldCount(self: &Self, shape: i32) -> u32 {
+    if shape < 0 {
+      return 0
+    }
+    return List<Shape>.asSlice(&self.shapes)[i32.toUsize(shape)].fieldCount
+  }
+
+  /// Field `index` of `shape`.
+  pub fn fieldAt(self: &Self, shape: i32, index: u32) -> FieldInfo {
+    let shapes = List<Shape>.asSlice(&self.shapes)
+    let s = i32.toUsize(shape)
+    let fields = List<ShapeField>.asSlice(&self.fields)
+    let f = u32.toUsize(shapes[s].fieldStart + index)
+    return FieldInfo { found: true, index: index, ty: fields[f].ty, shape: fields[f].shape }
+  }
+
+  /// Resolves `name` in a known `shape`.
+  pub fn fieldOf(self: &Self, shape: i32, name: string) -> FieldInfo {
+    if shape >= 0 {
+      let shapes = List<Shape>.asSlice(&self.shapes)
+      let s = i32.toUsize(shape)
+      let fields = List<ShapeField>.asSlice(&self.fields)
+      let mut i: u32 = 0
+      while i < shapes[s].fieldCount {
+        let f = u32.toUsize(shapes[s].fieldStart + i)
+        if String.view(&fields[f].name) == name {
+          return FieldInfo { found: true, index: i, ty: fields[f].ty, shape: fields[f].shape }
+        }
+        i = i + 1
+      }
+    }
+    return FieldInfo { found: false, index: 0, ty: TY_I64, shape: -1 }
+  }
+
+  /// Resolves `name` for a value of unknown layout. Succeeds only when every layout in the closed
+  /// world that has the field agrees on its slot and type, so the load is correct for any object.
+  pub fn fieldAnyShape(self: &Self, name: string) -> FieldInfo {
+    let shapes = List<Shape>.asSlice(&self.shapes)
+    let mut result = FieldInfo { found: false, index: 0, ty: TY_I64, shape: -1 }
+    let mut s: usize = 0
+    while s < shapes.length {
+      let info = self.fieldOf(usize.toI32(s), name)
+      if info.found {
+        if result.found && (result.index != info.index || result.ty != info.ty) {
+          return FieldInfo { found: false, index: 0, ty: TY_I64, shape: -1 }
+        }
+        if result.found && result.shape != info.shape {
+          result.shape = -1
+        } else if !result.found {
+          result = info
+        }
+      }
+      s = s + 1
+    }
+    return result
+  }
+
+  // ---- Registries ----
+
+  /// Registers an error tag, assigning the next integer id. Returns the id.
+  pub effect fn registerTag(self: &mut Self, name: string) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let existing = self.findTag(name)
+    if existing != 0 {
+      return existing
+    }
+    let id = usize.toU32(List<ErrorTag>.length(&self.tags)) + 1
+    let owned = run String.copy(name)
+    run List<ErrorTag>.append(&mut self.tags, ErrorTag { name: move owned, id: id, shape: -1 })
+    return id
+  }
+
+  /// Payload layout of tag `id`, or `-1` when it is a scalar, unknown, or differs between fail sites.
+  pub fn tagShape(self: &Self, id: u32) -> i32 {
+    if id == 0 {
+      return -1
+    }
+    let shape = List<ErrorTag>.asSlice(&self.tags)[u32.toUsize(id - 1)].shape
+    if shape < 0 {
+      return -1
+    }
+    return shape
+  }
+
+  /// Records the payload layout seen at one fail site of tag `id` (`-1` for a payload that is not
+  /// a struct literal). Sites that disagree leave the layout unknown.
+  fn mergeTagShape(self: &mut Self, id: u32, shape: i32) -> () {
+    if id == 0 {
+      return ()
+    }
+    let slice = List<ErrorTag>.asMutSlice(&mut self.tags)
+    let t = u32.toUsize(id - 1)
+    let seen = if shape < 0 { SHAPE_MIXED } else { shape }
+    if slice[t].shape == -1 {
+      slice[t].shape = seen
+    } else if slice[t].shape != seen {
+      slice[t].shape = SHAPE_MIXED
+    }
+  }
+
+  pub effect fn ensureService(self: &mut Self, name: string) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let existing = self.findService(name)
+    if existing >= 0 {
+      return i32.toU32(existing)
+    }
+    let slot = usize.toU32(List<ServiceSlot>.length(&self.services))
+    let owned = run String.copy(name)
+    run List<ServiceSlot>.append(&mut self.services, ServiceSlot {
+      name: move owned,
+      globalIdx: slot,
+      defaultValue: 0,
+      shape: -1,
+      ty: TY_I64,
+    })
+    return slot
+  }
+
+  /// Reserves `size` zeroed bytes of static data, 8-byte aligned. Returns the linear-memory address.
+  pub effect fn staticAlloc(self: &mut Self, size: u32) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    while (self.staticData.len() & 7) != 0 {
+      run self.staticData.push(0)
+    }
+    let addr = DATA_BASE + usize.toU32(self.staticData.len())
+    let mut i: u32 = 0
+    while i < size {
+      run self.staticData.push(0)
+      i = i + 1
+    }
+    return addr
+  }
+
+  /// Overwrites the 8-byte static slot at `addr` with `bits` (little endian).
+  pub fn staticWrite64(self: &mut Self, addr: u32, bits: u64) -> () {
+    let slice = List<u8>.asMutSlice(&mut self.staticData.data)
+    let base = u32.toUsize(addr - DATA_BASE)
+    let mut v = bits
+    let mut i: usize = 0
+    while i < 8 {
+      slice[base + i] = u64.toU8(v & 0xFF)
+      v = u64.shiftRight(v, 8)
+      i = i + 1
+    }
+  }
+
+  /// Overwrites the 4-byte static slot at `addr` with `value` (little endian).
+  pub fn staticWrite32(self: &mut Self, addr: u32, value: u32) -> () {
+    let slice = List<u8>.asMutSlice(&mut self.staticData.data)
+    let base = u32.toUsize(addr - DATA_BASE)
+    let mut v = value
+    let mut i: usize = 0
+    while i < 4 {
+      slice[base + i] = u32.toU8(v & 0xFF)
+      v = u32.shiftRight(v, 8)
+      i = i + 1
+    }
+  }
+
+  /// Interns a string in static data as `[u32 byteLength][utf8 bytes]`. Returns the record address.
+  /// Equal literals share one record, so `===` on string literals is a pointer comparison.
+  pub effect fn internString(self: &mut Self, text: string) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let slice = List<StaticString>.asSlice(&self.strings)
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].text) == text {
+        return slice[i].ptr
+      }
+      i = i + 1
+    }
+    // Decode the common escapes; anything else keeps the escaped character itself.
+    let raw = String.utf8Bytes(text)
+    let mut decoded = ByteBuf.make()
+    let mut r: usize = 0
+    while r < raw.length {
+      let ch = u8.toU32(raw[r])
+      if ch == 0x5C && r + 1 < raw.length {
+        let esc = u8.toU32(raw[r + 1])
+        if esc == 0x6E {
+          run decoded.push(0x0A)
+        } else if esc == 0x74 {
+          run decoded.push(0x09)
+        } else if esc == 0x72 {
+          run decoded.push(0x0D)
+        } else if esc == 0x30 {
+          run decoded.push(0x00)
+        } else {
+          run decoded.push(raw[r + 1])
+        }
+        r = r + 2
+      } else {
+        run decoded.push(raw[r])
+        r = r + 1
+      }
+    }
+    let len = usize.toU32(decoded.len())
+    let addr = run self.staticAlloc(4 + len)
+    self.staticWrite32(addr, len)
+    let bytes = decoded.asSlice()
+    let data = List<u8>.asMutSlice(&mut self.staticData.data)
+    let base = u32.toUsize(addr - DATA_BASE) + 4
+    let mut b: usize = 0
+    while b < bytes.length {
+      data[base + b] = bytes[b]
+      b = b + 1
+    }
+    let owned = run String.copy(text)
+    run List<StaticString>.append(&mut self.strings, StaticString { text: move owned, ptr: addr })
+    return addr
+  }
+
+  // ---- Types and shapes ----
+
+  /// Value type named by a type annotation (`f64` / `float` are float-typed; everything else `i64`).
+  pub fn annotationTy(self: &Self, sf: &SourceFile<'_>, typeId: NodeId) -> ValTy {
+    let inner = self.unwrapEffectType(sf, typeId)
+    if inner.isNone() {
+      return TY_I64
+    }
+    let node = sf.arena.get(inner)
+    if node.kind == KindTypeReference {
+      let name = sf.nodeText(node.a)
+      if name == "f64" || name == "float" || name == "Float" {
+        return TY_F64
+      }
+    }
+    return TY_I64
+  }
+
+  /// Struct layout named by a type annotation, or `-1`.
+  pub fn annotationShape(self: &Self, sf: &SourceFile<'_>, typeId: NodeId) -> i32 {
+    let inner = self.unwrapEffectType(sf, typeId)
+    if inner.isNone() {
+      return -1
+    }
+    let node = sf.arena.get(inner)
+    if node.kind == KindTypeReference {
+      return self.findShapeByName(sf.nodeText(node.a))
+    }
+    if node.kind == KindStringKeyword {
+      return SHAPE_STRING
+    }
+    return -1
+  }
+
+  /// `Effect<A, E, R>` -> `A`; any other type is returned unchanged.
+  fn unwrapEffectType(self: &Self, sf: &SourceFile<'_>, typeId: NodeId) -> NodeId {
+    if typeId.isNone() {
+      return typeId
+    }
+    let node = sf.arena.get(typeId)
+    if node.kind == KindTypeReference && sf.nodeText(node.a) == "Effect" && node.list.count >= 1 {
+      return sf.arena.listAt(node.list, 0)
+    }
+    return typeId
+  }
+
+  /// Whether object literal `id` has exactly the fields of `shape`, in any order.
+  pub fn literalFits(self: &Self, sf: &SourceFile<'_>, id: NodeId, shape: i32) -> bool {
+    if shape < 0 {
+      return false
+    }
+    let node = sf.arena.get(id)
+    if self.shapeFieldCount(shape) != node.list.count {
+      return false
+    }
+    let mut p: u32 = 0
+    while p < node.list.count {
+      let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+      if !self.fieldOf(shape, sf.nodeText(prop.a)).found {
+        return false
+      }
+      p = p + 1
+    }
+    return true
+  }
+
+  /// Layout Scan assigned to object literal `id`, or `-1` for a literal Scan never reached.
+  pub fn shapeOfLiteral(self: &Self, sf: &SourceFile<'_>, id: NodeId) -> i32 {
+    drop sf
+    let assigned = List<LiteralShape>.asSlice(&self.literalShapes)
+    let mut i: usize = 0
+    while i < assigned.length {
+      if assigned[i].node == id.index {
+        return assigned[i].shape
+      }
+      i = i + 1
+    }
+    return -1
+  }
+
+  /// Layout of the struct a lambda returns when its body is an object literal, else `-1`.
+  pub fn lambdaStructResult(self: &Self, sf: &SourceFile<'_>, lambdaId: NodeId) -> i32 {
+    if !isLambda(sf, lambdaId) {
+      return -1
+    }
+    let body = unwrapParens(sf, sf.arena.get(lambdaId).c)
+    if body.isSome() && sf.arena.get(body).kind == KindObjectLiteralExpression {
+      return self.shapeOfLiteral(sf, body)
+    }
+    return -1
+  }
+
+  /// Finds a registered layout for literal `id`: the same field names in any order, and for every
+  /// property that is itself a literal, the same nested layout (`nested[p]`).
+  fn matchLiteralShape(self: &Self, sf: &SourceFile<'_>, id: NodeId, nested: &List<i32>) -> i32 {
+    let node = sf.arena.get(id)
+    let shapes = List<Shape>.asSlice(&self.shapes)
+    let mut s: usize = 0
+    while s < shapes.length {
+      if shapes[s].fieldCount == node.list.count {
+        let mut all = true
+        let mut p: u32 = 0
+        while p < node.list.count {
+          let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+          let info = self.fieldOf(usize.toI32(s), sf.nodeText(prop.a))
+          let inner = List<i32>.get(nested, u32.toUsize(p))
+          if !info.found || (inner >= 0 && info.shape != inner) {
+            all = false
+            break
+          }
+          // An interface keeps its declared field types, so a literal that initializes an integer
+          // field with a float constant does not belong to it.
+          if prop.kind == KindPropertyAssignment && info.ty == TY_I64
+            && String.byteLength(String.view(&shapes[s].name)) > 0 {
+            let empty = List<LocalVar>.make()
+            let folded = self.constEval(sf, prop.b, &empty)
+            if folded.known && folded.ty == TY_F64 {
+              all = false
+              break
+            }
+          }
+          p = p + 1
+        }
+        if all {
+          return usize.toI32(s)
+        }
+      }
+      s = s + 1
+    }
+    return -1
+  }
+
+  /// Assigns object literal `id` (and its nested literals) a layout. A literal reuses an existing
+  /// layout, such as an `interface`, when the field names and nested layouts match; otherwise it
+  /// defines a new one. The assignment is recorded, so `shapeOfLiteral` is stable afterwards.
+  pub effect fn registerLiteralShape(self: &mut Self, sf: &SourceFile<'_>, id: NodeId) -> i32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let known = self.shapeOfLiteral(sf, id)
+    if known >= 0 {
+      return known
+    }
+    let node = sf.arena.get(id)
+    // Nested literals first so their layouts exist.
+    let mut nested = List<i32>.make()
+    let mut p: u32 = 0
+    while p < node.list.count {
+      let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+      let mut sub: i32 = -1
+      if prop.kind == KindPropertyAssignment {
+        let value = unwrapParens(sf, prop.b)
+        if value.isSome() && sf.arena.get(value).kind == KindObjectLiteralExpression {
+          sub = run self.registerLiteralShape(sf, value)
+        }
+      }
+      run List<i32>.append(&mut nested, sub)
+      p = p + 1
+    }
+    let existing = self.matchLiteralShape(sf, id, &nested)
+    if existing >= 0 {
+      let shapeInfo = List<Shape>.asSlice(&self.shapes)
+      let anonymous = String.byteLength(String.view(&shapeInfo[i32.toUsize(existing)].name)) == 0
+      let start = shapeInfo[i32.toUsize(existing)].fieldStart
+      p = 0
+      while anonymous && p < node.list.count {
+        let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+        let info = self.fieldOf(existing, sf.nodeText(prop.a))
+        if prop.kind == KindPropertyAssignment {
+          // An anonymous layout widens a field to f64 when any literal initializes it with a float
+          // constant. Interface layouts keep their declared field types.
+          let empty = List<LocalVar>.make()
+          let folded = self.constEval(sf, prop.b, &empty)
+          if folded.known && folded.ty == TY_F64 {
+            let fields = List<ShapeField>.asMutSlice(&mut self.fields)
+            fields[u32.toUsize(start + info.index)].ty = TY_F64
+          }
+        }
+        // A field initialized from something other than a literal holds a value of unknown
+        // layout: an access through it must resolve by field name or be rejected.
+        if List<i32>.get(&nested, u32.toUsize(p)) < 0 && info.shape >= 0 {
+          let fields = List<ShapeField>.asMutSlice(&mut self.fields)
+          fields[u32.toUsize(start + info.index)].shape = -1
+        }
+        p = p + 1
+      }
+      run List<LiteralShape>.append(&mut self.literalShapes, LiteralShape { node: id.index, shape: existing })
+      return existing
+    }
+    let fieldStart = usize.toU32(List<ShapeField>.length(&self.fields))
+    p = 0
+    while p < node.list.count {
+      let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+      let mut ty: ValTy = TY_I64
+      if prop.kind == KindPropertyAssignment {
+        let empty = List<LocalVar>.make()
+        let folded = self.constEval(sf, prop.b, &empty)
+        if folded.known && folded.ty == TY_F64 {
+          ty = TY_F64
+        }
+      }
+      let owned = run String.copy(sf.nodeText(prop.a))
+      run List<ShapeField>.append(&mut self.fields, ShapeField {
+        name: move owned,
+        ty: ty,
+        shape: List<i32>.get(&nested, u32.toUsize(p)),
+      })
+      p = p + 1
+    }
+    let shapeIdx = usize.toI32(List<Shape>.length(&self.shapes))
+    run List<Shape>.append(&mut self.shapes, Shape {
+      name: String.make(),
+      fieldStart: fieldStart,
+      fieldCount: node.list.count,
+    })
+    run List<LiteralShape>.append(&mut self.literalShapes, LiteralShape { node: id.index, shape: shapeIdx })
+    return shapeIdx
+  }
+
+  // ---- Intrinsic and fail-site classification ----
+
+  /// Classifies a call as an Effect intrinsic: `Effect.name(...)` or VibeLang's bare `name(...)`.
+  pub fn intrinsicOf(self: &Self, sf: &SourceFile<'_>, callId: NodeId) -> u32 {
+    let node = sf.arena.get(callId)
+    if node.kind != KindCallExpression {
+      return I_NONE
+    }
+    let callee = sf.arena.get(node.a)
+    let mut qualified = false
+    let mut method = sf.nodeText(node.a)
+    if callee.kind == KindPropertyAccessExpression {
+      if sf.arena.get(callee.a).kind != KindIdentifier || sf.nodeText(callee.a) != "Effect" {
+        return I_NONE
+      }
+      qualified = true
+      method = sf.nodeText(callee.b)
+    } else if callee.kind == KindIdentifier {
+      method = sf.nodeText(node.a)
+      if !self.bareIntrinsics || self.findFunc(method) >= 0 {
+        return I_NONE
+      }
+    } else {
+      return I_NONE
+    }
+    if method == "succeed" { return I_SUCCEED }
+    if method == "fail" { return I_FAIL }
+    if method == "gen" { return I_GEN }
+    if method == "catchAll" { return I_CATCH_ALL }
+    if method == "catchTag" { return I_CATCH_TAG }
+    if method == "provideService" { return I_PROVIDE_SERVICE }
+    if method == "scoped" { return I_SCOPED }
+    if method == "acquireRelease" { return I_ACQUIRE_RELEASE }
+    if method == "addFinalizer" { return I_ADD_FINALIZER }
+    if method == "sync" { return I_SYNC }
+    if qualified {
+      if method == "orElse" || method == "orElseSucceed" { return I_CATCH_ALL }
+      if method == "suspend" { return I_SYNC }
+      if method == "map" || method == "flatMap" || method == "andThen" { return I_MAP }
+      if method == "tap" { return I_TAP }
+      if method == "provide" { return I_PROVIDE }
+      if method == "runSync" || method == "runPromise" { return I_RUN }
+      if method == "die" { return I_DIE }
+      return I_UNKNOWN_EFFECT
+    }
+    return I_NONE
+  }
+
+  /// Classifies the operand of `Effect.fail(x)` / `throw x`.
+  pub fn classifyFail(self: &Self, sf: &SourceFile<'_>, exprId: NodeId) -> FailSite {
+    let id = unwrapParens(sf, exprId)
+    if id.isNone() {
+      return FailSite { kind: 0, nameNode: NodeId.none(), payload: NodeId.none() }
+    }
+    let node = sf.arena.get(id)
+    // `new Tag(payload)` / `new Tag`
+    if node.kind == KindNewExpression {
+      let target = sf.arena.get(node.a)
+      if target.kind == KindCallExpression && sf.arena.get(target.a).kind == KindIdentifier {
+        let payload = if target.list.count >= 1 { sf.arena.listAt(target.list, 0) } else { NodeId.none() }
+        return FailSite { kind: 1, nameNode: target.a, payload: payload }
+      }
+      if target.kind == KindIdentifier {
+        return FailSite { kind: 1, nameNode: node.a, payload: NodeId.none() }
+      }
+    }
+    // `Tag(payload)` where `Tag` is a registered error tag and not a function or module binding
+    if node.kind == KindCallExpression && sf.arena.get(node.a).kind == KindIdentifier {
+      let name = sf.nodeText(node.a)
+      if self.findTag(name) != 0 && self.findFunc(name) < 0 && !self.isModuleBinding(sf, name) {
+        let payload = if node.list.count >= 1 { sf.arena.listAt(node.list, 0) } else { NodeId.none() }
+        return FailSite { kind: 1, nameNode: node.a, payload: payload }
+      }
+    }
+    // `{ _tag: "Tag", ... }`
+    if node.kind == KindObjectLiteralExpression {
+      let mut p: u32 = 0
+      while p < node.list.count {
+        let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+        if prop.kind == KindPropertyAssignment && sf.nodeText(prop.a) == "_tag"
+          && isStringLiteralKind(sf, prop.b) {
+          return FailSite { kind: 2, nameNode: prop.b, payload: id }
+        }
+        p = p + 1
+      }
+    }
+    // `"Tag"`
+    if isStringLiteralKind(sf, id) {
+      return FailSite { kind: 3, nameNode: id, payload: NodeId.none() }
+    }
+    return FailSite { kind: 0, nameNode: NodeId.none(), payload: id }
+  }
+
+  /// Tag name of a classified fail site.
+  pub fn failTagName<'src>(self: &Self, sf: &SourceFile<'src>, site: FailSite) -> string<'src> {
+    if site.kind == 0 {
+      return "Error"
+    }
+    if isStringLiteralKind(sf, site.nameNode) {
+      return stringLiteralText(sf, site.nameNode)
+    }
+    return sf.nodeText(site.nameNode)
+  }
+
+  // ---- Constant folding ----
+
+  /// Evaluates `id` at compile time. `vars` are the function-local bindings in scope; local `const`
+  /// bindings and module `const`s with folded initializers propagate.
+  pub fn constEval(self: &Self, sf: &SourceFile<'_>, id: NodeId, vars: &List<LocalVar>) -> ConstVal {
+    if id.isNone() {
+      return ConstVal.unknown()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindNumericLiteral || k == KindBigIntLiteral {
+      let text = sf.nodeText(id)
+      if isFloatLiteralText(text) {
+        return ConstVal.float(parseFloatLiteral(text))
+      }
+      return ConstVal.int(parseIntegerLiteral(text))
+    }
+    if k == KindTrueKeyword {
+      return ConstVal.int(1)
+    }
+    if k == KindFalseKeyword || k == KindNullKeyword {
+      return ConstVal.int(0)
+    }
+    if k == KindParenthesizedExpression {
+      return self.constEval(sf, node.a, vars)
+    }
+    if k == KindIdentifier {
+      let name = sf.nodeText(id)
+      let locals = List<LocalVar>.asSlice(vars)
+      let mut i = locals.length
+      while i > 0 {
+        i = i - 1
+        if String.view(&locals[i].name) == name {
+          return locals[i].constant
+        }
+      }
+      let g = self.findGlobal(name)
+      if g >= 0 {
+        let global = List<ModuleGlobal>.asSlice(&self.globals)
+        if global[i32.toUsize(g)].isConst {
+          return global[i32.toUsize(g)].init
+        }
+      }
+      return ConstVal.unknown()
+    }
+    if k == KindPrefixUnaryExpression {
+      let v = self.constEval(sf, node.a, vars)
+      if !v.known {
+        return v
+      }
+      let op = node.operatorKind
+      if op == KindMinusToken {
+        if v.ty == TY_F64 {
+          // `f64.negate` keeps the sign of zero; `0.0 - x` would not.
+          return ConstVal.float(f64.negate(v.f))
+        }
+        return ConstVal.int(i64.wrappingSubtract(0, v.i))
+      }
+      if op == KindPlusToken {
+        return v
+      }
+      if op == KindExclamationToken {
+        return ConstVal.boolean(!v.truthy())
+      }
+      if op == KindTildeToken && v.ty == TY_I64 {
+        return ConstVal.int(v.i ^ -1)
+      }
+      return ConstVal.unknown()
+    }
+    if k == KindConditionalExpression {
+      let cond = self.constEval(sf, node.a, vars)
+      if !cond.known {
+        return cond
+      }
+      if cond.truthy() {
+        return self.constEval(sf, node.b, vars)
+      }
+      return self.constEval(sf, node.c, vars)
+    }
+    if k == KindBinaryExpression {
+      let op = node.operatorKind
+      if isAssignKind(op) {
+        return ConstVal.unknown()
+      }
+      let left = self.constEval(sf, node.a, vars)
+      if !left.known {
+        return left
+      }
+      // Short-circuit operators fold on the left operand alone when it decides the result.
+      if op == KindAmpersandAmpersandToken {
+        if !left.truthy() {
+          return left
+        }
+        return self.constEval(sf, node.b, vars)
+      }
+      if op == KindBarBarToken {
+        if left.truthy() {
+          return left
+        }
+        return self.constEval(sf, node.b, vars)
+      }
+      let right = self.constEval(sf, node.b, vars)
+      if !right.known {
+        return right
+      }
+      if left.ty == TY_F64 || right.ty == TY_F64 {
+        return foldFloat(op, left.asF64(), right.asF64())
+      }
+      return foldInt(op, left.i, right.i)
+    }
+    return ConstVal.unknown()
+  }
+
+  // ---- Stage 1: Scan ----
+
+  /// Stage 1: builds every registry and the per-function thin summaries.
+  pub effect fn scan(self: &mut Self, sf: &SourceFile<'_>) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let root = sf.arena.get(sf.root)
+
+    // A binding named like an unqualified intrinsic would be mistaken for it: when the file
+    // declares one, only the `Effect.`-qualified forms are intrinsics.
+    let bareNames: [string; 10] = ["succeed", "fail", "gen", "catchAll", "catchTag", "provideService", "scoped", "acquireRelease", "addFinalizer", "sync"]
+    let mut bn: usize = 0
+    while bn < bareNames.length {
+      if (run countDecls(sf, sf.root, bareNames[bn])) > 0 {
+        self.bareIntrinsics = false
+      }
+      bn = bn + 1
+    }
+
+    // Pass A: declarations in source order (functions, interfaces, VibeLang `error Tag`).
+    let mut exportNext = false
+    let mut i: u32 = 0
+    while i < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, i)
+      let stmt = sf.arena.get(stmtId)
+      let mut nextExport = false
+      if stmt.kind == KindFunctionDeclaration {
+        let ownedName = run String.copy(sf.nodeText(stmt.a))
+        let fnIdx = usize.toU32(List<FnSummary>.length(&self.functions))
+        run List<FnSummary>.append(&mut self.functions, FnSummary {
+          name: move ownedName,
+          nodeId: stmtId,
+          paramCount: stmt.list.count,
+          exported: (stmt.modifiers & ModifierFlagsExport) != 0 || exportNext,
+          isEffectGen: false,
+          canFail: false,
+          usesEnv: false,
+          usesScope: false,
+          tier: TierPure,
+          wasmFuncIdx: fnIdx,
+          errSet: 0,
+          envSet: 0,
+          retTy: TY_I64,
+          retShape: -1,
+        })
+      } else if stmt.kind == KindInterfaceDeclaration {
+        run self.registerInterface(sf, stmtId)
+      } else if stmt.kind == KindExpressionStatement && sf.arena.get(stmt.a).kind == KindIdentifier {
+        let word = sf.nodeText(stmt.a)
+        if word == "effect" {
+          // VibeLang `export effect function f()`: the export modifier lands on the `effect` word.
+          nextExport = (stmt.modifiers & ModifierFlagsExport) != 0
+        } else if word == "error" && i + 1 < root.list.count {
+          let nameStmt = sf.arena.get(sf.arena.listAt(root.list, i + 1))
+          if nameStmt.kind == KindExpressionStatement && sf.arena.get(nameStmt.a).kind == KindIdentifier {
+            drop run self.registerTag(sf.nodeText(nameStmt.a))
+          }
+        }
+      }
+      exportNext = nextExport
+      i = i + 1
+    }
+    self.userFunctionCount = usize.toU32(List<FnSummary>.length(&self.functions))
+    let closureName = run String.copy("$closure")
+    run List<FnSummary>.append(&mut self.functions, FnSummary {
+      name: move closureName,
+      nodeId: NodeId.none(),
+      paramCount: 0,
+      exported: false,
+      isEffectGen: false,
+      canFail: false,
+      usesEnv: false,
+      usesScope: false,
+      tier: TierPure,
+      wasmFuncIdx: 0,
+      errSet: 0,
+      envSet: 0,
+      retTy: TY_I64,
+      retShape: -1,
+    })
+    self.resolveInterfaceFieldShapes(sf)
+
+    // Pass B: closed-world registries that need the whole program (tags, layouts, services).
+    i = 0
+    while i < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, i)
+      run self.collect(sf, stmtId, stmtId)
+      i = i + 1
+    }
+    if self.hasUntaggedFail {
+      drop run self.registerTag("Error")
+    }
+
+    // Return types need every interface layout.
+    let fnCount = u32.toUsize(self.userFunctionCount)
+    let mut f: usize = 0
+    while f < fnCount {
+      let fnNode = sf.arena.get(List<FnSummary>.asSlice(&self.functions)[f].nodeId)
+      let retTy = self.annotationTy(sf, fnNode.b)
+      let retShape = self.annotationShape(sf, fnNode.b)
+      let fns = List<FnSummary>.asMutSlice(&mut self.functions)
+      fns[f].retTy = retTy
+      fns[f].retShape = retShape
+      f = f + 1
+    }
+
+    // Pass C: module-level bindings (`Layer.succeed` service slots, `let` / `const` globals).
+    i = 0
+    while i < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, i)
+      if sf.arena.get(stmtId).kind == KindVariableStatement {
+        run self.scanModuleVariables(sf, stmtId)
+      }
+      i = i + 1
+    }
+
+    // Pass D: per-function thin summaries and call edges.
+    f = 0
+    while f < fnCount {
+      let fnNodeId = List<FnSummary>.asSlice(&self.functions)[f].nodeId
+      let body = sf.arena.get(fnNodeId).c
+      run self.summarize(sf, body, usize.toU32(f), fnNodeId, MASK_ALL, MASK_ALL, false)
+      f = f + 1
+    }
+    // Module-level lambdas (service methods) run only through closure calls.
+    i = 0
+    while i < root.list.count {
+      let stmtId = sf.arena.listAt(root.list, i)
+      if sf.arena.get(stmtId).kind == KindVariableStatement {
+        let closureIdx = self.userFunctionCount
+        run self.summarize(sf, stmtId, closureIdx, stmtId, MASK_ALL, MASK_ALL, false)
+      }
+      i = i + 1
+    }
+  }
+
+  /// Index of the closure pseudo-function in `functions`.
+  pub fn closureNode(self: &Self) -> usize {
+    return u32.toUsize(self.userFunctionCount)
+  }
+
+  /// Summarizes argument `argId` of an intrinsic that inlines a lambda in that position
+  /// (`Effect.gen`, `Effect.sync`, catch handlers, `Effect.map` / `tap` mappers). An inlined lambda
+  /// body runs in the enclosing function; any other argument is summarized as an ordinary value.
+  effect fn summarizeInlined(
+    self: &mut Self,
+    sf: &SourceFile<'_>,
+    argId: NodeId,
+    fnIdx: u32,
+    fnRoot: NodeId,
+    errPass: u64,
+    envPass: u64,
+    inScoped: bool,
+    mustCall: bool,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let inner = unwrapParens(sf, argId)
+    if inner.isNone() {
+      return ()
+    }
+    if isLambda(sf, inner) {
+      run self.summarize(sf, sf.arena.get(inner).c, fnIdx, fnRoot, errPass, envPass, inScoped)
+      return ()
+    }
+    run self.summarize(sf, argId, fnIdx, fnRoot, errPass, envPass, inScoped)
+    // A mapper is always called. A handler given by name is called when it holds a closure, which
+    // is not known here, so a named handler counts as a closure call.
+    if mustCall || sf.arena.get(inner).kind == KindIdentifier {
+      run List<CallEdge>.append(&mut self.edges, CallEdge {
+        caller: fnIdx,
+        callee: self.userFunctionCount,
+        errPass: errPass,
+        envPass: envPass,
+        inScoped: inScoped,
+      })
+    }
+  }
+
+  effect fn registerInterface(self: &mut Self, sf: &SourceFile<'_>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let fieldStart = usize.toU32(List<ShapeField>.length(&self.fields))
+    let mut count: u32 = 0
+    let mut m: u32 = 0
+    while m < node.list.count {
+      let member = sf.arena.get(sf.arena.listAt(node.list, m))
+      // `readonly id: number` parses as two members; the modifier word carries no type.
+      if !(sf.nodeText(member.a) == "readonly" && member.b.isNone()) {
+        let owned = run String.copy(sf.nodeText(member.a))
+        let memberTy = self.annotationTy(sf, member.b)
+        run List<ShapeField>.append(&mut self.fields, ShapeField {
+          name: move owned,
+          ty: memberTy,
+          shape: -1,
+        })
+        count = count + 1
+      }
+      m = m + 1
+    }
+    let owned = run String.copy(sf.nodeText(node.a))
+    run List<Shape>.append(&mut self.shapes, Shape {
+      name: move owned,
+      fieldStart: fieldStart,
+      fieldCount: count,
+    })
+  }
+
+  /// Resolves interface fields typed by another interface once every interface is registered.
+  fn resolveInterfaceFieldShapes(self: &mut Self, sf: &SourceFile<'_>) -> () {
+    let root = sf.arena.get(sf.root)
+    let mut i: u32 = 0
+    while i < root.list.count {
+      let stmt = sf.arena.get(sf.arena.listAt(root.list, i))
+      if stmt.kind == KindInterfaceDeclaration {
+        let shape = self.findShapeByName(sf.nodeText(stmt.a))
+        let mut m: u32 = 0
+        while m < stmt.list.count {
+          let member = sf.arena.get(sf.arena.listAt(stmt.list, m))
+          let info = self.fieldOf(shape, sf.nodeText(member.a))
+          let fieldShape = self.annotationShape(sf, member.b)
+          if info.found && fieldShape >= 0 {
+            let start = List<Shape>.asSlice(&self.shapes)[i32.toUsize(shape)].fieldStart
+            let fields = List<ShapeField>.asMutSlice(&mut self.fields)
+            fields[u32.toUsize(start + info.index)].shape = fieldShape
+          }
+          m = m + 1
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  /// Pass B walker: registers tags, object layouts, and service slots found under `id`.
+  effect fn collect(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, fnRoot: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindObjectLiteralExpression {
+      drop run self.registerLiteralShape(sf, id)
+      let mut p: u32 = 0
+      while p < node.list.count {
+        let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+        if prop.kind == KindPropertyAssignment && sf.nodeText(prop.a) == "_tag" && isStringLiteralKind(sf, prop.b) {
+          drop run self.registerTag(stringLiteralText(sf, prop.b))
+        }
+        p = p + 1
+      }
+    }
+    if k == KindThrowStatement {
+      run self.collectFail(sf, node.a, fnRoot)
+    }
+    if k == KindYieldExpression && sf.arena.get(node.a).kind == KindIdentifier {
+      let name = sf.nodeText(node.a)
+      if self.findFunc(name) < 0 && (run countDecls(sf, fnRoot, name)) == 0 && !self.isModuleBinding(sf, name) {
+        drop run self.ensureService(name)
+      }
+    }
+    if k == KindBinaryExpression {
+      let op = node.operatorKind
+      if op == KindEqualsEqualsEqualsToken || op == KindEqualsEqualsToken
+        || op == KindExclamationEqualsEqualsToken || op == KindExclamationEqualsToken {
+        if isTagAccess(sf, node.a) && isStringLiteralKind(sf, node.b) {
+          drop run self.registerTag(stringLiteralText(sf, node.b))
+        }
+        if isTagAccess(sf, node.b) && isStringLiteralKind(sf, node.a) {
+          drop run self.registerTag(stringLiteralText(sf, node.a))
+        }
+      }
+    }
+    if k == KindCallExpression {
+      let intrinsic = self.intrinsicOf(sf, id)
+      if intrinsic == I_FAIL && node.list.count >= 1 {
+        run self.collectFail(sf, sf.arena.listAt(node.list, 0), fnRoot)
+      }
+      if intrinsic == I_CATCH_TAG && node.list.count >= 2 {
+        let tagArg = sf.arena.listAt(node.list, 1)
+        if isStringLiteralKind(sf, tagArg) {
+          drop run self.registerTag(stringLiteralText(sf, tagArg))
+        }
+      }
+      if intrinsic == I_PROVIDE_SERVICE && node.list.count >= 2 {
+        drop run self.ensureService(sf.nodeText(sf.arena.listAt(node.list, 1)))
+      }
+      let callee = sf.arena.get(node.a)
+      if callee.kind == KindPropertyAccessExpression && sf.nodeText(callee.a) == "Layer"
+        && sf.nodeText(callee.b) == "succeed" && node.list.count >= 1 {
+        drop run self.ensureService(sf.nodeText(sf.arena.listAt(node.list, 0)))
+      }
+    }
+    let mut kids = List<NodeId>.make()
+    run valueChildren(sf, id, &mut kids)
+    let n = List<NodeId>.length(&kids)
+    let mut c: usize = 0
+    while c < n {
+      run self.collect(sf, List<NodeId>.get(&kids, c), fnRoot)
+      c = c + 1
+    }
+  }
+
+  /// Whether `name` is declared by a top-level `let` / `const` / `var`.
+  fn isModuleBinding(self: &Self, sf: &SourceFile<'_>, name: string) -> bool {
+    let root = sf.arena.get(sf.root)
+    let mut i: u32 = 0
+    while i < root.list.count {
+      let stmt = sf.arena.get(sf.arena.listAt(root.list, i))
+      if stmt.kind == KindVariableStatement {
+        let listNode = sf.arena.get(stmt.a)
+        let mut d: u32 = 0
+        while d < listNode.list.count {
+          let decl = sf.arena.get(sf.arena.listAt(listNode.list, d))
+          if sf.nodeText(decl.a) == name {
+            return true
+          }
+          d = d + 1
+        }
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  effect fn collectFail(self: &mut Self, sf: &SourceFile<'_>, exprId: NodeId, fnRoot: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = unwrapParens(sf, exprId)
+    if id.isNone() {
+      self.hasUntaggedFail = true
+      return ()
+    }
+    let node = sf.arena.get(id)
+    // VibeLang `throw Tag(payload)`: a call to a name that is neither a function, a binding, nor a
+    // builtin. A name that a local may shadow is also an untagged failure of the call's result.
+    if node.kind == KindCallExpression && sf.arena.get(node.a).kind == KindIdentifier {
+      let name = sf.nodeText(node.a)
+      if (run countDecls(sf, fnRoot, name)) > 0 {
+        self.hasUntaggedFail = true
+      } else if self.findFunc(name) < 0 && self.intrinsicOf(sf, id) == I_NONE
+        && !self.isModuleBinding(sf, name) && name != "Number" && name != "BigInt" {
+        drop run self.registerTag(name)
+      }
+    }
+    let site = self.classifyFail(sf, id)
+    if site.kind == 0 {
+      self.hasUntaggedFail = true
+      return ()
+    }
+    let tagName = self.failTagName(sf, site)
+    let tagId = run self.registerTag(tagName)
+    let mut payloadShape: i32 = -1
+    if site.payload.isSome() {
+      let payload = unwrapParens(sf, site.payload)
+      if sf.arena.get(payload).kind == KindObjectLiteralExpression {
+        payloadShape = run self.registerLiteralShape(sf, payload)
+      }
+    }
+    self.mergeTagShape(tagId, payloadShape)
+  }
+
+  /// Pass C: `const L = Layer.succeed(Service, value)` and module `let` / `const` bindings.
+  effect fn scanModuleVariables(self: &mut Self, sf: &SourceFile<'_>, stmtId: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let stmt = sf.arena.get(stmtId)
+    let listNode = sf.arena.get(stmt.a)
+    let isConst = (listNode.flags & NodeFlagsConst) != 0
+    let mut d: u32 = 0
+    while d < listNode.list.count {
+      let declId = sf.arena.listAt(listNode.list, d)
+      let decl = sf.arena.get(declId)
+      let name = sf.nodeText(decl.a)
+      let init = unwrapParens(sf, decl.c)
+      let mut handled = false
+      if init.isSome() && sf.arena.get(init).kind == KindCallExpression {
+        let call = sf.arena.get(init)
+        let callee = sf.arena.get(call.a)
+        if callee.kind == KindPropertyAccessExpression && sf.nodeText(callee.a) == "Layer" {
+          handled = true
+          let ownedLayer = run String.copy(name)
+          run List<String>.append(&mut self.layers, move ownedLayer)
+          if sf.nodeText(callee.b) == "succeed" && call.list.count >= 2 {
+            let slot = run self.ensureService(sf.nodeText(sf.arena.listAt(call.list, 0)))
+            let valueId = unwrapParens(sf, sf.arena.listAt(call.list, 1))
+            let mut value: i64 = 0
+            let mut shape: i32 = -1
+            let mut slotTy: ValTy = TY_I64
+            if sf.arena.get(valueId).kind == KindObjectLiteralExpression {
+              shape = self.shapeOfLiteral(sf, valueId)
+              value = u32.toI64(run self.staticObject(sf, valueId, -1))
+            } else {
+              // A float constant makes the slot an f64 global.
+              let empty = List<LocalVar>.make()
+              let folded = self.constEval(sf, valueId, &empty)
+              if folded.known && folded.ty == TY_F64 {
+                slotTy = TY_F64
+              }
+              if isStringLiteralKind(sf, valueId) {
+                shape = SHAPE_STRING
+              }
+              value = run self.staticScalar(sf, valueId, slotTy)
+            }
+            let services = List<ServiceSlot>.asMutSlice(&mut self.services)
+            services[u32.toUsize(slot)].defaultValue = value
+            services[u32.toUsize(slot)].shape = shape
+            services[u32.toUsize(slot)].ty = slotTy
+            self.eliminatedOps = self.eliminatedOps + 1
+          }
+        }
+      }
+      if !handled {
+        let mut ty = self.annotationTy(sf, decl.b)
+        let mut shape = self.annotationShape(sf, decl.b)
+        let mut value = ConstVal.int(0)
+        let mut constKnown = false
+        let isClosure = isLambda(sf, init)
+        if init.isSome() && sf.arena.get(init).kind == KindObjectLiteralExpression {
+          if !self.literalFits(sf, init, shape) {
+            shape = self.shapeOfLiteral(sf, init)
+          }
+          value = ConstVal.int(u32.toI64(run self.staticObject(sf, init, shape)))
+        } else if isLambda(sf, init) {
+          // Module-level closure: a static record whose table slot the walker fills in.
+          let record = run self.staticAlloc(8)
+          run List<ClosurePatch>.append(&mut self.patches, ClosurePatch { slotAddr: record, lambda: init, isRecord: true })
+          value = ConstVal.int(u32.toI64(record))
+          constKnown = isConst
+        } else if init.isSome() && isStringLiteralKind(sf, init) {
+          value = ConstVal.int(u32.toI64(run self.internString(stringLiteralText(sf, init))))
+          constKnown = isConst
+          shape = SHAPE_STRING
+        } else if init.isSome() {
+          let empty = List<LocalVar>.make()
+          let folded = self.constEval(sf, init, &empty)
+          if folded.known {
+            value = folded
+            constKnown = isConst
+            // Like a local: `number` takes the initializer's type; only `f64` forces a type.
+            if ty != TY_F64 {
+              ty = folded.ty
+            }
+          } else {
+            run self.diag(sf, init, "module-level initializer is not a compile-time constant")
+          }
+        }
+        if ty == TY_F64 && value.ty == TY_I64 {
+          value = ConstVal.float(i64.toF64(value.i))
+        }
+        let closureResult = self.lambdaStructResult(sf, init)
+        let owned = run String.copy(name)
+        let slot = usize.toU32(List<ModuleGlobal>.length(&self.globals))
+        run List<ModuleGlobal>.append(&mut self.globals, ModuleGlobal {
+          name: move owned,
+          slot: slot,
+          ty: ty,
+          shape: shape,
+          init: value,
+          isConst: constKnown,
+          closure: isClosure,
+          retShape: closureResult,
+        })
+      }
+      d = d + 1
+    }
+  }
+
+  /// Folds a module-level scalar to its 64-bit static representation.
+  effect fn staticScalar(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ty: ValTy) -> i64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if isStringLiteralKind(sf, id) {
+      return u32.toI64(run self.internString(stringLiteralText(sf, id)))
+    }
+    let empty = List<LocalVar>.make()
+    let folded = self.constEval(sf, id, &empty)
+    if !folded.known {
+      run self.diag(sf, id, "static value is not a compile-time constant")
+      return 0
+    }
+    if ty == TY_F64 {
+      return u64.wrappingToI64(f64.toBits(folded.asF64()))
+    }
+    if folded.ty == TY_F64 {
+      return f64.toI64(folded.f)
+    }
+    return folded.i
+  }
+
+  /// Lays out a module-level object literal in static data. Returns its address.
+  effect fn staticObject(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, expectShape: i32) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let shape = if self.literalFits(sf, id, expectShape) { expectShape } else { self.shapeOfLiteral(sf, id) }
+    if shape < 0 {
+      run self.diag(sf, id, "object literal has no registered layout")
+      return 0
+    }
+    let byteSize = self.shapeFieldCount(shape) * 8
+    let addr = run self.staticAlloc(byteSize)
+    let mut p: u32 = 0
+    while p < node.list.count {
+      let prop = sf.arena.get(sf.arena.listAt(node.list, p))
+      let info = self.fieldOf(shape, sf.nodeText(prop.a))
+      let slotAddr = addr + info.index * 8
+      if prop.kind != KindPropertyAssignment {
+        run self.diag(sf, sf.arena.listAt(node.list, p), "shorthand property in a static object")
+      } else {
+        let value = unwrapParens(sf, prop.b)
+        if isLambda(sf, value) {
+          run List<ClosurePatch>.append(&mut self.patches, ClosurePatch { slotAddr: slotAddr, lambda: value, isRecord: false })
+        } else if sf.arena.get(value).kind == KindObjectLiteralExpression {
+          let nested = run self.staticObject(sf, value, info.shape)
+          self.staticWrite64(slotAddr, u32.toU64(nested))
+        } else if sf.nodeText(prop.a) == "_tag" && isStringLiteralKind(sf, value) {
+          let tagId = run self.registerTag(stringLiteralText(sf, value))
+          self.staticWrite64(slotAddr, u32.toU64(tagId))
+        } else {
+          let bits = run self.staticScalar(sf, value, info.ty)
+          self.staticWrite64(slotAddr, i64.wrappingToU64(bits))
+        }
+      }
+      p = p + 1
+    }
+    return addr
+  }
+
+  fn addLocalErr(self: &mut Self, fnIdx: u32, bits: u64) -> () {
+    let fns = List<FnSummary>.asMutSlice(&mut self.functions)
+    fns[u32.toUsize(fnIdx)].errSet = fns[u32.toUsize(fnIdx)].errSet | bits
+  }
+
+  fn addLocalEnv(self: &mut Self, fnIdx: u32, bits: u64) -> () {
+    let fns = List<FnSummary>.asMutSlice(&mut self.functions)
+    fns[u32.toUsize(fnIdx)].envSet = fns[u32.toUsize(fnIdx)].envSet | bits
+  }
+
+  /// Pass D walker: records what function `fnIdx` raises, reads, and calls under `id`. `errPass` and
+  /// `envPass` shrink inside handlers, so only escaping tags and services reach the summary.
+  effect fn summarize(
+    self: &mut Self,
+    sf: &SourceFile<'_>,
+    id: NodeId,
+    fnIdx: u32,
+    fnRoot: NodeId,
+    errPass: u64,
+    envPass: u64,
+    inScoped: bool,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return ()
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+
+    if k == KindBlock {
+      let mut s: u32 = 0
+      while s < node.list.count {
+        if tryPatternAt(sf, node.list, s) != 0 {
+          // `try` body: every tag is caught. `catch` body: failures escape normally.
+          run self.summarize(sf, sf.arena.listAt(node.list, s + 1), fnIdx, fnRoot, 0, envPass, inScoped)
+          run self.summarize(sf, sf.arena.listAt(node.list, s + 3), fnIdx, fnRoot, errPass, envPass, inScoped)
+          s = s + 4
+        } else {
+          run self.summarize(sf, sf.arena.listAt(node.list, s), fnIdx, fnRoot, errPass, envPass, inScoped)
+          s = s + 1
+        }
+      }
+      return ()
+    }
+
+    if k == KindThrowStatement {
+      run self.summarizeFail(sf, node.a, fnIdx, fnRoot, errPass)
+      run self.summarize(sf, node.a, fnIdx, fnRoot, errPass, envPass, inScoped)
+      return ()
+    }
+
+    if k == KindYieldExpression {
+      let fns = List<FnSummary>.asMutSlice(&mut self.functions)
+      fns[u32.toUsize(fnIdx)].isEffectGen = true
+    }
+
+    if k == KindArrowFunction || k == KindFunctionExpression {
+      // A lambda in value position is lifted to a closure. Its body runs when the closure is
+      // called, from an unknown context: attribute it to the closure node with nothing discharged.
+      let closureIdx = self.userFunctionCount
+      run self.summarize(sf, node.c, closureIdx, fnRoot, MASK_ALL, MASK_ALL, false)
+      return ()
+    }
+
+    if k == KindIdentifier {
+      let name = sf.nodeText(id)
+      // A local of the same name may shadow the service or function for part of the body. Scopes
+      // are not tracked here, so the global reading always counts: facts only over-approximate.
+      let svc = self.findService(name)
+      if svc >= 0 {
+        self.addLocalEnv(fnIdx, slotBit(i32.toU32(svc)) & envPass)
+      }
+      // A function used as a value (`Effect.map(eff, f)`, a handler, a finalizer) may be called
+      // right here, so it is an edge like a direct call.
+      let referenced = self.findFunc(name)
+      if referenced >= 0 {
+        run List<CallEdge>.append(&mut self.edges, CallEdge {
+          caller: fnIdx,
+          callee: i32.toU32(referenced),
+          errPass: errPass,
+          envPass: envPass,
+          inScoped: inScoped,
+        })
+        // As a closure value it can also be called from anywhere.
+        run List<CallEdge>.append(&mut self.edges, CallEdge {
+          caller: self.userFunctionCount,
+          callee: i32.toU32(referenced),
+          errPass: MASK_ALL,
+          envPass: MASK_ALL,
+          inScoped: false,
+        })
+      }
+      return ()
+    }
+
+    if k == KindCallExpression {
+      let intrinsic = self.intrinsicOf(sf, id)
+      if intrinsic != I_NONE {
+        let fns = List<FnSummary>.asMutSlice(&mut self.functions)
+        fns[u32.toUsize(fnIdx)].isEffectGen = true
+        let arg0 = if node.list.count >= 1 { sf.arena.listAt(node.list, 0) } else { NodeId.none() }
+        let arg1 = if node.list.count >= 2 { sf.arena.listAt(node.list, 1) } else { NodeId.none() }
+        let arg2 = if node.list.count >= 3 { sf.arena.listAt(node.list, 2) } else { NodeId.none() }
+        if intrinsic == I_FAIL {
+          run self.summarizeFail(sf, arg0, fnIdx, fnRoot, errPass)
+          run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          return ()
+        }
+        if intrinsic == I_CATCH_ALL {
+          run self.summarize(sf, arg0, fnIdx, fnRoot, 0, envPass, inScoped)
+          run self.summarizeInlined(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped, false)
+          return ()
+        }
+        if intrinsic == I_GEN || intrinsic == I_SYNC {
+          // A non-lambda argument is an effect value: the walker lowers it in place.
+          let body = unwrapParens(sf, arg0)
+          if isLambda(sf, body) {
+            run self.summarize(sf, sf.arena.get(body).c, fnIdx, fnRoot, errPass, envPass, inScoped)
+          } else {
+            run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          }
+          return ()
+        }
+        if intrinsic == I_MAP || intrinsic == I_TAP {
+          run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          run self.summarizeInlined(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped, true)
+          return ()
+        }
+        if intrinsic == I_CATCH_TAG {
+          let mut inner = errPass
+          if isStringLiteralKind(sf, arg1) {
+            let tagId = self.findTag(stringLiteralText(sf, arg1))
+            if tagId != 0 && tagId <= 63 {
+              inner = errPass & (tagBit(tagId) ^ MASK_ALL)
+            }
+          }
+          run self.summarize(sf, arg0, fnIdx, fnRoot, inner, envPass, inScoped)
+          run self.summarizeInlined(sf, arg2, fnIdx, fnRoot, errPass, envPass, inScoped, false)
+          return ()
+        }
+        if intrinsic == I_PROVIDE_SERVICE {
+          let svc = self.findService(sf.nodeText(arg1))
+          let mut inner = envPass
+          if svc >= 0 && svc < 63 {
+            inner = envPass & (slotBit(i32.toU32(svc)) ^ MASK_ALL)
+          }
+          run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, inner, inScoped)
+          run self.summarize(sf, arg2, fnIdx, fnRoot, errPass, envPass, inScoped)
+          return ()
+        }
+        if intrinsic == I_SCOPED {
+          run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, true)
+          // Closing the scope runs finalizers here. They are closures: their failures are
+          // discarded, but the services they read are read by this function.
+          run List<CallEdge>.append(&mut self.edges, CallEdge {
+            caller: fnIdx,
+            callee: self.userFunctionCount,
+            errPass: 0,
+            envPass: envPass,
+            inScoped: true,
+          })
+          return ()
+        }
+        if intrinsic == I_ACQUIRE_RELEASE || intrinsic == I_ADD_FINALIZER {
+          if !inScoped {
+            let fns2 = List<FnSummary>.asMutSlice(&mut self.functions)
+            fns2[u32.toUsize(fnIdx)].usesScope = true
+          }
+          // The finalizer is a closure value: a lambda goes to the closure node, a function name
+          // becomes an edge. Any other expression is evaluated right here to produce the closure,
+          // so its failures escape like any other argument's.
+          if intrinsic == I_ACQUIRE_RELEASE {
+            run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+            run self.summarize(sf, arg1, fnIdx, fnRoot, errPass, envPass, inScoped)
+          } else {
+            run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          }
+          return ()
+        }
+        if intrinsic == I_PROVIDE {
+          run self.summarize(sf, arg0, fnIdx, fnRoot, errPass, envPass, inScoped)
+          return ()
+        }
+        // Remaining intrinsics evaluate their arguments in place.
+        let mut a: u32 = 0
+        while a < node.list.count {
+          run self.summarize(sf, sf.arena.listAt(node.list, a), fnIdx, fnRoot, errPass, envPass, inScoped)
+          a = a + 1
+        }
+        return ()
+      }
+
+      // Classify the callee the way the walker does. A name that is also declared somewhere in
+      // this function may be the global or the local depending on scope, so both readings count.
+      let calleeId = unwrapParens(sf, node.a)
+      let callee = sf.arena.get(calleeId)
+      let mut direct: i32 = -1
+      let mut closureCall = true
+      if callee.kind == KindIdentifier {
+        let name = sf.nodeText(calleeId)
+        let shadowed = (run countDecls(sf, fnRoot, name)) > 0
+        direct = self.findFunc(name)
+        if !shadowed && (direct >= 0 || name == "Number" || name == "BigInt") {
+          closureCall = false
+        }
+      } else if callee.kind == KindPropertyAccessExpression && sf.arena.get(callee.a).kind == KindIdentifier
+        && sf.nodeText(callee.a) == "Math" && (run countDecls(sf, fnRoot, "Math")) == 0 {
+        closureCall = false
+      }
+      if direct >= 0 {
+        run List<CallEdge>.append(&mut self.edges, CallEdge {
+          caller: fnIdx,
+          callee: i32.toU32(direct),
+          errPass: errPass,
+          envPass: envPass,
+          inScoped: inScoped,
+        })
+      }
+      if closureCall {
+        // Closure call: the target is some lifted lambda or function value, so it is an edge to
+        // the closure node.
+        run List<CallEdge>.append(&mut self.edges, CallEdge {
+          caller: fnIdx,
+          callee: self.userFunctionCount,
+          errPass: errPass,
+          envPass: envPass,
+          inScoped: inScoped,
+        })
+        run self.summarize(sf, node.a, fnIdx, fnRoot, errPass, envPass, inScoped)
+      }
+      let mut a: u32 = 0
+      while a < node.list.count {
+        run self.summarize(sf, sf.arena.listAt(node.list, a), fnIdx, fnRoot, errPass, envPass, inScoped)
+        a = a + 1
+      }
+      return ()
+    }
+
+    let mut kids = List<NodeId>.make()
+    run valueChildren(sf, id, &mut kids)
+    let n = List<NodeId>.length(&kids)
+    let mut c: usize = 0
+    while c < n {
+      run self.summarize(sf, List<NodeId>.get(&kids, c), fnIdx, fnRoot, errPass, envPass, inScoped)
+      c = c + 1
+    }
+  }
+
+  effect fn summarizeFail(self: &mut Self, sf: &SourceFile<'_>, exprId: NodeId, fnIdx: u32, fnRoot: NodeId, errPass: u64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let site = self.classifyFail(sf, exprId)
+    let inner = unwrapParens(sf, exprId)
+    if site.kind == 0 && inner.isSome() && sf.arena.get(inner).kind == KindIdentifier
+      && (run countDecls(sf, fnRoot, sf.nodeText(inner))) > 0 {
+      // Re-raising a caught error binding keeps its original tag, which is unknown here.
+      self.addLocalErr(fnIdx, errPass)
+      return ()
+    }
+    if site.kind == 0 {
+      // An untagged failure of a struct takes its tag from the struct's `_tag` field at run time.
+      // Only a constant payload is known to be the plain `Error` tag.
+      let empty = List<LocalVar>.make()
+      if !self.constEval(sf, exprId, &empty).known {
+        self.addLocalErr(fnIdx, errPass)
+        return ()
+      }
+    }
+    let tagId = self.findTag(self.failTagName(sf, site))
+    self.addLocalErr(fnIdx, tagBit(tagId) & errPass)
+    if site.kind == 1 && inner.isSome() && sf.arena.get(inner).kind == KindCallExpression
+      && (run countDecls(sf, fnRoot, sf.nodeText(site.nameNode))) > 0 {
+      // `fail(Name(x))` where a local may shadow the tag: the walker then raises the untagged
+      // `Error` with the call's result, so both tags count.
+      let untagged = tagBit(self.findTag("Error"))
+      self.addLocalErr(fnIdx, untagged & errPass)
+    }
+  }
+
+  // ---- Stage 2: Link ----
+
+  /// Stage 2: fixed-point propagation of escaping error tags, required services, and scope use across
+  /// transitive callees, then assigns each function its `EffectTier`.
+  pub fn link(self: &mut Self) -> () {
+    let edgeCount = List<CallEdge>.length(&self.edges)
+    let mut changed = true
+    while changed {
+      changed = false
+      self.linkIterations = self.linkIterations + 1
+      let mut e: usize = 0
+      while e < edgeCount {
+        let edge = List<CallEdge>.get(&self.edges, e)
+        let fns = List<FnSummary>.asMutSlice(&mut self.functions)
+        let caller = u32.toUsize(edge.caller)
+        let callee = u32.toUsize(edge.callee)
+        let err = fns[caller].errSet | (fns[callee].errSet & edge.errPass)
+        let env = fns[caller].envSet | (fns[callee].envSet & edge.envPass)
+        let scope = fns[caller].usesScope || (fns[callee].usesScope && !edge.inScoped)
+        if err != fns[caller].errSet || env != fns[caller].envSet || scope != fns[caller].usesScope {
+          fns[caller].errSet = err
+          fns[caller].envSet = env
+          fns[caller].usesScope = scope
+          changed = true
+        }
+        e = e + 1
+      }
+    }
+    let fns = List<FnSummary>.asMutSlice(&mut self.functions)
+    let mut f: usize = 0
+    while f < fns.length {
+      fns[f].canFail = fns[f].errSet != 0
+      fns[f].usesEnv = fns[f].envSet != 0
+      fns[f].tier = if fns[f].canFail || fns[f].usesScope { TierSyncFail } else { TierPure }
+      f = f + 1
+    }
+  }
+}
+
+/// Whether `id` is a `x._tag` access.
+pub fn isTagAccess(sf: &SourceFile<'_>, id: NodeId) -> bool {
+  let inner = unwrapParens(sf, id)
+  if inner.isNone() {
+    return false
+  }
+  let node = sf.arena.get(inner)
+  return node.kind == KindPropertyAccessExpression && sf.nodeText(node.b) == "_tag"
+}
+
+fn foldInt(op: Kind, a: i64, b: i64) -> ConstVal {
+  if op == KindPlusToken { return ConstVal.int(i64.wrappingAdd(a, b)) }
+  if op == KindMinusToken { return ConstVal.int(i64.wrappingSubtract(a, b)) }
+  if op == KindAsteriskToken { return ConstVal.int(i64.wrappingMultiply(a, b)) }
+  if op == KindSlashToken || op == KindPercentToken {
+    // Keep the runtime trap for division by zero and for `i64.MIN / -1`.
+    if b == 0 || (a == i64.MIN && b == -1) {
+      return ConstVal.unknown()
+    }
+    if op == KindSlashToken {
+      return ConstVal.int(a / b)
+    }
+    return ConstVal.int(a % b)
+  }
+  if op == KindAmpersandToken { return ConstVal.int(a & b) }
+  if op == KindBarToken { return ConstVal.int(a | b) }
+  if op == KindCaretToken { return ConstVal.int(a ^ b) }
+  if op == KindLessThanLessThanToken { return ConstVal.int(i64.shiftLeft(a, b & 63)) }
+  if op == KindGreaterThanGreaterThanToken { return ConstVal.int(i64.shiftRight(a, b & 63)) }
+  if op == KindGreaterThanGreaterThanGreaterThanToken {
+    return ConstVal.int(u64.wrappingToI64(u64.shiftRight(i64.wrappingToU64(a), i64.wrappingToU64(b & 63))))
+  }
+  if op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken { return ConstVal.boolean(a == b) }
+  if op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken { return ConstVal.boolean(a != b) }
+  if op == KindLessThanToken { return ConstVal.boolean(a < b) }
+  if op == KindLessThanEqualsToken { return ConstVal.boolean(a <= b) }
+  if op == KindGreaterThanToken { return ConstVal.boolean(a > b) }
+  if op == KindGreaterThanEqualsToken { return ConstVal.boolean(a >= b) }
+  return ConstVal.unknown()
+}
+
+fn foldFloat(op: Kind, a: f64, b: f64) -> ConstVal {
+  if op == KindPlusToken { return ConstVal.float(a + b) }
+  if op == KindMinusToken { return ConstVal.float(a - b) }
+  if op == KindAsteriskToken { return ConstVal.float(a * b) }
+  if op == KindSlashToken { return ConstVal.float(a / b) }
+  if op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken { return ConstVal.boolean(a == b) }
+  if op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken { return ConstVal.boolean(a != b) }
+  if op == KindLessThanToken { return ConstVal.boolean(a < b) }
+  if op == KindLessThanEqualsToken { return ConstVal.boolean(a <= b) }
+  if op == KindGreaterThanToken { return ConstVal.boolean(a > b) }
+  if op == KindGreaterThanEqualsToken { return ConstVal.boolean(a >= b) }
+  return ConstVal.unknown()
+}
+
+test effect fn floatLiteralsParseCorrectlyRounded() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(isFloatLiteralText("1.5") && isFloatLiteralText("2e3"), "float literal forms")
+  run Testing.expect(!isFloatLiteralText("0xe5") && !isFloatLiteralText("42"), "integer literal forms")
+  run Testing.expect(f64.toBits(parseFloatLiteral("0.1")) == 0x3FB999999999999A, "0.1 is correctly rounded")
+  run Testing.expect(f64.toBits(parseFloatLiteral("1.7976931348623157e308")) == 0x7FEFFFFFFFFFFFFF, "f64 max")
+  run Testing.expect(parseFloatLiteral("1_000.5") == 1000.5, "separator fallback")
+  run Testing.expect(parseFloatLiteral("2.5e-3") == 0.0025, "negative exponent")
+}

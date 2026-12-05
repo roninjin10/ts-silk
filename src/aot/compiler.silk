@@ -1,16 +1,83 @@
 //! Phase 3: Bun-style 6-stage Effect.ts & VibeLang AOT compiler targeting WebAssembly bytecode.
 //!
 //! Pipeline (modeled on Bun AOT `Scan -> Link -> Plan -> Walk -> Emit -> Image` + VibeLang `vibelangaot`):
-//! 1. **Scan**: Per-function thin summaries (calls, Effect ops, `yield*` service reads, `Effect.fail`, `scoped`).
-//! 2. **Link**: Fixed-point call graph tiering (`Pure` vs `SyncFail`), closed-world `Layer.succeed` / `provideService`
-//!    promotion into fixed `$AppEnv` Wasm globals, integer error tag assignment (`1..N`).
-//! 3. **Plan**: Assigns Wasm global indices (`$err_tag`, `$err_val`, `$scope_depth`, `$env_slot_i`) and function indices.
-//! 4. **Walk**: Eliminates `Effect.gen` / `FiberImpl.runLoop` trampoline completely; lowers `yield* Effect.succeed`,
-//!    `yield* Effect.fail`, `yield* Service`, `Effect.catchAll`, `Effect.catchTag`, `Effect.provideService`,
-//!    `Effect.scoped`, arithmetic, comparisons, `if`/`else`, `while`, and recursion directly to Wasm instructions.
-//! 5. **Emit**: Encodes WebAssembly 1.0 binary via `aot.wasm_encoder.WasmModule`.
-//! 6. **Image**: Produces standalone `.wasm` bytes + `AotReport`.
+//! 1. **Scan** (`aot.facts`): per-function thin summaries, closed-world error tags, service slots,
+//!    struct layouts, module globals, static data, call edges.
+//! 2. **Link** (`aot.facts`): fixed-point call-graph propagation of escaping error tags (`CanFail`),
+//!    required services (`UsesEnv`), `UsesScope`, and the `Pure` / `SyncFail` tier.
+//! 3. **Plan**: Runtime ABI v2. Wasm globals `$err_tag`, `$err_val`, `$heap_ptr`, `$scope_sp`, one
+//!    global per promoted service and module binding; linear-memory layout (static data, LIFO finalizer
+//!    stack, bump heap from offset 4096); function indices; closure table.
+//! 4. **Walk**: lowers the AST straight to Wasm instructions. `Effect.gen` / `yield*` vanish; typed
+//!    failures become `$err_tag` + structured branches; handlers, scopes, and service overrides become
+//!    blocks; constants fold; dead branches drop; non-escaping objects become locals.
+//! 5. **Emit**: encodes the module via `aot.wasm_encoder.WasmModule`.
+//! 6. **Image**: appends static metadata (tag names, service names), runtime helpers, and ABI exports,
+//!    and returns the standalone `.wasm` bytes with an `AotOutput` report.
+//!
+//! Value model: every value is an `i64` (integers, booleans, pointers to structs, strings, closures)
+//! or an `f64`. A value is float-typed when it comes from a float literal, an `f64`-annotated binding,
+//! or arithmetic on one. Integer `/` truncates. `i64` widens to `f64` implicitly; `f64` narrows to
+//! `i64` only through `Math.trunc` / `floor` / `ceil` / `round`, and anywhere else it is a diagnostic.
+//!
+//! Anything the compiler cannot lower faithfully is reported in `AotOutput.diagnostics` (and in the
+//! `ts-silk.diagnostics` custom section) and lowered to a trap, never to a silently different value.
+//!
+//! Failure model: a failing function stores the tag in `$err_tag` and the payload in `$err_val`, then
+//! returns a dummy value. Call sites test `$err_tag` only when Link proved the callee can fail.
 
+import aot.facts {
+  Capture,
+  ClosurePatch,
+  ConstVal,
+  ErrorTag,
+  FailSite,
+  FnSummary,
+  ModuleGlobal,
+  ServiceSlot,
+  DATA_BASE,
+  FieldInfo,
+  I_ACQUIRE_RELEASE,
+  I_ADD_FINALIZER,
+  I_CATCH_ALL,
+  I_CATCH_TAG,
+  I_DIE,
+  I_FAIL,
+  I_GEN,
+  I_MAP,
+  I_NONE,
+  I_PROVIDE,
+  I_PROVIDE_SERVICE,
+  I_RUN,
+  I_SCOPED,
+  I_SUCCEED,
+  I_SYNC,
+  I_TAP,
+  LocalVar,
+  MASK_ALL,
+  ProgramFacts,
+  SHAPE_STRING,
+  TY_F64,
+  TY_I64,
+  TierPure,
+  ValTy,
+  assigns,
+  countDecls,
+  escapes,
+  isAssignKind,
+  isLambda,
+  isStringLiteralKind,
+  isTagAccess,
+  lambdaParamCount,
+  lambdaParamName,
+  slotBit,
+  stringLiteralText,
+  tagBit,
+  tryPatternAt,
+  unwrapEffect,
+  unwrapParens,
+  valueChildren,
+}
 import aot.wasm_encoder {
   ByteBuf,
   OP_BLOCK,
@@ -20,47 +87,87 @@ import aot.wasm_encoder {
   OP_DROP,
   OP_ELSE,
   OP_END,
+  OP_F64_ABS,
+  OP_F64_CEIL,
+  OP_F64_CONVERT_I64_S,
+  OP_F64_EQ,
+  OP_F64_GE,
+  OP_F64_SUB,
+  OP_F64_FLOOR,
+  OP_F64_LOAD,
+  OP_F64_MAX,
+  OP_F64_MIN,
+  OP_F64_NE,
+  OP_F64_NEG,
+  OP_F64_SQRT,
+  OP_F64_STORE,
+  OP_F64_TRUNC,
+  OP_F64_ADD,
   OP_GLOBAL_GET,
   OP_GLOBAL_SET,
   OP_I32_ADD,
-  OP_I32_CONST,
+  OP_I32_AND,
+  OP_I32_EQ,
   OP_I32_EQZ,
+  OP_I32_GE_U,
+  OP_I32_GT_U,
+  OP_I32_LE_U,
+  OP_I32_LOAD,
+  OP_I32_MUL,
+  OP_I32_SHL,
+  OP_I32_SHR_U,
   OP_I32_SUB,
-  OP_I64_ADD,
-  OP_I64_AND,
-  OP_I64_CONST,
-  OP_I64_DIV_S,
-  OP_I64_EQ,
-  OP_I64_EQZ,
+  OP_I32_WRAP_I64,
   OP_I64_EXTEND_I32_U,
-  OP_I64_GE_S,
   OP_I64_GT_S,
-  OP_I64_LE_S,
+  OP_I64_LOAD,
   OP_I64_LT_S,
-  OP_I64_MUL,
   OP_I64_NE,
-  OP_I64_OR,
-  OP_I64_REM_S,
+  OP_I64_STORE,
   OP_I64_SUB,
+  OP_I64_XOR,
   OP_IF,
   OP_LOCAL_GET,
   OP_LOCAL_SET,
+  OP_LOCAL_TEE,
   OP_LOOP,
+  OP_MEMORY_GROW,
+  OP_MEMORY_SIZE,
   OP_RETURN,
+  OP_SELECT,
+  OP_UNREACHABLE,
+  SEC_DATA,
+  SEC_ELEMENT,
+  SEC_TABLE,
+  WASM_F64,
   WASM_I32,
   WASM_I64,
   WASM_VOID,
   WasmModule,
+  findSection,
 }
-import ast.ast { NodeId, SourceFile }
+import ast.ast { NodeId, NodeList, SourceFile }
 import ast.kind {
+  Kind,
+  KindBigIntLiteral,
+  KindFalseKeyword,
+  KindNullKeyword,
+  KindNumericLiteral,
+  KindTrueKeyword,
   KindAmpersandAmpersandToken,
+  KindAmpersandToken,
+  KindArrowFunction,
+  KindAsteriskEqualsToken,
   KindAsteriskToken,
+  KindAwaitExpression,
   KindBarBarToken,
+  KindBarToken,
   KindBinaryExpression,
   KindBlock,
   KindCallExpression,
+  KindCaretToken,
   KindConditionalExpression,
+  KindEmptyStatement,
   KindEqualsEqualsEqualsToken,
   KindEqualsEqualsToken,
   KindEqualsToken,
@@ -68,72 +175,84 @@ import ast.kind {
   KindExclamationEqualsToken,
   KindExclamationToken,
   KindExpressionStatement,
-  KindFalseKeyword,
   KindFunctionDeclaration,
   KindFunctionExpression,
   KindGreaterThanEqualsToken,
+  KindGreaterThanGreaterThanGreaterThanToken,
+  KindGreaterThanGreaterThanToken,
   KindGreaterThanToken,
   KindIdentifier,
   KindIfStatement,
+  KindImportDeclaration,
+  KindInterfaceDeclaration,
   KindLessThanEqualsToken,
+  KindLessThanLessThanToken,
   KindLessThanToken,
+  KindMinusEqualsToken,
+  KindMinusMinusToken,
   KindMinusToken,
-  KindNumericLiteral,
+  KindObjectLiteralExpression,
   KindParenthesizedExpression,
   KindPercentToken,
+  KindPlusEqualsToken,
+  KindPlusPlusToken,
   KindPlusToken,
   KindPrefixUnaryExpression,
   KindPropertyAccessExpression,
+  KindQuestionQuestionToken,
   KindReturnStatement,
+  KindShorthandPropertyAssignment,
+  KindSlashEqualsToken,
   KindSlashToken,
   KindThrowStatement,
-  KindTrueKeyword,
+  KindTildeToken,
+  KindTypeAliasDeclaration,
   KindVariableStatement,
   KindWhileStatement,
   KindYieldExpression,
 }
-import ast.modifierflags { ModifierFlagsExport }
-import jsnum.jsnum { parseIntegerLiteral }
+import ast.nodeflags { NodeFlagsConst }
 import parser.parser { Parser }
 import silk.collections.list { List }
 import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f64
 import silk.num.i32
+import silk.num.i64
 import silk.num.u32
 import silk.num.usize
 import silk.testing.testing { AssertionError, Testing }
 import silk.text.string { String }
 
-// Reserved Wasm global indices (Runtime ABI v1)
+// ---- Runtime ABI v2 ----
+
+/// `i32`: `0` on success, otherwise the error tag id (`1..N`) of the pending typed failure.
 pub const GLOBAL_ERR_TAG: u32 = 0
+/// `i64`: payload of the pending typed failure (a scalar or a pointer to the error struct).
 pub const GLOBAL_ERR_VAL: u32 = 1
-pub const GLOBAL_SCOPE_DEPTH: u32 = 2
-pub const GLOBAL_ENV_BASE: u32 = 3
+/// `i32`: bump allocator cursor. Starts at the heap base (`4096` unless static data needs more).
+pub const GLOBAL_HEAP_PTR: u32 = 2
+/// `i32`: top of the LIFO finalizer stack in linear memory.
+pub const GLOBAL_SCOPE_SP: u32 = 3
+/// First promoted service slot (`$AppEnv`). Module globals follow the service slots.
+pub const GLOBAL_ENV_BASE: u32 = 4
 
-pub type EffectTier = u32
-pub const TierPure: EffectTier = 0
-pub const TierSyncFail: EffectTier = 1
+/// Lowest heap base. The heap starts here unless static data and the finalizer stack need more room.
+pub const HEAP_BASE_MIN: u32 = 4096
+/// Minimum finalizer-stack capacity in bytes (128 pending finalizers).
+pub const SCOPE_STACK_MIN_BYTES: u32 = 2048
+/// One finalizer entry: `[closure: i64][resource: i64]`.
+pub const SCOPE_ENTRY_BYTES: u32 = 16
 
-/// Stage 1 thin summary for one function declaration.
-pub struct FnSummary {
-  pub name: String,
-  pub nodeId: NodeId,
-  pub paramCount: u32,
-  pub exported: bool,
-  pub isEffectGen: bool,
-  pub canFail: bool,
-  pub usesEnv: bool,
-  pub usesScope: bool,
-  pub tier: EffectTier,
-  pub wasmFuncIdx: u32,
-}
+/// Every closure has the signature `(closure, a0, a1, a2, a3) -> i64`. Call sites pad missing
+/// arguments with 0, so a closure may be called with fewer arguments than it declares.
+pub const CLOSURE_ARGS: u32 = 4
 
-/// Stage 2 closed-world promoted service slot (`Context.Service` / `Layer.succeed`).
-pub struct ServiceSlot {
-  pub name: String,
-  pub globalIdx: u32,
-  pub defaultValue: i64,
-}
+const FN_ALLOC: u32 = 0
+const FN_SCOPE_PUSH: u32 = 1
+const FN_SCOPE_CLOSE: u32 = 2
+const FN_USER_BASE: u32 = 3
 
 /// Stage 6 compilation report + generated WebAssembly binary.
 pub struct AotOutput {
@@ -143,142 +262,3106 @@ pub struct AotOutput {
   pub syncFailCount: u32,
   pub eliminatedEffectOps: u32,
   pub promotedServiceSlots: u32,
+  /// Size of the closed-world error tag registry (`N` in `1..N`).
+  pub errorTagCount: u32,
+  /// Passes the Link fixed point needed to converge.
+  pub linkIterations: u32,
+  pub foldedConstants: u32,
+  pub deadBranches: u32,
+  /// `$err_tag` tests skipped because Link proved the callee cannot fail.
+  pub elidedErrorChecks: u32,
+  /// Object literals replaced by locals because they never escape.
+  pub scalarReplacedObjects: u32,
+  pub liftedClosures: u32,
+  pub staticDataBytes: u32,
+  pub heapBase: u32,
+  /// Constructs the compiler could not lower. Each one traps at run time if reached.
+  pub diagnostics: List<String>,
 }
 
-struct LocalVar {
-  name: String,
+/// Static type and struct layout of a lowered expression.
+struct Val {
+  ty: ValTy,
+  shape: i32,
+}
+
+impl Copy for Val {}
+
+struct VarInfo {
   index: u32,
+  ty: ValTy,
+  shape: i32,
+  scalarObject: bool,
+  constant: ConstVal,
+  errTagLocal: i32,
+  closure: bool,
+  retShape: i32,
+}
+
+impl Copy for VarInfo {}
+
+/// Where `return` or a failure transfers control: the Wasm function, or an enclosing block.
+struct Target {
+  depth: u32,
+  isFunction: bool,
+  resLocal: i32,
+  resTy: ValTy,
+  resShape: i32,
+}
+
+impl Copy for Target {}
+
+struct LoopTarget {
+  breakDepth: u32,
+  continueDepth: u32,
+}
+
+impl Copy for LoopTarget {}
+
+struct Adapter {
+  fnIdx: u32,
+  ptr: u32,
+}
+
+impl Copy for Adapter {}
+
+/// Predicted type of a binding declared inside a body whose result type is being inferred.
+struct TypeHint {
+  nameNode: NodeId,
+  ty: ValTy,
+  shape: i32,
+}
+
+impl Copy for TypeHint {}
+
+fn wasmTy(ty: ValTy) -> u8 {
+  if ty == TY_F64 {
+    return WASM_F64
+  }
+  return WASM_I64
+}
+
+fn joinTy(a: ValTy, b: ValTy) -> ValTy {
+  if a == TY_F64 || b == TY_F64 {
+    return TY_F64
+  }
+  return TY_I64
+}
+
+fn isCompareKind(op: Kind) -> bool {
+  return op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken
+    || op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken
+    || op == KindLessThanToken || op == KindLessThanEqualsToken
+    || op == KindGreaterThanToken || op == KindGreaterThanEqualsToken
+}
+
+fn isBitwiseKind(op: Kind) -> bool {
+  return op == KindAmpersandToken || op == KindBarToken || op == KindCaretToken
+    || op == KindLessThanLessThanToken || op == KindGreaterThanGreaterThanToken
+    || op == KindGreaterThanGreaterThanGreaterThanToken
+}
+
+/// Wasm opcode for a comparison, or `0`.
+fn compareOpcode(op: Kind, ty: ValTy) -> u8 {
+  if ty == TY_F64 {
+    if op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken { return 0x61 }
+    if op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken { return 0x62 }
+    if op == KindLessThanToken { return 0x63 }
+    if op == KindGreaterThanToken { return 0x64 }
+    if op == KindLessThanEqualsToken { return 0x65 }
+    if op == KindGreaterThanEqualsToken { return 0x66 }
+    return 0
+  }
+  if op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken { return 0x51 }
+  if op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken { return 0x52 }
+  if op == KindLessThanToken { return 0x53 }
+  if op == KindGreaterThanToken { return 0x55 }
+  if op == KindLessThanEqualsToken { return 0x57 }
+  if op == KindGreaterThanEqualsToken { return 0x59 }
+  return 0
+}
+
+/// Wasm opcode for an arithmetic or bitwise operator, or `0` when the type has no such instruction.
+fn arithOpcode(op: Kind, ty: ValTy) -> u8 {
+  if ty == TY_F64 {
+    if op == KindPlusToken { return 0xA0 }
+    if op == KindMinusToken { return 0xA1 }
+    if op == KindAsteriskToken { return 0xA2 }
+    if op == KindSlashToken { return 0xA3 }
+    return 0
+  }
+  if op == KindPlusToken { return 0x7C }
+  if op == KindMinusToken { return 0x7D }
+  if op == KindAsteriskToken { return 0x7E }
+  if op == KindSlashToken { return 0x7F }
+  if op == KindPercentToken { return 0x81 }
+  if op == KindAmpersandToken { return 0x83 }
+  if op == KindBarToken { return 0x84 }
+  if op == KindCaretToken { return 0x85 }
+  if op == KindLessThanLessThanToken { return 0x86 }
+  if op == KindGreaterThanGreaterThanToken { return 0x87 }
+  if op == KindGreaterThanGreaterThanGreaterThanToken { return 0x88 }
+  return 0
+}
+
+/// `+=` -> `+`, and so on. `=` maps to itself.
+fn compoundBase(op: Kind) -> Kind {
+  if op == KindPlusEqualsToken { return KindPlusToken }
+  if op == KindMinusEqualsToken { return KindMinusToken }
+  if op == KindAsteriskEqualsToken { return KindAsteriskToken }
+  if op == KindSlashEqualsToken { return KindSlashToken }
+  return KindEqualsToken
+}
+
+/// Per-function lowering state: lexical bindings, Wasm locals, instruction bytes, and branch targets.
+struct FnCtx {
+  vars: List<LocalVar>,
+  localTypes: List<u8>,
+  paramCount: u32,
+  body: ByteBuf,
+  depth: u32,
+  retTargets: List<Target>,
+  failTargets: List<Target>,
+  loops: List<LoopTarget>,
+  resultTy: ValTy,
+  /// Struct layout of the declared result, or `-1`.
+  resultShape: i32,
+  /// The expression most recently lowered: where a conversion diagnostic points.
+  site: NodeId,
+  root: NodeId,
+}
+
+impl FnCtx {
+  effect fn make(resultTy: ValTy, root: NodeId) -> FnCtx
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut ctx = FnCtx {
+      vars: List<LocalVar>.make(),
+      localTypes: List<u8>.make(),
+      paramCount: 0,
+      body: ByteBuf.make(),
+      depth: 0,
+      retTargets: List<Target>.make(),
+      failTargets: List<Target>.make(),
+      loops: List<LoopTarget>.make(),
+      resultTy: resultTy,
+      resultShape: -1,
+      site: NodeId.none(),
+      root: root,
+    }
+    let fnTarget = Target { depth: 0, isFunction: true, resLocal: -1, resTy: resultTy, resShape: -1 }
+    run List<Target>.append(&mut ctx.retTargets, fnTarget)
+    run List<Target>.append(&mut ctx.failTargets, fnTarget)
+    return move ctx
+  }
+
+  effect fn newLocal(self: &mut Self, wasmType: u8) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = usize.toU32(List<u8>.length(&self.localTypes))
+    run List<u8>.append(&mut self.localTypes, wasmType)
+    return idx
+  }
+
+  /// Binds `name` to an existing Wasm local.
+  effect fn bind(self: &mut Self, name: string, index: u32, ty: ValTy, shape: i32, errTagLocal: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let owned = run String.copy(name)
+    run List<LocalVar>.append(&mut self.vars, LocalVar {
+      name: move owned,
+      index: index,
+      ty: ty,
+      shape: shape,
+      scalarObject: false,
+      constant: ConstVal.unknown(),
+      errTagLocal: errTagLocal,
+      closure: false,
+      retShape: -1,
+    })
+  }
+
+  /// Marks the most recent binding as holding a closure that returns a struct of layout `retShape`
+  /// (`-1` when unknown).
+  fn markClosure(self: &mut Self, retShape: i32) -> () {
+    let vars = List<LocalVar>.asMutSlice(&mut self.vars)
+    vars[vars.length - 1].closure = true
+    vars[vars.length - 1].retShape = retShape
+  }
+
+  /// Allocates a Wasm local and binds `name` to it.
+  effect fn declare(self: &mut Self, name: string, ty: ValTy, shape: i32) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = run self.newLocal(wasmTy(ty))
+    run self.bind(name, idx, ty, shape, -1)
+    return idx
+  }
+
+  /// Index into `vars` of the innermost binding of `name`, or `-1`.
+  fn find(self: &Self, name: string) -> i32 {
+    let slice = List<LocalVar>.asSlice(&self.vars)
+    let mut i = slice.length
+    while i > 0 {
+      i = i - 1
+      if String.view(&slice[i].name) == name {
+        return usize.toI32(i)
+      }
+    }
+    return -1
+  }
+
+  fn info(self: &Self, varIndex: i32) -> VarInfo {
+    let slice = List<LocalVar>.asSlice(&self.vars)
+    let v = i32.toUsize(varIndex)
+    return VarInfo {
+      index: slice[v].index,
+      ty: slice[v].ty,
+      shape: slice[v].shape,
+      scalarObject: slice[v].scalarObject,
+      constant: slice[v].constant,
+      errTagLocal: slice[v].errTagLocal,
+      closure: slice[v].closure,
+      retShape: slice[v].retShape,
+    }
+  }
+
+  fn retTop(self: &Self) -> Target {
+    return List<Target>.get(&self.retTargets, List<Target>.length(&self.retTargets) - 1)
+  }
+
+  fn failTop(self: &Self) -> Target {
+    return List<Target>.get(&self.failTargets, List<Target>.length(&self.failTargets) - 1)
+  }
+
+  effect fn op(self: &mut Self, opcode: u8) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.push(opcode)
+  }
+
+  effect fn op1(self: &mut Self, opcode: u8, index: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.op1(opcode, index)
+  }
+
+  effect fn i32c(self: &mut Self, value: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.i32Const(value)
+  }
+
+  effect fn u32c(self: &mut Self, value: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.i32Const(u32.wrappingToI32(value))
+  }
+
+  effect fn i64c(self: &mut Self, value: i64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.i64Const(value)
+  }
+
+  effect fn zero(self: &mut Self, ty: ValTy) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if ty == TY_F64 {
+      run self.body.f64Const(0)
+    } else {
+      run self.body.i64Const(0)
+    }
+  }
+
+  effect fn constant(self: &mut Self, value: ConstVal) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if value.ty == TY_F64 {
+      run self.body.f64Const(f64.toBits(value.f))
+    } else {
+      run self.body.i64Const(value.i)
+    }
+  }
+
+  /// Converts the value on the stack from `from` to `to`.
+  effect fn coerce(self: &mut Self, from: ValTy, to: ValTy) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if from == to {
+      return ()
+    }
+    if to == TY_F64 {
+      run self.body.push(OP_F64_CONVERT_I64_S)
+    } else {
+      run self.body.truncSatF64ToI64()
+    }
+  }
+
+  /// Turns the value on the stack into an `i32` truth flag. `0` and `NaN` are falsy.
+  effect fn truthy(self: &mut Self, ty: ValTy) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if ty == TY_F64 {
+      let tmp = run self.newLocal(WASM_F64)
+      run self.body.op1(OP_LOCAL_TEE, tmp)
+      run self.body.f64Const(0)
+      run self.body.push(OP_F64_NE)
+      run self.body.op1(OP_LOCAL_GET, tmp)
+      run self.body.op1(OP_LOCAL_GET, tmp)
+      run self.body.push(OP_F64_EQ)
+      run self.body.push(OP_I32_AND)
+    } else {
+      run self.body.i64Const(0)
+      run self.body.push(OP_I64_NE)
+    }
+  }
+
+  /// Loads the 8-byte field `index` through the `i32` address on the stack.
+  effect fn loadField(self: &mut Self, ty: ValTy, index: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.memOp(if ty == TY_F64 { OP_F64_LOAD } else { OP_I64_LOAD }, 3, index * 8)
+  }
+
+  effect fn storeField(self: &mut Self, ty: ValTy, index: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.memOp(if ty == TY_F64 { OP_F64_STORE } else { OP_I64_STORE }, 3, index * 8)
+  }
+
+  effect fn openBlock(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.push(OP_BLOCK)
+    run self.body.push(WASM_VOID)
+    self.depth = self.depth + 1
+  }
+
+  effect fn openLoop(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.push(OP_LOOP)
+    run self.body.push(WASM_VOID)
+    self.depth = self.depth + 1
+  }
+
+  effect fn openIf(self: &mut Self, blockType: u8) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.push(OP_IF)
+    run self.body.push(blockType)
+    self.depth = self.depth + 1
+  }
+
+  effect fn elseArm(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.push(OP_ELSE)
+  }
+
+  effect fn end(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.body.push(OP_END)
+    self.depth = self.depth - 1
+  }
+
+  /// Branches to the end of the block opened at `targetDepth`.
+  effect fn br(self: &mut Self, targetDepth: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let relative = self.depth - targetDepth
+    run self.body.op1(OP_BR, relative)
+  }
+
+  effect fn brIf(self: &mut Self, targetDepth: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let relative = self.depth - targetDepth
+    run self.body.op1(OP_BR_IF, relative)
+  }
+
+  fn popRet(self: &mut Self) -> () {
+    let n = List<Target>.length(&self.retTargets)
+    List<Target>.truncate(&mut self.retTargets, n - 1)
+  }
+
+  fn setRetTop(self: &mut Self, target: Target) -> () {
+    let n = List<Target>.length(&self.retTargets)
+    List<Target>.set(&mut self.retTargets, n - 1, target)
+  }
+
+  fn popLoop(self: &mut Self) -> () {
+    let n = List<LoopTarget>.length(&self.loops)
+    List<LoopTarget>.truncate(&mut self.loops, n - 1)
+  }
+
+  effect fn zeroResult(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ty = self.resultTy
+    run self.zero(ty)
+  }
+
+  /// Opens a block that failures inside it branch out of.
+  effect fn openFailBlock(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.openBlock()
+    run List<Target>.append(&mut self.failTargets, Target {
+      depth: self.depth,
+      isFunction: false,
+      resLocal: -1,
+      resTy: TY_I64,
+      resShape: -1,
+    })
+  }
+
+  effect fn closeFailBlock(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let n = List<Target>.length(&self.failTargets)
+    List<Target>.truncate(&mut self.failTargets, n - 1)
+    run self.end()
+  }
+
+  /// Unconditional transfer to the innermost failure target. `$err_tag` is already set.
+  effect fn jumpFail(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let top = self.failTop()
+    if top.isFunction {
+      run self.zeroResult()
+      run self.op(OP_RETURN)
+    } else {
+      run self.br(top.depth)
+    }
+  }
+
+  /// Transfers to the innermost failure target when `$err_tag != 0`.
+  effect fn failCheck(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let top = self.failTop()
+    run self.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
+    if top.isFunction {
+      run self.openIf(WASM_VOID)
+      run self.zeroResult()
+      run self.op(OP_RETURN)
+      run self.end()
+    } else {
+      run self.brIf(top.depth)
+    }
+  }
 }
 
 /// Whole-program Effect.ts & VibeLang AOT compiler state.
 pub struct AotCompiler {
-  pub functions: List<FnSummary>,
-  pub services: List<ServiceSlot>,
-  pub eliminatedOps: u32,
+  pub facts: ProgramFacts,
+  pub module: WasmModule,
+  pub foldedConstants: u32,
+  pub deadBranches: u32,
+  pub elidedChecks: u32,
+  pub scalarReplaced: u32,
+  pub liftedClosures: u32,
+  adapters: List<Adapter>,
+  hints: List<TypeHint>,
 }
 
 impl AotCompiler {
   pub fn make() -> AotCompiler {
     return AotCompiler {
-      functions: List<FnSummary>.make(),
-      services: List<ServiceSlot>.make(),
-      eliminatedOps: 0,
+      facts: ProgramFacts.make(),
+      module: WasmModule.make(),
+      foldedConstants: 0,
+      deadBranches: 0,
+      elidedChecks: 0,
+      scalarReplaced: 0,
+      liftedClosures: 0,
+      adapters: List<Adapter>.make(),
+      hints: List<TypeHint>.make(),
     }
   }
 
-  fn findFuncIndex(self: &Self, name: string) -> i32 {
-    let slice = List<FnSummary>.asSlice(&self.functions)
-    let mut i: usize = 0
-    while i < slice.length {
-      if String.view(&slice[i].name) == name {
-        return usize.toI32(i)
+  fn serviceGlobal(self: &Self, slot: u32) -> u32 {
+    return GLOBAL_ENV_BASE + slot
+  }
+
+  fn moduleGlobal(self: &Self, slot: u32) -> u32 {
+    return GLOBAL_ENV_BASE + usize.toU32(List<ServiceSlot>.length(&self.facts.services)) + slot
+  }
+
+  /// Whether any closure in the program can leave a finalizer pending.
+  fn closureUsesScope(self: &Self) -> bool {
+    return List<FnSummary>.asSlice(&self.facts.functions)[self.facts.closureNode()].usesScope
+  }
+
+  /// Whether any closure in the program can end in a typed failure.
+  fn closureCanFail(self: &Self) -> bool {
+    return List<FnSummary>.asSlice(&self.facts.functions)[self.facts.closureNode()].canFail
+  }
+
+  // ---- Static typing helpers (no code is emitted) ----
+
+  /// Struct layout of `id` without lowering it, or `-1`.
+  fn shapeOf(self: &Self, sf: &SourceFile<'_>, id: NodeId, ctx: &FnCtx) -> i32 {
+    let inner = unwrapEffect(sf, id)
+    if inner.isNone() {
+      return -1
+    }
+    let node = sf.arena.get(inner)
+    let k = node.kind
+    if k == KindObjectLiteralExpression {
+      return self.facts.shapeOfLiteral(sf, inner)
+    }
+    if isStringLiteralKind(sf, inner) {
+      return SHAPE_STRING
+    }
+    if k == KindIdentifier {
+      let name = sf.nodeText(inner)
+      let hints = List<TypeHint>.asSlice(&self.hints)
+      let mut h = hints.length
+      while h > 0 {
+        h = h - 1
+        if sf.nodeText(hints[h].nameNode) == name {
+          return hints[h].shape
+        }
       }
-      i = i + 1
+      let vi = ctx.find(name)
+      if vi >= 0 {
+        return ctx.info(vi).shape
+      }
+      let g = self.facts.findGlobal(name)
+      if g >= 0 {
+        return List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].shape
+      }
+      let svc = self.facts.findService(name)
+      if svc >= 0 {
+        return List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].shape
+      }
+      return -1
+    }
+    if k == KindPropertyAccessExpression {
+      return self.fieldOfAccess(sf, inner, ctx).shape
+    }
+    if k == KindConditionalExpression {
+      // Known only when both arms agree.
+      let whenTrue = self.shapeOf(sf, node.b, ctx)
+      if whenTrue == self.shapeOf(sf, node.c, ctx) {
+        return whenTrue
+      }
+      return -1
+    }
+    if k == KindCallExpression {
+      let intrinsic = self.facts.intrinsicOf(sf, inner)
+      if intrinsic == I_SUCCEED || intrinsic == I_SCOPED || intrinsic == I_PROVIDE_SERVICE
+        || intrinsic == I_PROVIDE || intrinsic == I_RUN || intrinsic == I_TAP
+        || intrinsic == I_ACQUIRE_RELEASE {
+        if node.list.count >= 1 {
+          return self.shapeOf(sf, sf.arena.listAt(node.list, 0), ctx)
+        }
+        return -1
+      }
+      if (intrinsic == I_GEN || intrinsic == I_SYNC) && node.list.count >= 1 {
+        let lambda = unwrapParens(sf, sf.arena.listAt(node.list, 0))
+        if isLambda(sf, lambda) && sf.arena.get(sf.arena.get(lambda).c).kind != KindBlock {
+          return self.shapeOf(sf, sf.arena.get(lambda).c, ctx)
+        }
+        return -1
+      }
+      if intrinsic == I_NONE && sf.arena.get(node.a).kind == KindIdentifier {
+        let name = sf.nodeText(node.a)
+        if ctx.find(name) < 0 {
+          let fi = self.facts.findFunc(name)
+          if fi >= 0 {
+            return List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(fi)].retShape
+          }
+        }
+        return self.closureResultShape(sf, node.a, ctx)
+      }
     }
     return -1
   }
 
-  fn findServiceGlobal(self: &Self, name: string) -> i32 {
-    let slice = List<ServiceSlot>.asSlice(&self.services)
-    let mut i: usize = 0
-    while i < slice.length {
-      if String.view(&slice[i].name) == name {
-        return u32.toI32(slice[i].globalIdx)
-      }
-      i = i + 1
+  /// Resolves the field read by property access `id`.
+  fn fieldOfAccess(self: &Self, sf: &SourceFile<'_>, id: NodeId, ctx: &FnCtx) -> FieldInfo {
+    let node = sf.arena.get(id)
+    let name = sf.nodeText(node.b)
+    let baseShape = self.shapeOf(sf, node.a, ctx)
+    let known = self.facts.fieldOf(baseShape, name)
+    if known.found {
+      return known
     }
-    return -1
+    return self.facts.fieldAnyShape(name)
   }
 
-  effect fn ensureService(self: &mut Self, name: string, defaultValue: i64) -> u32
+  /// Static type of `id` without lowering it. Lowering coerces to this type where the two could differ.
+  effect fn typeOf(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &FnCtx) -> ValTy
     ! OutOfMemoryError
     ? &mut Allocator {
-    let existing = self.findServiceGlobal(name)
-    if existing >= 0 {
-      return i32.toU32(existing)
+    if id.isNone() {
+      return TY_I64
     }
-    let idx = GLOBAL_ENV_BASE + usize.toU32(List<ServiceSlot>.length(&self.services))
-    let owned = run String.copy(name)
-    run List<ServiceSlot>.append(&mut self.services, ServiceSlot {
-      name: move owned,
-      globalIdx: idx,
-      defaultValue: defaultValue,
-    })
-    return idx
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindIdentifier {
+      // Bindings of a body under inference shadow everything else.
+      let name = sf.nodeText(id)
+      let hints = List<TypeHint>.asSlice(&self.hints)
+      let mut h = hints.length
+      while h > 0 {
+        h = h - 1
+        if sf.nodeText(hints[h].nameNode) == name {
+          return hints[h].ty
+        }
+      }
+    }
+    let folded = self.facts.constEval(sf, id, &ctx.vars)
+    if folded.known {
+      return folded.ty
+    }
+    if k == KindParenthesizedExpression || k == KindYieldExpression || k == KindAwaitExpression {
+      return run self.typeOf(sf, node.a, ctx)
+    }
+    if k == KindIdentifier {
+      let name = sf.nodeText(id)
+      let vi = ctx.find(name)
+      if vi >= 0 {
+        return ctx.info(vi).ty
+      }
+      let g = self.facts.findGlobal(name)
+      if g >= 0 {
+        return List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].ty
+      }
+      let svc = self.facts.findService(name)
+      if svc >= 0 {
+        return List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].ty
+      }
+      if name == "NaN" || name == "Infinity" {
+        return TY_F64
+      }
+      return TY_I64
+    }
+    if k == KindPrefixUnaryExpression {
+      if node.operatorKind == KindMinusToken || node.operatorKind == KindPlusToken
+        || node.operatorKind == KindPlusPlusToken || node.operatorKind == KindMinusMinusToken {
+        return run self.typeOf(sf, node.a, ctx)
+      }
+      return TY_I64
+    }
+    if k == KindConditionalExpression {
+      let whenTrue = run self.typeOf(sf, node.b, ctx)
+      let whenFalse = run self.typeOf(sf, node.c, ctx)
+      return joinTy(whenTrue, whenFalse)
+    }
+    if k == KindBinaryExpression {
+      let op = node.operatorKind
+      if isAssignKind(op) {
+        return run self.typeOf(sf, node.a, ctx)
+      }
+      if isCompareKind(op) || isBitwiseKind(op) || op == KindPercentToken {
+        return TY_I64
+      }
+      if op == KindQuestionQuestionToken {
+        return run self.typeOf(sf, node.a, ctx)
+      }
+      let left = run self.typeOf(sf, node.a, ctx)
+      let right = run self.typeOf(sf, node.b, ctx)
+      return joinTy(left, right)
+    }
+    if k == KindPropertyAccessExpression {
+      let base = unwrapParens(sf, node.a)
+      if sf.arena.get(base).kind == KindIdentifier && sf.nodeText(base) == "Math" && ctx.find("Math") < 0 {
+        return TY_F64
+      }
+      if sf.nodeText(node.b) == "_tag" {
+        return TY_I64
+      }
+      return self.fieldOfAccess(sf, id, ctx).ty
+    }
+    if k == KindCallExpression {
+      let intrinsic = self.facts.intrinsicOf(sf, id)
+      let arg0 = if node.list.count >= 1 { sf.arena.listAt(node.list, 0) } else { NodeId.none() }
+      let arg1 = if node.list.count >= 2 { sf.arena.listAt(node.list, 1) } else { NodeId.none() }
+      let arg2 = if node.list.count >= 3 { sf.arena.listAt(node.list, 2) } else { NodeId.none() }
+      if intrinsic == I_SUCCEED || intrinsic == I_SCOPED || intrinsic == I_PROVIDE_SERVICE
+        || intrinsic == I_PROVIDE || intrinsic == I_RUN || intrinsic == I_TAP {
+        return run self.typeOf(sf, arg0, ctx)
+      }
+      if intrinsic == I_GEN || intrinsic == I_SYNC {
+        let lambda = unwrapParens(sf, arg0)
+        if isLambda(sf, lambda) {
+          return run self.lambdaResultTy(sf, lambda, ctx, TY_I64, -1)
+        }
+        return run self.typeOf(sf, arg0, ctx)
+      }
+      if intrinsic == I_CATCH_ALL || intrinsic == I_CATCH_TAG {
+        let handler = if intrinsic == I_CATCH_ALL { arg1 } else { arg2 }
+        let mut payloadShape: i32 = -1
+        if intrinsic == I_CATCH_TAG && isStringLiteralKind(sf, arg1) {
+          payloadShape = self.facts.tagShape(self.facts.findTag(stringLiteralText(sf, arg1)))
+        }
+        let operandTy = run self.typeOf(sf, arg0, ctx)
+        let handlerTy = run self.applyResultTy(sf, handler, ctx, TY_I64, payloadShape, false)
+        return joinTy(operandTy, handlerTy)
+      }
+      if intrinsic == I_MAP {
+        let argTy = run self.typeOf(sf, arg0, ctx)
+        let argShape = self.shapeOf(sf, arg0, ctx)
+        return run self.applyResultTy(sf, arg1, ctx, argTy, argShape, true)
+      }
+      if intrinsic != I_NONE {
+        return TY_I64
+      }
+      let callee = sf.arena.get(unwrapParens(sf, node.a))
+      if callee.kind == KindPropertyAccessExpression && sf.nodeText(callee.a) == "Math" && ctx.find("Math") < 0 {
+        let method = sf.nodeText(callee.b)
+        if method == "sqrt" {
+          return TY_F64
+        }
+        if method == "floor" || method == "ceil" || method == "trunc" || method == "round" {
+          return TY_I64
+        }
+        let mut ty: ValTy = TY_I64
+        let mut a: u32 = 0
+        while a < node.list.count {
+          let argTy = run self.typeOf(sf, sf.arena.listAt(node.list, a), ctx)
+          ty = joinTy(ty, argTy)
+          a = a + 1
+        }
+        return ty
+      }
+      if callee.kind == KindIdentifier {
+        let name = sf.nodeText(unwrapParens(sf, node.a))
+        if ctx.find(name) < 0 {
+          let fi = self.facts.findFunc(name)
+          if fi >= 0 {
+            return List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(fi)].retTy
+          }
+          if name == "Number" || name == "BigInt" {
+            return run self.typeOf(sf, arg0, ctx)
+          }
+        }
+      }
+    }
+    return TY_I64
   }
 
-  // ---- Stage 1: Scan ----
+  /// Join of the types returned by the statements under `id`: the result type of an inlined body.
+  /// Bindings declared on the way are recorded as hints so later `return`s see their types.
+  effect fn blockReturnTy(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &FnCtx) -> ValTy
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return TY_I64
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    if k == KindBlock {
+      let mark = List<TypeHint>.length(&self.hints)
+      let mut ty: ValTy = TY_I64
+      let mut i: u32 = 0
+      while i < node.list.count {
+        let stmtTy = run self.blockReturnTy(sf, sf.arena.listAt(node.list, i), ctx)
+        ty = joinTy(ty, stmtTy)
+        i = i + 1
+      }
+      List<TypeHint>.truncate(&mut self.hints, mark)
+      return ty
+    }
+    if k == KindVariableStatement {
+      let listNode = sf.arena.get(node.a)
+      let mut d: u32 = 0
+      while d < listNode.list.count {
+        let decl = sf.arena.get(sf.arena.listAt(listNode.list, d))
+        let mut ty = self.facts.annotationTy(sf, decl.b)
+        if ty != TY_F64 && decl.c.isSome() {
+          ty = run self.typeOf(sf, decl.c, ctx)
+        }
+        let mut shape = self.facts.annotationShape(sf, decl.b)
+        if shape == -1 {
+          shape = self.shapeOf(sf, decl.c, ctx)
+        }
+        run List<TypeHint>.append(&mut self.hints, TypeHint { nameNode: decl.a, ty: ty, shape: shape })
+        d = d + 1
+      }
+      return TY_I64
+    }
+    if k == KindReturnStatement {
+      return run self.typeOf(sf, node.a, ctx)
+    }
+    if k == KindIfStatement {
+      let thenTy = run self.blockReturnTy(sf, node.b, ctx)
+      let elseTy = run self.blockReturnTy(sf, node.c, ctx)
+      return joinTy(thenTy, elseTy)
+    }
+    if k == KindWhileStatement {
+      return run self.blockReturnTy(sf, node.b, ctx)
+    }
+    return TY_I64
+  }
 
-  effect fn scanExpr<'src>(
+  /// Result type of lambda `lambdaId` when inlined with a first argument of type `argTy` and layout
+  /// `argShape`.
+  effect fn lambdaResultTy(self: &mut Self, sf: &SourceFile<'_>, lambdaId: NodeId, ctx: &FnCtx, argTy: ValTy, argShape: i32) -> ValTy
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mark = List<TypeHint>.length(&self.hints)
+    let paramCount = lambdaParamCount(sf, lambdaId)
+    let mut p: u32 = 0
+    while p < paramCount {
+      run List<TypeHint>.append(&mut self.hints, TypeHint {
+        nameNode: lambdaParamName(sf, lambdaId, p),
+        ty: if p == 0 { argTy } else { TY_I64 },
+        shape: if p == 0 { argShape } else { -1 },
+      })
+      p = p + 1
+    }
+    let body = sf.arena.get(lambdaId).c
+    let mut ty: ValTy = TY_I64
+    if sf.arena.get(body).kind == KindBlock {
+      ty = run self.blockReturnTy(sf, body, ctx)
+    } else {
+      ty = run self.typeOf(sf, body, ctx)
+    }
+    List<TypeHint>.truncate(&mut self.hints, mark)
+    return ty
+  }
+
+  /// Result type of applying handler / mapper `fnId` to an argument of type `argTy` (see `emitApply`).
+  effect fn applyResultTy(self: &mut Self, sf: &SourceFile<'_>, fnId: NodeId, ctx: &FnCtx, argTy: ValTy, argShape: i32, mustCall: bool) -> ValTy
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let inner = unwrapParens(sf, fnId)
+    if inner.isNone() {
+      return TY_I64
+    }
+    if isLambda(sf, inner) {
+      return run self.lambdaResultTy(sf, inner, ctx, argTy, argShape)
+    }
+    if sf.arena.get(inner).kind == KindIdentifier && ctx.find(sf.nodeText(inner)) < 0 {
+      let fi = self.facts.findFunc(sf.nodeText(inner))
+      if fi >= 0 {
+        return List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(fi)].retTy
+      }
+    }
+    if mustCall || self.isKnownClosure(sf, inner, ctx) {
+      return TY_I64
+    }
+    return run self.typeOf(sf, fnId, ctx)
+  }
+
+  /// Whether `id` names a binding known to hold a closure.
+  fn isKnownClosure(self: &Self, sf: &SourceFile<'_>, id: NodeId, ctx: &FnCtx) -> bool {
+    if id.isNone() || sf.arena.get(id).kind != KindIdentifier {
+      return false
+    }
+    let name = sf.nodeText(id)
+    let vi = ctx.find(name)
+    if vi >= 0 {
+      return ctx.info(vi).closure
+    }
+    let g = self.facts.findGlobal(name)
+    return g >= 0 && List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].closure
+  }
+
+  /// Whether evaluating `id` cannot fail, read a service, or call anything: a literal, a local or
+  /// module binding, a field load, or arithmetic on those.
+  fn isSimpleArg(self: &Self, sf: &SourceFile<'_>, id: NodeId, ctx: &FnCtx) -> bool {
+    let inner = unwrapParens(sf, id)
+    if inner.isNone() {
+      return true
+    }
+    let node = sf.arena.get(inner)
+    let k = node.kind
+    if k == KindNumericLiteral || k == KindBigIntLiteral || k == KindTrueKeyword || k == KindFalseKeyword
+      || k == KindNullKeyword || isStringLiteralKind(sf, inner) {
+      return true
+    }
+    if k == KindIdentifier {
+      let name = sf.nodeText(inner)
+      return ctx.find(name) >= 0 || self.facts.findGlobal(name) >= 0
+    }
+    if k == KindPrefixUnaryExpression {
+      return node.operatorKind != KindPlusPlusToken && node.operatorKind != KindMinusMinusToken
+        && self.isSimpleArg(sf, node.a, ctx)
+    }
+    if k == KindBinaryExpression {
+      return !isAssignKind(node.operatorKind) && self.isSimpleArg(sf, node.a, ctx)
+        && self.isSimpleArg(sf, node.b, ctx)
+    }
+    if k == KindPropertyAccessExpression {
+      return self.isSimpleArg(sf, node.a, ctx)
+    }
+    return false
+  }
+
+  /// Index of the user function called directly by `id` (through parentheses and `yield*`) with
+  /// arguments that cannot fail, read a service, or call anything, or `-1`. Only then do the
+  /// callee's Link facts describe the whole call expression.
+  fn pureArgCallee(self: &Self, sf: &SourceFile<'_>, id: NodeId, ctx: &FnCtx) -> i32 {
+    let inner = unwrapEffect(sf, id)
+    if inner.isNone() {
+      return -1
+    }
+    let node = sf.arena.get(inner)
+    if node.kind != KindCallExpression || sf.arena.get(node.a).kind != KindIdentifier {
+      return -1
+    }
+    let name = sf.nodeText(node.a)
+    if ctx.find(name) >= 0 {
+      return -1
+    }
+    let mut a: u32 = 0
+    while a < node.list.count {
+      if !self.isSimpleArg(sf, sf.arena.listAt(node.list, a), ctx) {
+        return -1
+      }
+      a = a + 1
+    }
+    return self.facts.findFunc(name)
+  }
+
+  /// Whether lowering `id` can register a finalizer, so an enclosing `Effect.scoped` must close a
+  /// scope. A name that a local may shadow counts under both readings.
+  effect fn needsScope(self: &Self, sf: &SourceFile<'_>, id: NodeId, ctx: &FnCtx) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return false
+    }
+    let node = sf.arena.get(id)
+    if node.kind == KindIdentifier {
+      // A function passed as a value may be applied under this scope.
+      let referenced = self.facts.findFunc(sf.nodeText(id))
+      return referenced >= 0
+        && List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(referenced)].usesScope
+    }
+    if node.kind == KindCallExpression {
+      let intrinsic = self.facts.intrinsicOf(sf, id)
+      if intrinsic == I_ACQUIRE_RELEASE || intrinsic == I_ADD_FINALIZER {
+        return true
+      }
+      if intrinsic == I_NONE {
+        let calleeId = unwrapParens(sf, node.a)
+        let callee = sf.arena.get(calleeId)
+        let mut closureCall = true
+        if callee.kind == KindIdentifier {
+          let name = sf.nodeText(calleeId)
+          let shadowed = ctx.find(name) >= 0 || (run countDecls(sf, ctx.root, name)) > 0
+          let fi = self.facts.findFunc(name)
+          if fi >= 0 && List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(fi)].usesScope {
+            return true
+          }
+          if !shadowed && (fi >= 0 || name == "Number" || name == "BigInt") {
+            closureCall = false
+          }
+        } else if callee.kind == KindPropertyAccessExpression && sf.arena.get(callee.a).kind == KindIdentifier
+          && sf.nodeText(callee.a) == "Math" && ctx.find("Math") < 0
+          && (run countDecls(sf, ctx.root, "Math")) == 0 {
+          closureCall = false
+        }
+        if closureCall && self.closureUsesScope() {
+          return true
+        }
+      } else if intrinsic == I_MAP || intrinsic == I_TAP || intrinsic == I_CATCH_ALL || intrinsic == I_CATCH_TAG {
+        // A callback that is not a lambda may be applied as a closure.
+        let position: u32 = if intrinsic == I_CATCH_TAG { 2 } else { 1 }
+        if node.list.count > position {
+          let callback = unwrapParens(sf, sf.arena.listAt(node.list, position))
+          if callback.isSome() && !isLambda(sf, callback) && self.closureUsesScope() {
+            return true
+          }
+        }
+      }
+    }
+    let mut kids = List<NodeId>.make()
+    run valueChildren(sf, id, &mut kids)
+    let n = List<NodeId>.length(&kids)
+    let mut i: usize = 0
+    while i < n {
+      if run self.needsScope(sf, List<NodeId>.get(&kids, i), ctx) {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  // ---- Stage 4: Walk & lower AST -> Wasm instructions ----
+
+  /// Lowers condition `id` to an `i32` truth flag.
+  effect fn emitCond(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let folded = self.facts.constEval(sf, id, &ctx.vars)
+    if folded.known {
+      self.foldedConstants = self.foldedConstants + 1
+      run ctx.i32c(if folded.truthy() { 1 } else { 0 })
+      return ()
+    }
+    let inner = unwrapParens(sf, id)
+    let node = sf.arena.get(inner)
+    if node.kind == KindBinaryExpression {
+      let op = node.operatorKind
+      if isCompareKind(op) {
+        run self.emitCompare(sf, inner, &mut ctx)
+        return ()
+      }
+      if op == KindAmpersandAmpersandToken {
+        run self.emitCond(sf, node.a, &mut ctx)
+        run ctx.openIf(WASM_I32)
+        run self.emitCond(sf, node.b, &mut ctx)
+        run ctx.elseArm()
+        run ctx.i32c(0)
+        run ctx.end()
+        return ()
+      }
+      if op == KindBarBarToken {
+        run self.emitCond(sf, node.a, &mut ctx)
+        run ctx.openIf(WASM_I32)
+        run ctx.i32c(1)
+        run ctx.elseArm()
+        run self.emitCond(sf, node.b, &mut ctx)
+        run ctx.end()
+        return ()
+      }
+    }
+    if node.kind == KindPrefixUnaryExpression && node.operatorKind == KindExclamationToken {
+      run self.emitCond(sf, node.a, &mut ctx)
+      run ctx.op(OP_I32_EQZ)
+      return ()
+    }
+    let v = run self.emitExpr(sf, inner, &mut ctx, false)
+    run ctx.truthy(v.ty)
+  }
+
+  /// Lowers comparison `id` to an `i32` flag. `x._tag === "Tag"` compares against the tag id.
+  effect fn emitCompare(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let op = node.operatorKind
+    if isTagAccess(sf, node.a) && isStringLiteralKind(sf, node.b) {
+      let v = run self.emitExpr(sf, node.a, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
+      run ctx.i64c(u32.toI64(self.facts.findTag(stringLiteralText(sf, node.b))))
+      run ctx.op(compareOpcode(op, TY_I64))
+      return ()
+    }
+    if isTagAccess(sf, node.b) && isStringLiteralKind(sf, node.a) {
+      run ctx.i64c(u32.toI64(self.facts.findTag(stringLiteralText(sf, node.a))))
+      let v = run self.emitExpr(sf, node.b, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
+      run ctx.op(compareOpcode(op, TY_I64))
+      return ()
+    }
+    let ty = joinTy((run self.typeOf(sf, node.a, &ctx)), (run self.typeOf(sf, node.b, &ctx)))
+    let left = run self.emitExpr(sf, node.a, &mut ctx, false)
+    run self.convert(sf, &mut ctx, left.ty, ty)
+    let right = run self.emitExpr(sf, node.b, &mut ctx, false)
+    run self.convert(sf, &mut ctx, right.ty, ty)
+    let equality = op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken
+      || op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken
+    if !equality && (left.shape == SHAPE_STRING || right.shape == SHAPE_STRING) {
+      run self.facts.diag(sf, id, "string operands are not supported; strings only compare with === and !==")
+    }
+    run ctx.op(compareOpcode(op, ty))
+  }
+
+  /// Converts the value on the stack from `from` to `to`. Widening `i64 -> f64` is implicit.
+  /// Narrowing `f64 -> i64` is never implicit, because it would silently drop the fraction: it is
+  /// reported. `Math.trunc`, `Math.floor`, `Math.ceil`, and `Math.round` are the explicit conversions.
+  effect fn convert(self: &mut Self, sf: &SourceFile<'_>, ctx: &mut FnCtx, from: ValTy, to: ValTy) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if from == TY_F64 && to == TY_I64 {
+      let site = ctx.site
+      run self.facts.diag(sf, site, "f64 value where an integer is expected; use Math.trunc(...) or declare the target f64")
+    }
+    run ctx.coerce(from, to)
+  }
+
+  /// Reports a value whose known struct layout differs from the interface it is declared as.
+  /// Layouts are fixed per interface, so one cannot stand in for another.
+  effect fn checkLayout(self: &mut Self, sf: &SourceFile<'_>, at: NodeId, actual: i32, declared: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if actual >= 0 && declared >= 0 && actual != declared {
+      run self.facts.diag(sf, at, "value has a different struct layout than its declared interface; structural subtyping is not supported")
+    }
+  }
+
+  /// Reports an unsupported construct and emits a trap in its place.
+  effect fn unsupported(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx, message: string) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.facts.diag(sf, id, message)
+    run ctx.op(OP_UNREACHABLE)
+    return Val { ty: TY_I64, shape: -1 }
+  }
+
+  /// Lowers expression `id`, leaving its value on the stack. `tail` means the value flows straight to
+  /// the current failure target's join point, so a failed callee needs no `$err_tag` test here.
+  effect fn emitExpr(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx, tail: bool) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      run ctx.i64c(0)
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+    ctx.site = id
+
+    // Constant folding and propagation of `const` bindings.
+    let folded = self.facts.constEval(sf, id, &ctx.vars)
+    if folded.known {
+      if k == KindBinaryExpression || k == KindPrefixUnaryExpression || k == KindConditionalExpression
+        || k == KindIdentifier {
+        self.foldedConstants = self.foldedConstants + 1
+      }
+      run ctx.constant(folded)
+      return Val { ty: folded.ty, shape: -1 }
+    }
+
+    if k == KindParenthesizedExpression || k == KindAwaitExpression {
+      return run self.emitExpr(sf, node.a, &mut ctx, tail)
+    }
+    if k == KindYieldExpression {
+      // `yield*` is the Effect trampoline boundary; in direct style it is the operand itself.
+      self.facts.eliminatedOps = self.facts.eliminatedOps + 1
+      return run self.emitExpr(sf, node.a, &mut ctx, tail)
+    }
+    if isStringLiteralKind(sf, id) {
+      let ptr = run self.facts.internString(stringLiteralText(sf, id))
+      run ctx.i64c(u32.toI64(ptr))
+      return Val { ty: TY_I64, shape: SHAPE_STRING }
+    }
+    if k == KindIdentifier {
+      return run self.emitIdentifier(sf, id, &mut ctx)
+    }
+    if k == KindObjectLiteralExpression {
+      return run self.emitObjectLiteral(sf, id, &mut ctx)
+    }
+    if k == KindArrowFunction || k == KindFunctionExpression {
+      run self.emitClosureValue(sf, id, &mut ctx)
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    if k == KindPropertyAccessExpression {
+      return run self.emitPropertyLoad(sf, id, &mut ctx)
+    }
+    if k == KindCallExpression {
+      return run self.emitCall(sf, id, &mut ctx, tail)
+    }
+
+    if k == KindPrefixUnaryExpression {
+      let op = node.operatorKind
+      if op == KindMinusToken {
+        if (run self.typeOf(sf, node.a, &ctx)) == TY_F64 {
+          let v = run self.emitExpr(sf, node.a, &mut ctx, false)
+          run self.convert(sf, &mut ctx, v.ty, TY_F64)
+          run ctx.op(OP_F64_NEG)
+          return Val { ty: TY_F64, shape: -1 }
+        }
+        run ctx.i64c(0)
+        let v = run self.emitExpr(sf, node.a, &mut ctx, false)
+        run self.convert(sf, &mut ctx, v.ty, TY_I64)
+        run ctx.op(OP_I64_SUB)
+        return Val { ty: TY_I64, shape: -1 }
+      }
+      if op == KindExclamationToken {
+        run self.emitCond(sf, node.a, &mut ctx)
+        run ctx.op(OP_I32_EQZ)
+        run ctx.op(OP_I64_EXTEND_I32_U)
+        return Val { ty: TY_I64, shape: -1 }
+      }
+      if op == KindTildeToken {
+        let v = run self.emitExpr(sf, node.a, &mut ctx, false)
+        run self.convert(sf, &mut ctx, v.ty, TY_I64)
+        run ctx.i64c(-1)
+        run ctx.op(OP_I64_XOR)
+        return Val { ty: TY_I64, shape: -1 }
+      }
+      if op == KindPlusPlusToken {
+        return run self.emitAssign(sf, node.a, NodeId.none(), &mut ctx, KindPlusToken)
+      }
+      if op == KindMinusMinusToken {
+        return run self.emitAssign(sf, node.a, NodeId.none(), &mut ctx, KindMinusToken)
+      }
+      return run self.emitExpr(sf, node.a, &mut ctx, false)
+    }
+
+    if k == KindBinaryExpression {
+      let op = node.operatorKind
+      if isAssignKind(op) {
+        return run self.emitAssign(sf, node.a, node.b, &mut ctx, compoundBase(op))
+      }
+      if isCompareKind(op) {
+        run self.emitCompare(sf, id, &mut ctx)
+        run ctx.op(OP_I64_EXTEND_I32_U)
+        return Val { ty: TY_I64, shape: -1 }
+      }
+      if op == KindAmpersandAmpersandToken || op == KindBarBarToken {
+        // Short-circuit: the result is one of the operands, as in JavaScript.
+        let ty = (run self.typeOf(sf, id, &ctx))
+        let tmp = run ctx.newLocal(wasmTy(ty))
+        let left = run self.emitExpr(sf, node.a, &mut ctx, false)
+        run self.convert(sf, &mut ctx, left.ty, ty)
+        run ctx.op1(OP_LOCAL_TEE, tmp)
+        run ctx.truthy(ty)
+        run ctx.openIf(wasmTy(ty))
+        if op == KindAmpersandAmpersandToken {
+          let right = run self.emitExpr(sf, node.b, &mut ctx, false)
+          run self.convert(sf, &mut ctx, right.ty, ty)
+          run ctx.elseArm()
+          run ctx.op1(OP_LOCAL_GET, tmp)
+        } else {
+          run ctx.op1(OP_LOCAL_GET, tmp)
+          run ctx.elseArm()
+          let right = run self.emitExpr(sf, node.b, &mut ctx, false)
+          run self.convert(sf, &mut ctx, right.ty, ty)
+        }
+        run ctx.end()
+        return Val { ty: ty, shape: -1 }
+      }
+      if op == KindQuestionQuestionToken {
+        // `null` and `undefined` are 0 at run time, indistinguishable from the number 0.
+        return run self.unsupported(sf, id, &mut ctx, "?? is not supported: null and undefined are 0 at run time")
+      }
+      let ty = if isBitwiseKind(op) || op == KindPercentToken {
+        TY_I64
+      } else {
+        joinTy((run self.typeOf(sf, node.a, &ctx)), (run self.typeOf(sf, node.b, &ctx)))
+      }
+      let opcode = arithOpcode(op, ty)
+      if opcode == 0 {
+        return run self.unsupported(sf, id, &mut ctx, "unsupported binary operator")
+      }
+      let left = run self.emitExpr(sf, node.a, &mut ctx, false)
+      run self.convert(sf, &mut ctx, left.ty, ty)
+      let right = run self.emitExpr(sf, node.b, &mut ctx, false)
+      run self.convert(sf, &mut ctx, right.ty, ty)
+      if left.shape == SHAPE_STRING || right.shape == SHAPE_STRING {
+        run self.facts.diag(sf, id, "string operands are not supported; strings only compare with === and !==")
+      }
+      run ctx.op(opcode)
+      return Val { ty: ty, shape: -1 }
+    }
+
+    if k == KindConditionalExpression {
+      let cond = self.facts.constEval(sf, node.a, &ctx.vars)
+      if cond.known {
+        // Dead-branch elimination: only the taken arm is lowered.
+        self.deadBranches = self.deadBranches + 1
+        if cond.truthy() {
+          return run self.emitExpr(sf, node.b, &mut ctx, tail)
+        }
+        return run self.emitExpr(sf, node.c, &mut ctx, tail)
+      }
+      let ty = joinTy((run self.typeOf(sf, node.b, &ctx)), (run self.typeOf(sf, node.c, &ctx)))
+      run self.emitCond(sf, node.a, &mut ctx)
+      run ctx.openIf(wasmTy(ty))
+      let whenTrue = run self.emitExpr(sf, node.b, &mut ctx, tail)
+      run self.convert(sf, &mut ctx, whenTrue.ty, ty)
+      run ctx.elseArm()
+      let whenFalse = run self.emitExpr(sf, node.c, &mut ctx, tail)
+      run self.convert(sf, &mut ctx, whenFalse.ty, ty)
+      run ctx.end()
+      // The layout is known only when both arms agree.
+      let shape = if whenTrue.shape == whenFalse.shape { whenTrue.shape } else { -1 }
+      return Val { ty: ty, shape: shape }
+    }
+
+    return run self.unsupported(sf, id, &mut ctx, "unsupported expression")
+  }
+
+  effect fn emitIdentifier(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let name = sf.nodeText(id)
+    let vi = ctx.find(name)
+    if vi >= 0 {
+      let info = ctx.info(vi)
+      if info.scalarObject {
+        return run self.unsupported(sf, id, &mut ctx, "scalar-replaced object used as a value")
+      }
+      run ctx.op1(OP_LOCAL_GET, info.index)
+      return Val { ty: info.ty, shape: info.shape }
+    }
+    let g = self.facts.findGlobal(name)
+    if g >= 0 {
+      let slot = List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].slot
+      let ty = List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].ty
+      let shape = List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].shape
+      run ctx.op1(OP_GLOBAL_GET, self.moduleGlobal(slot))
+      return Val { ty: ty, shape: shape }
+    }
+    let svc = self.facts.findService(name)
+    if svc >= 0 {
+      // `yield* Service` -> one fixed `$AppEnv` global load.
+      let shape = List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].shape
+      let slotTy = List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].ty
+      run ctx.op1(OP_GLOBAL_GET, self.serviceGlobal(i32.toU32(svc)))
+      return Val { ty: slotTy, shape: shape }
+    }
+    let fi = self.facts.findFunc(name)
+    if fi >= 0 {
+      let ptr = run self.adapterFor(sf, i32.toU32(fi))
+      run ctx.i64c(u32.toI64(ptr))
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    if name == "undefined" {
+      run ctx.i64c(0)
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    if name == "NaN" {
+      run ctx.body.f64Const(0x7FF8000000000000)
+      return Val { ty: TY_F64, shape: -1 }
+    }
+    if name == "Infinity" {
+      run ctx.body.f64Const(0x7FF0000000000000)
+      return Val { ty: TY_F64, shape: -1 }
+    }
+    return run self.unsupported(sf, id, &mut ctx, "unresolved identifier")
+  }
+
+  /// Allocates `byteSize` bytes from the bump heap into the `i32` local `ptrLocal`.
+  effect fn emitAlloc(self: &mut Self, ctx: &mut FnCtx, byteSize: u32, ptrLocal: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run ctx.u32c(byteSize)
+    run ctx.op1(OP_CALL, FN_ALLOC)
+    run ctx.op1(OP_LOCAL_SET, ptrLocal)
+  }
+
+  /// Lowers the value of one object-literal property, coerced to the field type. A nested literal
+  /// takes the field's declared layout.
+  effect fn emitPropertyValue(self: &mut Self, sf: &SourceFile<'_>, propId: NodeId, ctx: &mut FnCtx, fieldTy: ValTy, fieldShape: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let prop = sf.arena.get(propId)
+    if prop.kind == KindShorthandPropertyAssignment {
+      let v = run self.emitExpr(sf, prop.a, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, fieldTy)
+      return ()
+    }
+    if sf.nodeText(prop.a) == "_tag" {
+      // `_tag` holds the integer tag id, so tag tests are integer comparisons.
+      if !isStringLiteralKind(sf, prop.b) {
+        run self.facts.diag(sf, propId, "_tag must be a string literal")
+        run ctx.op(OP_UNREACHABLE)
+        return ()
+      }
+      run ctx.i64c(u32.toI64(self.facts.findTag(stringLiteralText(sf, prop.b))))
+      return ()
+    }
+    let v = run self.emitExprAs(sf, prop.b, &mut ctx, fieldShape)
+    run self.convert(sf, &mut ctx, v.ty, fieldTy)
+  }
+
+  /// Lowers `id`. An object literal whose properties fit `expectShape` (from an annotation, a
+  /// parameter type, or a field type) takes that layout instead of the first layout with its names.
+  effect fn emitExprAs(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx, expectShape: i32) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let inner = unwrapParens(sf, id)
+    if inner.isSome() && sf.arena.get(inner).kind == KindObjectLiteralExpression
+      && self.facts.literalFits(sf, inner, expectShape) {
+      return run self.emitObjectLiteralAs(sf, inner, &mut ctx, expectShape)
+    }
+    return run self.emitExpr(sf, id, &mut ctx, false)
+  }
+
+  /// Struct literal: one bump allocation, then a fixed-offset store per field.
+  effect fn emitObjectLiteral(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let shape = self.facts.shapeOfLiteral(sf, id)
+    if shape < 0 {
+      return run self.unsupported(sf, id, &mut ctx, "object literal has no registered layout")
+    }
+    return run self.emitObjectLiteralAs(sf, id, &mut ctx, shape)
+  }
+
+  effect fn emitObjectLiteralAs(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx, shape: i32) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let ptr = run ctx.newLocal(WASM_I32)
+    let byteSize = self.facts.shapeFieldCount(shape) * 8
+    run self.emitAlloc(&mut ctx, byteSize, ptr)
+    let mut p: u32 = 0
+    while p < node.list.count {
+      let propId = sf.arena.listAt(node.list, p)
+      let info = self.facts.fieldOf(shape, sf.nodeText(sf.arena.get(propId).a))
+      run ctx.op1(OP_LOCAL_GET, ptr)
+      run self.emitPropertyValue(sf, propId, &mut ctx, info.ty, info.shape)
+      run ctx.storeField(info.ty, info.index)
+      p = p + 1
+    }
+    run ctx.op1(OP_LOCAL_GET, ptr)
+    run ctx.op(OP_I64_EXTEND_I32_U)
+    return Val { ty: TY_I64, shape: shape }
+  }
+
+  /// `obj.field` -> fixed-offset load. Scalar-replaced objects read a local instead.
+  effect fn emitPropertyLoad(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let name = sf.nodeText(node.b)
+    let base = unwrapParens(sf, node.a)
+    if sf.arena.get(base).kind == KindIdentifier {
+      let baseName = sf.nodeText(base)
+      let vi = ctx.find(baseName)
+      if vi >= 0 {
+        let info = ctx.info(vi)
+        if info.errTagLocal >= 0 && name == "_tag" {
+          run ctx.op1(OP_LOCAL_GET, i32.toU32(info.errTagLocal))
+          return Val { ty: TY_I64, shape: -1 }
+        }
+        if info.scalarObject {
+          let field = self.facts.fieldOf(info.shape, name)
+          if !field.found {
+            return run self.unsupported(sf, id, &mut ctx, "unknown field")
+          }
+          run ctx.op1(OP_LOCAL_GET, info.index + field.index)
+          return Val { ty: field.ty, shape: field.shape }
+        }
+      } else if baseName == "Math" {
+        if name == "PI" {
+          run ctx.body.f64Const(0x400921FB54442D18)
+          return Val { ty: TY_F64, shape: -1 }
+        }
+        if name == "E" {
+          run ctx.body.f64Const(0x4005BF0A8B145769)
+          return Val { ty: TY_F64, shape: -1 }
+        }
+      } else if baseName == "Effect" {
+        // `Effect.void` / `Effect.unit`
+        run ctx.i64c(0)
+        return Val { ty: TY_I64, shape: -1 }
+      }
+    }
+    let baseVal = run self.emitExpr(sf, node.a, &mut ctx, false)
+    let mut field = self.facts.fieldOf(baseVal.shape, name)
+    if !field.found {
+      field = self.facts.fieldAnyShape(name)
+    }
+    if !field.found {
+      run ctx.op(OP_DROP)
+      return run self.unsupported(sf, id, &mut ctx, "field offset is ambiguous or unknown; annotate the value with an interface")
+    }
+    run self.convert(sf, &mut ctx, baseVal.ty, TY_I64)
+    run ctx.op(OP_I32_WRAP_I64)
+    run ctx.loadField(field.ty, field.index)
+    return Val { ty: field.ty, shape: field.shape }
+  }
+
+  /// Lowers `target = value`, `target op= value`, and `++target` / `--target` (`valueId` none, step 1).
+  /// `op` is `KindEqualsToken` for plain assignment, otherwise the arithmetic operator to apply.
+  effect fn emitAssign(self: &mut Self, sf: &SourceFile<'_>, targetId: NodeId, valueId: NodeId, ctx: &mut FnCtx, op: Kind) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let target = unwrapParens(sf, targetId)
+    let targetNode = sf.arena.get(target)
+    let compound = op != KindEqualsToken
+
+    if targetNode.kind == KindIdentifier {
+      let name = sf.nodeText(target)
+      let vi = ctx.find(name)
+      if vi >= 0 {
+        let info = ctx.info(vi)
+        if info.scalarObject || info.constant.known {
+          return run self.unsupported(sf, target, &mut ctx, "assignment to a constant binding")
+        }
+        if compound {
+          run ctx.op1(OP_LOCAL_GET, info.index)
+        }
+        run self.emitAssignValue(sf, valueId, &mut ctx, info.ty, op)
+        run ctx.op1(OP_LOCAL_TEE, info.index)
+        return Val { ty: info.ty, shape: info.shape }
+      }
+      let g = self.facts.findGlobal(name)
+      if g >= 0 {
+        let slot = List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].slot
+        let ty = List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].ty
+        let shape = List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].shape
+        if List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].isConst {
+          return run self.unsupported(sf, target, &mut ctx, "assignment to a constant binding")
+        }
+        let globalIdx = self.moduleGlobal(slot)
+        if compound {
+          run ctx.op1(OP_GLOBAL_GET, globalIdx)
+        }
+        run self.emitAssignValue(sf, valueId, &mut ctx, ty, op)
+        run ctx.op1(OP_GLOBAL_SET, globalIdx)
+        run ctx.op1(OP_GLOBAL_GET, globalIdx)
+        return Val { ty: ty, shape: shape }
+      }
+      return run self.unsupported(sf, target, &mut ctx, "assignment to an unresolved identifier")
+    }
+
+    if targetNode.kind == KindPropertyAccessExpression {
+      let fieldName = sf.nodeText(targetNode.b)
+      let base = unwrapParens(sf, targetNode.a)
+      if sf.arena.get(base).kind == KindIdentifier {
+        let vi = ctx.find(sf.nodeText(base))
+        if vi >= 0 && ctx.info(vi).scalarObject {
+          let info = ctx.info(vi)
+          let field = self.facts.fieldOf(info.shape, fieldName)
+          if !field.found {
+            return run self.unsupported(sf, target, &mut ctx, "unknown field")
+          }
+          if compound {
+            run ctx.op1(OP_LOCAL_GET, info.index + field.index)
+          }
+          run self.emitAssignValue(sf, valueId, &mut ctx, field.ty, op)
+          run ctx.op1(OP_LOCAL_TEE, info.index + field.index)
+          return Val { ty: field.ty, shape: field.shape }
+        }
+      }
+      let baseVal = run self.emitExpr(sf, targetNode.a, &mut ctx, false)
+      let mut field = self.facts.fieldOf(baseVal.shape, fieldName)
+      if !field.found {
+        field = self.facts.fieldAnyShape(fieldName)
+      }
+      if !field.found {
+        run ctx.op(OP_DROP)
+        return run self.unsupported(sf, target, &mut ctx, "field offset is ambiguous or unknown; annotate the value with an interface")
+      }
+      let ptr = run ctx.newLocal(WASM_I32)
+      let tmp = run ctx.newLocal(wasmTy(field.ty))
+      run self.convert(sf, &mut ctx, baseVal.ty, TY_I64)
+      run ctx.op(OP_I32_WRAP_I64)
+      run ctx.op1(OP_LOCAL_TEE, ptr)
+      if compound {
+        run ctx.op1(OP_LOCAL_GET, ptr)
+        run ctx.loadField(field.ty, field.index)
+      }
+      run self.emitAssignValue(sf, valueId, &mut ctx, field.ty, op)
+      run ctx.op1(OP_LOCAL_TEE, tmp)
+      run ctx.storeField(field.ty, field.index)
+      run ctx.op1(OP_LOCAL_GET, tmp)
+      return Val { ty: field.ty, shape: field.shape }
+    }
+    return run self.unsupported(sf, target, &mut ctx, "unsupported assignment target")
+  }
+
+  /// Emits the right-hand side of an assignment coerced to `ty`. For a compound assignment the
+  /// current value is already on the stack and `op` is applied.
+  effect fn emitAssignValue(self: &mut Self, sf: &SourceFile<'_>, valueId: NodeId, ctx: &mut FnCtx, ty: ValTy, op: Kind) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if valueId.isNone() {
+      // `++x` / `--x`
+      if ty == TY_F64 {
+        run ctx.body.f64Const(0x3FF0000000000000)
+      } else {
+        run ctx.i64c(1)
+      }
+    } else {
+      let v = run self.emitExpr(sf, valueId, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, ty)
+    }
+    if op != KindEqualsToken {
+      let opcode = arithOpcode(op, ty)
+      if opcode == 0 {
+        run self.facts.diag(sf, valueId, "unsupported compound assignment operator")
+        run ctx.op(OP_UNREACHABLE)
+      } else {
+        run ctx.op(opcode)
+      }
+    }
+  }
+
+  // ---- Calls ----
+
+  effect fn emitCall(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx, tail: bool) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let intrinsic = self.facts.intrinsicOf(sf, id)
+    if intrinsic != I_NONE {
+      return run self.emitIntrinsic(sf, id, intrinsic, &mut ctx, tail)
+    }
+    let calleeId = unwrapParens(sf, node.a)
+    let callee = sf.arena.get(calleeId)
+    if callee.kind == KindPropertyAccessExpression && sf.arena.get(callee.a).kind == KindIdentifier
+      && sf.nodeText(callee.a) == "Math" && ctx.find("Math") < 0 {
+      return run self.emitMath(sf, id, &mut ctx)
+    }
+    if callee.kind == KindIdentifier {
+      let name = sf.nodeText(calleeId)
+      if ctx.find(name) < 0 {
+        let fi = self.facts.findFunc(name)
+        if fi >= 0 {
+          return run self.emitDirectCall(sf, id, i32.toU32(fi), -1, TY_I64, &mut ctx, tail)
+        }
+        if (name == "Number" || name == "BigInt") && node.list.count >= 1 {
+          return run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut ctx, false)
+        }
+      }
+    }
+
+    // Closure call: `call_indirect` through the table slot stored in the closure record.
+    if node.list.count > CLOSURE_ARGS {
+      return run self.unsupported(sf, id, &mut ctx, "closure call with more than 4 arguments")
+    }
+    let closure = run ctx.newLocal(WASM_I64)
+    let calleeVal = run self.emitExpr(sf, calleeId, &mut ctx, false)
+    run self.convert(sf, &mut ctx, calleeVal.ty, TY_I64)
+    run ctx.op1(OP_LOCAL_TEE, closure)
+    let mut a: u32 = 0
+    while a < node.list.count {
+      let argId = sf.arena.listAt(node.list, a)
+      let v = run self.emitExpr(sf, argId, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
+      a = a + 1
+    }
+    run self.emitClosureInvoke(&mut ctx, closure, node.list.count, tail)
+    return Val { ty: TY_I64, shape: self.closureResultShape(sf, calleeId, &ctx) }
+  }
+
+  /// Layout of the struct returned by calling the closure named by `calleeId`, or `-1`.
+  fn closureResultShape(self: &Self, sf: &SourceFile<'_>, calleeId: NodeId, ctx: &FnCtx) -> i32 {
+    if calleeId.isNone() || sf.arena.get(calleeId).kind != KindIdentifier {
+      return -1
+    }
+    let name = sf.nodeText(calleeId)
+    let vi = ctx.find(name)
+    if vi >= 0 {
+      return ctx.info(vi).retShape
+    }
+    let g = self.facts.findGlobal(name)
+    if g >= 0 {
+      return List<ModuleGlobal>.asSlice(&self.facts.globals)[i32.toUsize(g)].retShape
+    }
+    return -1
+  }
+
+  /// With the closure pointer and `argCount` `i64` arguments on the stack, pads the arguments to
+  /// `CLOSURE_ARGS`, calls through table 0, and tests `$err_tag` when some closure can fail.
+  effect fn emitClosureInvoke(self: &mut Self, ctx: &mut FnCtx, closureLocal: u32, argCount: u32, tail: bool) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut pad = argCount
+    while pad < CLOSURE_ARGS {
+      run ctx.i64c(0)
+      pad = pad + 1
+    }
+    let typeIdx = run self.module.addType(CLOSURE_ARGS + 1, WASM_I64)
+    run ctx.op1(OP_LOCAL_GET, closureLocal)
+    run ctx.op(OP_I32_WRAP_I64)
+    run ctx.body.memOp(OP_I64_LOAD, 3, 0)
+    run ctx.op(OP_I32_WRAP_I64)
+    run ctx.body.callIndirect(typeIdx)
+    if self.closureCanFail() {
+      if !tail {
+        run ctx.failCheck()
+      }
+    } else {
+      // Closed world: no lifted lambda or function value in this module can fail.
+      self.elidedChecks = self.elidedChecks + 1
+    }
+  }
+
+  /// Direct call to user function `fnIdx`. `argLocal >= 0` passes that local as the only argument.
+  effect fn emitDirectCall(self: &mut Self, sf: &SourceFile<'_>, callId: NodeId, fnIdx: u32, argLocal: i32, argTy: ValTy, ctx: &mut FnCtx, tail: bool) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let f = u32.toUsize(fnIdx)
+    let fnNodeId = List<FnSummary>.asSlice(&self.facts.functions)[f].nodeId
+    let canFail = List<FnSummary>.asSlice(&self.facts.functions)[f].canFail
+    let retTy = List<FnSummary>.asSlice(&self.facts.functions)[f].retTy
+    let retShape = List<FnSummary>.asSlice(&self.facts.functions)[f].retShape
+    let fnNode = sf.arena.get(fnNodeId)
+    let argList = if argLocal >= 0 { NodeList.empty() } else { sf.arena.get(callId).list }
+    let mut p: u32 = 0
+    while p < fnNode.list.count {
+      let paramType = sf.arena.get(sf.arena.listAt(fnNode.list, p)).b
+      let paramTy = self.facts.annotationTy(sf, paramType)
+      let paramShape = self.facts.annotationShape(sf, paramType)
+      if argLocal >= 0 && p == 0 {
+        run ctx.op1(OP_LOCAL_GET, i32.toU32(argLocal))
+        run self.convert(sf, &mut ctx, argTy, paramTy)
+      } else if p < argList.count {
+        let v = run self.emitExprAs(sf, sf.arena.listAt(argList, p), &mut ctx, paramShape)
+        run self.checkLayout(sf, sf.arena.listAt(argList, p), v.shape, paramShape)
+        run self.convert(sf, &mut ctx, v.ty, paramTy)
+      } else {
+        // Missing argument: a constant default value, else 0.
+        let defaultId = sf.arena.get(sf.arena.listAt(fnNode.list, p)).c
+        if defaultId.isSome() {
+          let noLocals = List<LocalVar>.make()
+          let folded = self.facts.constEval(sf, defaultId, &noLocals)
+          if folded.known {
+            run ctx.constant(folded)
+            run self.convert(sf, &mut ctx, folded.ty, paramTy)
+          } else {
+            run self.facts.diag(sf, defaultId, "default parameter value is not a compile-time constant")
+            run ctx.op(OP_UNREACHABLE)
+          }
+        } else {
+          run ctx.zero(paramTy)
+        }
+      }
+      p = p + 1
+    }
+    // Extra arguments are evaluated for their effects and dropped.
+    while p < argList.count {
+      drop run self.emitExpr(sf, sf.arena.listAt(argList, p), &mut ctx, false)
+      run ctx.op(OP_DROP)
+      p = p + 1
+    }
+    run ctx.op1(OP_CALL, FN_USER_BASE + fnIdx)
+    if canFail {
+      if !tail {
+        run ctx.failCheck()
+      }
+    } else {
+      // Link proved this callee is in the Pure tier: no `$err_tag` test.
+      self.elidedChecks = self.elidedChecks + 1
+    }
+    return Val { ty: retTy, shape: retShape }
+  }
+
+  /// `Math.*`. `floor`, `ceil`, `trunc`, and `round` are the explicit float-to-integer conversions:
+  /// their result is an `i64`.
+  effect fn emitMath(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let method = sf.nodeText(sf.arena.get(unwrapParens(sf, node.a)).b)
+    if node.list.count == 0 {
+      return run self.unsupported(sf, id, &mut ctx, "Math call without arguments")
+    }
+    let arg0 = sf.arena.listAt(node.list, 0)
+    if method == "sqrt" {
+      let v = run self.emitExpr(sf, arg0, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, TY_F64)
+      run ctx.op(OP_F64_SQRT)
+      return Val { ty: TY_F64, shape: -1 }
+    }
+    if method == "floor" || method == "ceil" || method == "trunc" || method == "round" {
+      let v = run self.emitExpr(sf, arg0, &mut ctx, false)
+      if v.ty == TY_F64 {
+        if method == "floor" {
+          run ctx.op(OP_F64_FLOOR)
+        } else if method == "ceil" {
+          run ctx.op(OP_F64_CEIL)
+        } else if method == "trunc" {
+          run ctx.op(OP_F64_TRUNC)
+        } else {
+          // Round half up, exactly: r = floor(x); x - r >= 0.5 ? r + 1 : r.
+          let x = run ctx.newLocal(WASM_F64)
+          let r = run ctx.newLocal(WASM_F64)
+          run ctx.op1(OP_LOCAL_TEE, x)
+          run ctx.op(OP_F64_FLOOR)
+          run ctx.op1(OP_LOCAL_SET, r)
+          run ctx.op1(OP_LOCAL_GET, r)
+          run ctx.body.f64Const(0x3FF0000000000000)
+          run ctx.op(OP_F64_ADD)
+          run ctx.op1(OP_LOCAL_GET, r)
+          run ctx.op1(OP_LOCAL_GET, x)
+          run ctx.op1(OP_LOCAL_GET, r)
+          run ctx.op(OP_F64_SUB)
+          run ctx.body.f64Const(0x3FE0000000000000)
+          run ctx.op(OP_F64_GE)
+          run ctx.op(OP_SELECT)
+        }
+        run ctx.body.truncSatF64ToI64()
+      }
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    if method == "abs" {
+      let v = run self.emitExpr(sf, arg0, &mut ctx, false)
+      if v.ty == TY_F64 {
+        run ctx.op(OP_F64_ABS)
+        return Val { ty: TY_F64, shape: -1 }
+      }
+      let tmp = run ctx.newLocal(WASM_I64)
+      run ctx.op1(OP_LOCAL_TEE, tmp)
+      run ctx.i64c(0)
+      run ctx.op1(OP_LOCAL_GET, tmp)
+      run ctx.op(OP_I64_SUB)
+      run ctx.op1(OP_LOCAL_GET, tmp)
+      run ctx.i64c(0)
+      run ctx.op(OP_I64_GT_S)
+      run ctx.op(OP_SELECT)
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    if method == "min" || method == "max" {
+      // Fold over every argument, left to right.
+      let mut ty: ValTy = TY_I64
+      let mut a: u32 = 0
+      while a < node.list.count {
+        let argTy = run self.typeOf(sf, sf.arena.listAt(node.list, a), &ctx)
+        ty = joinTy(ty, argTy)
+        a = a + 1
+      }
+      let first = run self.emitExpr(sf, arg0, &mut ctx, false)
+      run self.convert(sf, &mut ctx, first.ty, ty)
+      let acc = run ctx.newLocal(WASM_I64)
+      let next = run ctx.newLocal(WASM_I64)
+      a = 1
+      while a < node.list.count {
+        if ty == TY_F64 {
+          let v = run self.emitExpr(sf, sf.arena.listAt(node.list, a), &mut ctx, false)
+          run self.convert(sf, &mut ctx, v.ty, ty)
+          run ctx.op(if method == "min" { OP_F64_MIN } else { OP_F64_MAX })
+        } else {
+          run ctx.op1(OP_LOCAL_SET, acc)
+          let v = run self.emitExpr(sf, sf.arena.listAt(node.list, a), &mut ctx, false)
+          run self.convert(sf, &mut ctx, v.ty, ty)
+          run ctx.op1(OP_LOCAL_SET, next)
+          run ctx.op1(OP_LOCAL_GET, acc)
+          run ctx.op1(OP_LOCAL_GET, next)
+          run ctx.op1(OP_LOCAL_GET, acc)
+          run ctx.op1(OP_LOCAL_GET, next)
+          run ctx.op(if method == "min" { OP_I64_LT_S } else { OP_I64_GT_S })
+          run ctx.op(OP_SELECT)
+        }
+        a = a + 1
+      }
+      return Val { ty: ty, shape: -1 }
+    }
+    return run self.unsupported(sf, id, &mut ctx, "unsupported Math function")
+  }
+
+  // ---- Effect intrinsics ----
+
+  effect fn emitIntrinsic(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, intrinsic: u32, ctx: &mut FnCtx, tail: bool) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    let arg0 = if node.list.count >= 1 { sf.arena.listAt(node.list, 0) } else { NodeId.none() }
+    let arg1 = if node.list.count >= 2 { sf.arena.listAt(node.list, 1) } else { NodeId.none() }
+    let arg2 = if node.list.count >= 3 { sf.arena.listAt(node.list, 2) } else { NodeId.none() }
+    self.facts.eliminatedOps = self.facts.eliminatedOps + 1
+
+    // Effect.succeed(x) -> x. Effect.provide(eff, Layer) -> eff: layers are promoted to globals.
+    if intrinsic == I_SUCCEED || intrinsic == I_PROVIDE || intrinsic == I_RUN {
+      return run self.emitExpr(sf, arg0, &mut ctx, tail)
+    }
+    if intrinsic == I_FAIL {
+      run self.emitFail(sf, arg0, &mut ctx)
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    // Effect.gen(function* () { ... }) / Effect.sync(() => ...) -> the body, inline.
+    if intrinsic == I_GEN || intrinsic == I_SYNC {
+      let lambda = unwrapParens(sf, arg0)
+      if isLambda(sf, lambda) {
+        return run self.emitInlineLambda(sf, lambda, &mut ctx, -1, TY_I64, -1, -1, tail)
+      }
+      return run self.emitExpr(sf, arg0, &mut ctx, tail)
+    }
+    if intrinsic == I_CATCH_ALL {
+      return run self.emitCatch(sf, arg0, 0, arg1, &mut ctx, tail)
+    }
+    if intrinsic == I_CATCH_TAG {
+      let mut tagId: u32 = 0
+      if isStringLiteralKind(sf, arg1) {
+        tagId = self.facts.findTag(stringLiteralText(sf, arg1))
+      }
+      if tagId == 0 {
+        return run self.unsupported(sf, id, &mut ctx, "catchTag needs a string literal tag")
+      }
+      return run self.emitCatch(sf, arg0, tagId, arg2, &mut ctx, tail)
+    }
+    if intrinsic == I_PROVIDE_SERVICE {
+      return run self.emitProvideService(sf, id, &mut ctx, tail)
+    }
+    if intrinsic == I_SCOPED {
+      return run self.emitScoped(sf, arg0, &mut ctx, tail)
+    }
+    if intrinsic == I_ACQUIRE_RELEASE {
+      // Acquire first. Only a successful acquire registers its finalizer.
+      let resource = run ctx.newLocal(WASM_I64)
+      let v = run self.emitExpr(sf, arg0, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
+      run ctx.op1(OP_LOCAL_SET, resource)
+      run self.emitClosureValue(sf, arg1, &mut ctx)
+      run ctx.op1(OP_LOCAL_GET, resource)
+      run ctx.op1(OP_CALL, FN_SCOPE_PUSH)
+      run ctx.op1(OP_LOCAL_GET, resource)
+      return Val { ty: TY_I64, shape: v.shape }
+    }
+    if intrinsic == I_ADD_FINALIZER {
+      run self.emitClosureValue(sf, arg0, &mut ctx)
+      run ctx.i64c(0)
+      run ctx.op1(OP_CALL, FN_SCOPE_PUSH)
+      run ctx.i64c(0)
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    if intrinsic == I_MAP || intrinsic == I_TAP {
+      let argTy = run self.typeOf(sf, arg0, &ctx)
+      let value = run ctx.newLocal(wasmTy(argTy))
+      let v = run self.emitExpr(sf, arg0, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, argTy)
+      run ctx.op1(OP_LOCAL_SET, value)
+      let mapped = run self.emitApply(sf, arg1, u32.wrappingToI32(value), argTy, v.shape, -1, true, &mut ctx)
+      if intrinsic == I_TAP {
+        run ctx.op(OP_DROP)
+        run ctx.op1(OP_LOCAL_GET, value)
+        return Val { ty: argTy, shape: v.shape }
+      }
+      return mapped
+    }
+    if intrinsic == I_DIE {
+      // A defect is not a typed failure: it traps.
+      drop run self.emitExpr(sf, arg0, &mut ctx, false)
+      run ctx.op(OP_DROP)
+      run ctx.op(OP_UNREACHABLE)
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    return run self.unsupported(sf, id, &mut ctx, "unsupported Effect operation")
+  }
+
+  /// Applies handler / mapper `fnId` to the value in `argLocal` (`-1` for no argument). A lambda
+  /// inlines. A function name is a direct call. A binding known to hold a closure, or any mapper
+  /// (`mustCall`), is a closure call. Any other handler expression is the result value itself.
+  effect fn emitApply(self: &mut Self, sf: &SourceFile<'_>, fnId: NodeId, argLocal: i32, argTy: ValTy, argShape: i32, errTagLocal: i32, mustCall: bool, ctx: &mut FnCtx) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let inner = unwrapParens(sf, fnId)
+    if isLambda(sf, inner) {
+      return run self.emitInlineLambda(sf, inner, &mut ctx, argLocal, argTy, argShape, errTagLocal, false)
+    }
+    if inner.isSome() && sf.arena.get(inner).kind == KindIdentifier && ctx.find(sf.nodeText(inner)) < 0 {
+      let fi = self.facts.findFunc(sf.nodeText(inner))
+      if fi >= 0 {
+        return run self.emitDirectCall(sf, inner, i32.toU32(fi), argLocal, argTy, &mut ctx, false)
+      }
+    }
+    if inner.isSome() && (mustCall || self.isKnownClosure(sf, inner, &ctx)) {
+      let closure = run ctx.newLocal(WASM_I64)
+      let callee = run self.emitExpr(sf, fnId, &mut ctx, false)
+      run self.convert(sf, &mut ctx, callee.ty, TY_I64)
+      run ctx.op1(OP_LOCAL_TEE, closure)
+      let mut argCount: u32 = 0
+      if argLocal >= 0 {
+        run ctx.op1(OP_LOCAL_GET, i32.toU32(argLocal))
+        run self.convert(sf, &mut ctx, argTy, TY_I64)
+        argCount = 1
+      }
+      run self.emitClosureInvoke(&mut ctx, closure, argCount, false)
+      return Val { ty: TY_I64, shape: -1 }
+    }
+    return run self.emitExpr(sf, fnId, &mut ctx, false)
+  }
+
+  /// Inlines a lambda body. `argLocal >= 0` binds the first parameter to that local.
+  effect fn emitInlineLambda(
     self: &mut Self,
-    sf: &SourceFile<'src>,
-    id: NodeId,
-    isEffectGen: &mut bool,
-    canFail: &mut bool,
-    usesEnv: &mut bool,
-    usesScope: &mut bool,
-  ) -> ()
+    sf: &SourceFile<'_>,
+    lambdaId: NodeId,
+    ctx: &mut FnCtx,
+    argLocal: i32,
+    argTy: ValTy,
+    argShape: i32,
+    errTagLocal: i32,
+    tail: bool,
+  ) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let lambda = sf.arena.get(lambdaId)
+    let mark = List<LocalVar>.length(&ctx.vars)
+    let paramCount = lambdaParamCount(sf, lambdaId)
+    let mut p: u32 = 0
+    while p < paramCount {
+      let name = sf.nodeText(lambdaParamName(sf, lambdaId, p))
+      if p == 0 && argLocal >= 0 {
+        run ctx.bind(name, i32.toU32(argLocal), argTy, argShape, errTagLocal)
+      } else {
+        let local = run ctx.declare(name, TY_I64, -1)
+        run ctx.i64c(0)
+        run ctx.op1(OP_LOCAL_SET, local)
+      }
+      p = p + 1
+    }
+    let mut result = Val { ty: TY_I64, shape: -1 }
+    if sf.arena.get(lambda.c).kind == KindBlock {
+      if tail && ctx.retTop().isFunction && ctx.failTop().isFunction {
+        // Tail position of the Wasm function: `return` inside the body is the function's return.
+        drop run self.emitStatements(sf, lambda.c, &mut ctx)
+        run ctx.i64c(0)
+      } else {
+        // The result local's type is the join of every `return` in the body.
+        let resTy = run self.blockReturnTy(sf, lambda.c, &ctx)
+        let resLocal = run ctx.newLocal(wasmTy(resTy))
+        run ctx.openBlock()
+        let blockDepth = ctx.depth
+        run List<Target>.append(&mut ctx.retTargets, Target {
+          depth: blockDepth,
+          isFunction: false,
+          resLocal: u32.wrappingToI32(resLocal),
+          resTy: resTy,
+          resShape: -1,
+        })
+        let terminated = run self.emitStatements(sf, lambda.c, &mut ctx)
+        let target = ctx.retTop()
+        ctx.popRet()
+        if !terminated {
+          // Falling off the end yields 0; explicit returns branched past this.
+          run ctx.zero(resTy)
+          run ctx.op1(OP_LOCAL_SET, resLocal)
+        }
+        run ctx.end()
+        run ctx.op1(OP_LOCAL_GET, resLocal)
+        result = Val { ty: resTy, shape: target.resShape }
+      }
+    } else {
+      result = run self.emitExpr(sf, lambda.c, &mut ctx, tail)
+    }
+    List<LocalVar>.truncate(&mut ctx.vars, mark)
+    return result
+  }
+
+  /// `Effect.fail(x)` / `throw x`: store payload and tag, then branch to the failure target.
+  effect fn emitFail(self: &mut Self, sf: &SourceFile<'_>, exprId: NodeId, ctx: &mut FnCtx) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let inner = unwrapParens(sf, exprId)
+    if inner.isSome() && sf.arena.get(inner).kind == KindIdentifier {
+      let vi = ctx.find(sf.nodeText(inner))
+      if vi >= 0 && ctx.info(vi).errTagLocal >= 0 {
+        // Re-raise a caught error with its original tag and payload.
+        let info = ctx.info(vi)
+        run ctx.op1(OP_LOCAL_GET, info.index)
+        run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_VAL)
+        run ctx.op1(OP_LOCAL_GET, i32.toU32(info.errTagLocal))
+        run ctx.op(OP_I32_WRAP_I64)
+        run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+        run ctx.jumpFail()
+        return ()
+      }
+    }
+    let mut site = self.facts.classifyFail(sf, exprId)
+    if site.kind == 1 && sf.arena.get(inner).kind == KindCallExpression
+      && ctx.find(sf.nodeText(site.nameNode)) >= 0 {
+      // `fail(name(x))` where `name` is a local closure: an untagged failure of its result.
+      site = FailSite { kind: 0, nameNode: NodeId.none(), payload: inner }
+    }
+    let tagId = self.facts.findTag(self.facts.failTagName(sf, site))
+    let mut payloadShape: i32 = -1
+    if site.payload.isSome() {
+      let v = run self.emitExpr(sf, site.payload, &mut ctx, false)
+      run self.convert(sf, &mut ctx, v.ty, TY_I64)
+      payloadShape = v.shape
+    } else {
+      run ctx.i64c(0)
+    }
+    let tagField = self.facts.fieldOf(payloadShape, "_tag")
+    if site.kind == 0 && tagField.found {
+      // An untagged failure of a struct that carries `_tag`: the field holds the tag id.
+      let payload = run ctx.newLocal(WASM_I64)
+      run ctx.op1(OP_LOCAL_TEE, payload)
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_VAL)
+      run ctx.op1(OP_LOCAL_GET, payload)
+      run ctx.op(OP_I32_WRAP_I64)
+      run ctx.loadField(TY_I64, tagField.index)
+      run ctx.op(OP_I32_WRAP_I64)
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    } else {
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_VAL)
+      run ctx.u32c(tagId)
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    }
+    run ctx.jumpFail()
+  }
+
+  /// `Effect.catchAll(eff, handler)` (`tagId == 0`) and `Effect.catchTag(eff, tag, handler)`.
+  ///
+  /// `catchTag` lowers to a single `i32.eq` of `$err_tag` against the tag id. Any other tag skips the
+  /// handler and keeps propagating with `$err_tag` and `$err_val` intact.
+  effect fn emitCatch(self: &mut Self, sf: &SourceFile<'_>, operandId: NodeId, tagId: u32, handlerId: NodeId, ctx: &mut FnCtx, tail: bool) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    // Dead-handler elimination: Link knows exactly which tags the callee can raise.
+    let callee = self.pureArgCallee(sf, operandId, &ctx)
+    let mut othersCanEscape = tagId != 0
+    if callee >= 0 {
+      let errSet = List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(callee)].errSet
+      if (tagId == 0 && errSet == 0) || (tagId != 0 && tagId <= 63 && (errSet & tagBit(tagId)) == 0) {
+        self.deadBranches = self.deadBranches + 1
+        return run self.emitExpr(sf, operandId, &mut ctx, tail)
+      }
+      if tagId != 0 && tagId <= 63 && (errSet & (tagBit(tagId) ^ MASK_ALL)) == 0 {
+        // The handled tag is the only one the callee raises: nothing is left to propagate.
+        othersCanEscape = false
+        self.elidedChecks = self.elidedChecks + 1
+      }
+    }
+    let payloadShape = self.facts.tagShape(tagId)
+    let operandTy = run self.typeOf(sf, operandId, &ctx)
+    let handlerTy = run self.applyResultTy(sf, handlerId, &ctx, TY_I64, payloadShape, false)
+    let ty = joinTy(operandTy, handlerTy)
+    let result = run ctx.newLocal(wasmTy(ty))
+    run ctx.openFailBlock()
+    let v = run self.emitExpr(sf, operandId, &mut ctx, true)
+    run self.convert(sf, &mut ctx, v.ty, ty)
+    run ctx.op1(OP_LOCAL_SET, result)
+    run ctx.closeFailBlock()
+
+    run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
+    if tagId != 0 {
+      run ctx.u32c(tagId)
+      run ctx.op(OP_I32_EQ)
+    }
+    run ctx.openIf(WASM_VOID)
+    let mut payload: i32 = -1
+    let mut tagLocal: i32 = -1
+    let handler = unwrapParens(sf, handlerId)
+    let takesError = (isLambda(sf, handler) && lambdaParamCount(sf, handler) >= 1)
+      || self.isKnownClosure(sf, handler, &ctx)
+      || (handler.isSome() && sf.arena.get(handler).kind == KindIdentifier
+        && ctx.find(sf.nodeText(handler)) < 0 && self.facts.findFunc(sf.nodeText(handler)) >= 0)
+    if takesError {
+      let payloadLocal = run ctx.newLocal(WASM_I64)
+      run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_VAL)
+      run ctx.op1(OP_LOCAL_SET, payloadLocal)
+      payload = u32.wrappingToI32(payloadLocal)
+      let tagTmp = run ctx.newLocal(WASM_I64)
+      run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
+      run ctx.op(OP_I64_EXTEND_I32_U)
+      run ctx.op1(OP_LOCAL_SET, tagTmp)
+      tagLocal = u32.wrappingToI32(tagTmp)
+    }
+    run ctx.i32c(0)
+    run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    let handled = run self.emitApply(sf, handlerId, payload, TY_I64, payloadShape, tagLocal, false, &mut ctx)
+    run self.convert(sf, &mut ctx, handled.ty, ty)
+    run ctx.op1(OP_LOCAL_SET, result)
+    run ctx.end()
+    if othersCanEscape && !tail {
+      // A different tag is still pending: keep unwinding.
+      run ctx.failCheck()
+    }
+    run ctx.op1(OP_LOCAL_GET, result)
+    return Val { ty: ty, shape: if handled.shape == v.shape { v.shape } else { -1 } }
+  }
+
+  /// `Effect.provideService(eff, Service, value)`: save the `$AppEnv` slot, set it, run `eff`, and
+  /// restore the slot on both the success path and the failure path.
+  effect fn emitProvideService(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx, tail: bool) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let node = sf.arena.get(id)
+    if node.list.count < 3 {
+      return run self.unsupported(sf, id, &mut ctx, "provideService needs (effect, Service, value)")
+    }
+    let operandId = sf.arena.listAt(node.list, 0)
+    let svc = self.facts.findService(sf.nodeText(sf.arena.listAt(node.list, 1)))
+    if svc < 0 {
+      return run self.unsupported(sf, id, &mut ctx, "unknown service")
+    }
+    let slot = i32.toU32(svc)
+    let valueId = sf.arena.listAt(node.list, 2)
+    let callee = self.pureArgCallee(sf, operandId, &ctx)
+    if callee >= 0 && slot < 63 {
+      let envSet = List<FnSummary>.asSlice(&self.facts.functions)[i32.toUsize(callee)].envSet
+      if (envSet & slotBit(slot)) == 0 {
+        // Dead provide: the callee never reads this service.
+        self.deadBranches = self.deadBranches + 1
+        drop run self.emitExpr(sf, valueId, &mut ctx, false)
+        run ctx.op(OP_DROP)
+        return run self.emitExpr(sf, operandId, &mut ctx, tail)
+      }
+    }
+    let globalIdx = self.serviceGlobal(slot)
+    let slotTy = List<ServiceSlot>.asSlice(&self.facts.services)[i32.toUsize(svc)].ty
+    let ty = (run self.typeOf(sf, operandId, &ctx))
+    let saved = run ctx.newLocal(wasmTy(slotTy))
+    let result = run ctx.newLocal(wasmTy(ty))
+    let value = run self.emitExpr(sf, valueId, &mut ctx, false)
+    run self.convert(sf, &mut ctx, value.ty, slotTy)
+    run ctx.op1(OP_GLOBAL_GET, globalIdx)
+    run ctx.op1(OP_LOCAL_SET, saved)
+    run ctx.op1(OP_GLOBAL_SET, globalIdx)
+    run ctx.openFailBlock()
+    let v = run self.emitExpr(sf, operandId, &mut ctx, true)
+    run self.convert(sf, &mut ctx, v.ty, ty)
+    run ctx.op1(OP_LOCAL_SET, result)
+    run ctx.closeFailBlock()
+    run ctx.op1(OP_LOCAL_GET, saved)
+    run ctx.op1(OP_GLOBAL_SET, globalIdx)
+    if !tail {
+      run ctx.failCheck()
+    }
+    run ctx.op1(OP_LOCAL_GET, result)
+    return Val { ty: ty, shape: v.shape }
+  }
+
+  /// `Effect.scoped(eff)`: remember `$scope_sp`, run `eff`, then run every finalizer registered above
+  /// the mark in LIFO order. The close runs on normal completion and on typed failure alike.
+  effect fn emitScoped(self: &mut Self, sf: &SourceFile<'_>, operandId: NodeId, ctx: &mut FnCtx, tail: bool) -> Val
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !(run self.needsScope(sf, operandId, &ctx)) {
+      // Scope elision: nothing under this scope can register a finalizer.
+      self.deadBranches = self.deadBranches + 1
+      return run self.emitExpr(sf, operandId, &mut ctx, tail)
+    }
+    let ty = (run self.typeOf(sf, operandId, &ctx))
+    let mark = run ctx.newLocal(WASM_I32)
+    let result = run ctx.newLocal(wasmTy(ty))
+    run ctx.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run ctx.op1(OP_LOCAL_SET, mark)
+    run ctx.openFailBlock()
+    let v = run self.emitExpr(sf, operandId, &mut ctx, true)
+    run self.convert(sf, &mut ctx, v.ty, ty)
+    run ctx.op1(OP_LOCAL_SET, result)
+    run ctx.closeFailBlock()
+    run ctx.op1(OP_LOCAL_GET, mark)
+    run ctx.op1(OP_CALL, FN_SCOPE_CLOSE)
+    if !tail {
+      run ctx.failCheck()
+    }
+    run ctx.op1(OP_LOCAL_GET, result)
+    return Val { ty: ty, shape: v.shape }
+  }
+
+  // ---- Closures ----
+
+  /// Static closure record `[tableSlot: i64]` for a function without captures. Returns its address.
+  effect fn staticClosure(self: &mut Self, tableSlot: u32) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let addr = run self.facts.staticAlloc(8)
+    self.facts.staticWrite64(addr, u32.toU64(tableSlot))
+    return addr
+  }
+
+  /// Closure record for top-level function `fnIdx`: an adapter with the closure signature that
+  /// forwards its arguments to the function. Returns the static record address.
+  effect fn adapterFor(self: &mut Self, sf: &SourceFile<'_>, fnIdx: u32) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let existing = List<Adapter>.asSlice(&self.adapters)
+    let mut i: usize = 0
+    while i < existing.length {
+      if existing[i].fnIdx == fnIdx {
+        return existing[i].ptr
+      }
+      i = i + 1
+    }
+    let f = u32.toUsize(fnIdx)
+    let fnNodeId = List<FnSummary>.asSlice(&self.facts.functions)[f].nodeId
+    let retTy = List<FnSummary>.asSlice(&self.facts.functions)[f].retTy
+    let fnNode = sf.arena.get(fnNodeId)
+    if fnNode.list.count > CLOSURE_ARGS {
+      run self.facts.diag(sf, fnNode.a, "function with more than 4 parameters used as a closure")
+    }
+    if retTy == TY_F64 {
+      run self.facts.diag(sf, fnNode.a, "function returning f64 used as a closure; closure results are i64")
+    }
+    let mut body = ByteBuf.make()
+    let mut p: u32 = 0
+    while p < fnNode.list.count {
+      let paramNode = sf.arena.get(sf.arena.listAt(fnNode.list, p))
+      let paramTy = self.facts.annotationTy(sf, paramNode.b)
+      if paramTy == TY_F64 {
+        run self.facts.diag(sf, fnNode.a, "function with an f64 parameter used as a closure; closure parameters are i64")
+      }
+      if paramNode.c.isSome() {
+        // A closure call pads missing arguments with 0, which would bypass the default.
+        run self.facts.diag(sf, fnNode.a, "function with a default parameter used as a closure")
+      }
+      if p < CLOSURE_ARGS {
+        run body.op1(OP_LOCAL_GET, p + 1)
+        if paramTy == TY_F64 {
+          run body.push(OP_F64_CONVERT_I64_S)
+        }
+      } else if paramTy == TY_F64 {
+        run body.f64Const(0)
+      } else {
+        run body.i64Const(0)
+      }
+      p = p + 1
+    }
+    run body.op1(OP_CALL, FN_USER_BASE + fnIdx)
+    if retTy == TY_F64 {
+      run body.truncSatF64ToI64()
+    }
+    let mut params = List<u8>.make()
+    run List<u8>.appendRepeated(&mut params, WASM_I64, u32.toUsize(CLOSURE_ARGS + 1))
+    let noLocals = List<u8>.make()
+    let mut name = run String.copy(sf.nodeText(fnNode.a))
+    run name.append("$closure")
+    let funcIdx = run self.module.addFuncTyped(
+      String.view(&name),
+      List<u8>.asSlice(&params),
+      WASM_I64,
+      List<u8>.asSlice(&noLocals),
+      &body,
+      false,
+    )
+    let slot = run self.module.addTableEntry(funcIdx)
+    let ptr = run self.staticClosure(slot)
+    run List<Adapter>.append(&mut self.adapters, Adapter { fnIdx: fnIdx, ptr: ptr })
+    return ptr
+  }
+
+  /// Collects the identifiers used in value position under `id`.
+  effect fn collectUses(self: &Self, sf: &SourceFile<'_>, id: NodeId, out: &mut List<NodeId>) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
     if id.isNone() {
       return ()
     }
-    let node = sf.arena.get(id)
-    let k = node.kind
-    if k == KindYieldExpression {
-      isEffectGen.* = true
-      let inner = sf.arena.get(node.a)
-      if inner.kind == KindIdentifier {
-        let svcName = sf.nodeText(node.a)
-        drop run self.ensureService(svcName, 0)
-        usesEnv.* = true
-      } else {
-        run self.scanExpr(sf, node.a, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
-      }
+    if sf.arena.get(id).kind == KindIdentifier {
+      run List<NodeId>.append(&mut out, id)
       return ()
     }
-    if k == KindThrowStatement {
-      canFail.* = true
-      run self.scanExpr(sf, node.a, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
-      return ()
-    }
-    if k == KindCallExpression {
-      let callee = sf.arena.get(node.a)
-      if callee.kind == KindPropertyAccessExpression {
-        let obj = sf.nodeText(callee.a)
-        let method = sf.nodeText(callee.b)
-        if obj == "Effect" {
-          isEffectGen.* = true
-          if method == "fail" {
-            canFail.* = true
-          } else if method == "scoped" || method == "acquireRelease" {
-            usesScope.* = true
-          } else if method == "provideService" && node.list.count >= 3 {
-            let svcName = sf.nodeText(sf.arena.listAt(node.list, 1))
-            drop run self.ensureService(svcName, 0)
-            usesEnv.* = true
-          }
-        }
-      }
-      run self.scanExpr(sf, node.a, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
-      let mut i: u32 = 0
-      while i < node.list.count {
-        run self.scanExpr(sf, sf.arena.listAt(node.list, i), &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
-        i = i + 1
-      }
-      return ()
-    }
-    run self.scanExpr(sf, node.a, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
-    run self.scanExpr(sf, node.b, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
-    run self.scanExpr(sf, node.c, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
-    let mut i: u32 = 0
-    while i < node.list.count {
-      run self.scanExpr(sf, sf.arena.listAt(node.list, i), &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
+    let mut kids = List<NodeId>.make()
+    run valueChildren(sf, id, &mut kids)
+    let n = List<NodeId>.length(&kids)
+    let mut i: usize = 0
+    while i < n {
+      run self.collectUses(sf, List<NodeId>.get(&kids, i), &mut out)
       i = i + 1
     }
   }
 
-  effect fn stage1Scan<'src>(self: &mut Self, sf: &SourceFile<'src>) -> ()
+  /// Lambda lifting: compiles `lambdaId` to its own Wasm function with the closure signature and
+  /// puts it in the table. Free variables bound in `outer` are captured by value and appended to
+  /// `captures`; the lifted body reloads them from the closure record. Returns the table slot.
+  effect fn liftLambda(self: &mut Self, sf: &SourceFile<'_>, lambdaId: NodeId, outer: &FnCtx, captures: &mut List<Capture>) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let lambda = sf.arena.get(lambdaId)
+    let natural = lambdaParamCount(sf, lambdaId)
+    if natural > CLOSURE_ARGS {
+      run self.facts.diag(sf, lambdaId, "closure with more than 4 parameters")
+    }
+    let mut sub = run FnCtx.make(TY_I64, lambda.c)
+    drop run sub.declare("$env", TY_I64, -1)
+    let mut p: u32 = 0
+    while p < CLOSURE_ARGS {
+      if p < natural {
+        drop run sub.declare(sf.nodeText(lambdaParamName(sf, lambdaId, p)), TY_I64, -1)
+      } else {
+        drop run sub.declare("$pad", TY_I64, -1)
+      }
+      p = p + 1
+    }
+    sub.paramCount = CLOSURE_ARGS + 1
+
+    // Capture analysis: free identifiers that resolve to bindings of the enclosing function.
+    let mut uses = List<NodeId>.make()
+    run self.collectUses(sf, lambda.c, &mut uses)
+    let useCount = List<NodeId>.length(&uses)
+    let mut u: usize = 0
+    while u < useCount {
+      let name = sf.nodeText(List<NodeId>.get(&uses, u))
+      let vi = outer.find(name)
+      if vi >= 0 && sub.find(name) < 0 && (run countDecls(sf, lambdaId, name)) == 0 {
+        let info = outer.info(vi)
+        if info.constant.known {
+          // Constants need no capture slot: the lifted body folds them again.
+          let owned = run String.copy(name)
+          run List<LocalVar>.append(&mut sub.vars, LocalVar {
+            name: move owned,
+            index: 0,
+            ty: info.ty,
+            shape: -1,
+            scalarObject: false,
+            constant: info.constant,
+            errTagLocal: -1,
+            closure: false,
+            retShape: -1,
+          })
+        } else if info.scalarObject {
+          run self.facts.diag(sf, List<NodeId>.get(&uses, u), "closure captures a scalar-replaced object")
+        } else {
+          // Captures are copies. A variable that is reassigned anywhere would diverge from its copy.
+          if (run assigns(sf, outer.root, name)) || (run assigns(sf, lambda.c, name)) {
+            run self.facts.diag(sf, List<NodeId>.get(&uses, u), "closure captures a variable that is reassigned; captures are by value")
+          }
+          let slot = usize.toU32(List<Capture>.length(&captures))
+          let local = run sub.newLocal(wasmTy(info.ty))
+          run sub.op1(OP_LOCAL_GET, 0)
+          run sub.op(OP_I32_WRAP_I64)
+          run sub.loadField(info.ty, slot + 1)
+          run sub.op1(OP_LOCAL_SET, local)
+          run List<Capture>.append(&mut captures, Capture { outerIndex: info.index, ty: info.ty })
+          let mut tagLocal: i32 = -1
+          if info.errTagLocal >= 0 {
+            // A caught error is a (payload, tag) pair: capture both so a re-raise keeps its tag.
+            let tag = run sub.newLocal(WASM_I64)
+            run sub.op1(OP_LOCAL_GET, 0)
+            run sub.op(OP_I32_WRAP_I64)
+            run sub.loadField(TY_I64, slot + 2)
+            run sub.op1(OP_LOCAL_SET, tag)
+            run List<Capture>.append(&mut captures, Capture { outerIndex: i32.toU32(info.errTagLocal), ty: TY_I64 })
+            tagLocal = u32.wrappingToI32(tag)
+          }
+          run sub.bind(name, local, info.ty, info.shape, tagLocal)
+          if info.closure {
+            sub.markClosure(info.retShape)
+          }
+        }
+      }
+      u = u + 1
+    }
+
+    if sf.arena.get(lambda.c).kind == KindBlock {
+      let terminated = run self.emitStatements(sf, lambda.c, &mut sub)
+      if !terminated {
+        run sub.i64c(0)
+      }
+    } else {
+      let v = run self.emitExpr(sf, lambda.c, &mut sub, true)
+      run self.convert(sf, &mut sub, v.ty, TY_I64)
+    }
+    let funcIdx = run self.addCompiledFunc("lambda", &sub, false)
+    self.liftedClosures = self.liftedClosures + 1
+    return run self.module.addTableEntry(funcIdx)
+  }
+
+  /// Adds the finished function in `ctx` to the module.
+  effect fn addCompiledFunc(self: &mut Self, name: string, ctx: &FnCtx, exported: bool) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let types = List<u8>.asSlice(&ctx.localTypes)
+    let split = u32.toUsize(ctx.paramCount)
+    let mut params = List<u8>.make()
+    let mut locals = List<u8>.make()
+    let mut i: usize = 0
+    while i < types.length {
+      if i < split {
+        run List<u8>.append(&mut params, types[i])
+      } else {
+        run List<u8>.append(&mut locals, types[i])
+      }
+      i = i + 1
+    }
+    return run self.module.addFuncTyped(
+      name,
+      List<u8>.asSlice(&params),
+      wasmTy(ctx.resultTy),
+      List<u8>.asSlice(&locals),
+      &ctx.body,
+      exported,
+    )
+  }
+
+  /// Pushes a closure pointer for `id`: a lambda (lifted), a function name (adapter), or any other
+  /// closure-valued expression.
+  effect fn emitClosureValue(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let inner = unwrapParens(sf, id)
+    if isLambda(sf, inner) {
+      let mut captures = List<Capture>.make()
+      let slot = run self.liftLambda(sf, inner, &ctx, &mut captures)
+      let count = usize.toU32(List<Capture>.length(&captures))
+      if count == 0 {
+        let ptr = run self.staticClosure(slot)
+        run ctx.i64c(u32.toI64(ptr))
+        return ()
+      }
+      // Closure record on the heap: `[tableSlot][capture 0][capture 1]...`
+      let record = run ctx.newLocal(WASM_I32)
+      run self.emitAlloc(&mut ctx, 8 + count * 8, record)
+      run ctx.op1(OP_LOCAL_GET, record)
+      run ctx.i64c(u32.toI64(slot))
+      run ctx.storeField(TY_I64, 0)
+      let mut c: u32 = 0
+      while c < count {
+        let capture = List<Capture>.get(&captures, u32.toUsize(c))
+        run ctx.op1(OP_LOCAL_GET, record)
+        run ctx.op1(OP_LOCAL_GET, capture.outerIndex)
+        run ctx.storeField(capture.ty, c + 1)
+        c = c + 1
+      }
+      run ctx.op1(OP_LOCAL_GET, record)
+      run ctx.op(OP_I64_EXTEND_I32_U)
+      return ()
+    }
+    if inner.isSome() && sf.arena.get(inner).kind == KindIdentifier && ctx.find(sf.nodeText(inner)) < 0 {
+      let fi = self.facts.findFunc(sf.nodeText(inner))
+      if fi >= 0 {
+        let ptr = run self.adapterFor(sf, i32.toU32(fi))
+        run ctx.i64c(u32.toI64(ptr))
+        return ()
+      }
+    }
+    let v = run self.emitExpr(sf, id, &mut ctx, false)
+    run self.convert(sf, &mut ctx, v.ty, TY_I64)
+  }
+
+  // ---- Statements ----
+
+  /// Lowers the statements of block `blockId` in a fresh lexical scope.
+  /// Returns `true` when control never falls out of the block (it ends in `return`, `throw`, `break`,
+  /// or `continue`); statements after that point are dead and are not lowered.
+  effect fn emitStatements(self: &mut Self, sf: &SourceFile<'_>, blockId: NodeId, ctx: &mut FnCtx) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let block = sf.arena.get(blockId)
+    if block.kind != KindBlock {
+      return run self.emitStmt(sf, blockId, &mut ctx)
+    }
+    let mark = List<LocalVar>.length(&ctx.vars)
+    let mut terminated = false
+    let mut i: u32 = 0
+    while i < block.list.count {
+      let pattern = tryPatternAt(sf, block.list, i)
+      if pattern != 0 {
+        run self.emitTryCatch(sf, block.list, i, pattern, &mut ctx)
+        i = i + 4
+      } else {
+        terminated = run self.emitStmt(sf, sf.arena.listAt(block.list, i), &mut ctx)
+        i = i + 1
+        if terminated {
+          if i < block.list.count {
+            self.deadBranches = self.deadBranches + 1
+          }
+          break
+        }
+      }
+    }
+    List<LocalVar>.truncate(&mut ctx.vars, mark)
+    return terminated
+  }
+
+  /// `try { A } catch (e) { B }`: failures in `A` branch to the end of its block, then `B` runs with
+  /// `e` bound to the payload and `e._tag` to the tag id.
+  effect fn emitTryCatch(self: &mut Self, sf: &SourceFile<'_>, list: NodeList, index: u32, pattern: u32, ctx: &mut FnCtx) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.facts.eliminatedOps = self.facts.eliminatedOps + 1
+    run ctx.openFailBlock()
+    drop run self.emitStatements(sf, sf.arena.listAt(list, index + 1), &mut ctx)
+    run ctx.closeFailBlock()
+    run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
+    run ctx.openIf(WASM_VOID)
+    let mark = List<LocalVar>.length(&ctx.vars)
+    if pattern == 1 {
+      let catchCall = sf.arena.get(sf.arena.get(sf.arena.listAt(list, index + 2)).a)
+      let payload = run ctx.newLocal(WASM_I64)
+      let tagLocal = run ctx.newLocal(WASM_I64)
+      run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_VAL)
+      run ctx.op1(OP_LOCAL_SET, payload)
+      run ctx.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
+      run ctx.op(OP_I64_EXTEND_I32_U)
+      run ctx.op1(OP_LOCAL_SET, tagLocal)
+      run ctx.bind(sf.nodeText(sf.arena.listAt(catchCall.list, 0)), payload, TY_I64, -1, u32.wrappingToI32(tagLocal))
+    }
+    run ctx.i32c(0)
+    run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    drop run self.emitStatements(sf, sf.arena.listAt(list, index + 3), &mut ctx)
+    List<LocalVar>.truncate(&mut ctx.vars, mark)
+    run ctx.end()
+  }
+
+  effect fn emitStmt(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      return false
+    }
+    let node = sf.arena.get(id)
+    let k = node.kind
+
+    if k == KindBlock {
+      return run self.emitStatements(sf, id, &mut ctx)
+    }
+    if k == KindEmptyStatement || k == KindInterfaceDeclaration || k == KindTypeAliasDeclaration
+      || k == KindImportDeclaration {
+      return false
+    }
+    if k == KindVariableStatement {
+      run self.emitVariableStatement(sf, id, &mut ctx)
+      return false
+    }
+
+    if k == KindReturnStatement {
+      let target = ctx.retTop()
+      let fnTail = target.isFunction && ctx.failTop().isFunction
+      let returned = unwrapParens(sf, node.a)
+      let resultShape = ctx.resultShape
+      let literalReturn = target.isFunction && returned.isSome()
+        && sf.arena.get(returned).kind == KindObjectLiteralExpression
+        && self.facts.literalFits(sf, returned, resultShape)
+      let v = if literalReturn {
+        run self.emitObjectLiteralAs(sf, returned, &mut ctx, resultShape)
+      } else {
+        run self.emitExpr(sf, node.a, &mut ctx, fnTail)
+      }
+      if target.isFunction {
+        run self.checkLayout(sf, node.a, v.shape, resultShape)
+        let resultTy = ctx.resultTy
+        run self.convert(sf, &mut ctx, v.ty, resultTy)
+        run ctx.op(OP_RETURN)
+        return true
+      }
+      // `return` inside an inlined body: store the result and branch to the end of that body.
+      if target.resShape < 0 && v.shape >= 0 {
+        let mut resolved = target
+        resolved.resShape = v.shape
+        ctx.setRetTop(resolved)
+      }
+      run self.convert(sf, &mut ctx, v.ty, target.resTy)
+      run ctx.op1(OP_LOCAL_SET, i32.toU32(target.resLocal))
+      run ctx.br(target.depth)
+      return true
+    }
+
+    if k == KindThrowStatement {
+      self.facts.eliminatedOps = self.facts.eliminatedOps + 1
+      run self.emitFail(sf, node.a, &mut ctx)
+      return true
+    }
+
+    if k == KindIfStatement {
+      let cond = self.facts.constEval(sf, node.a, &ctx.vars)
+      if cond.known {
+        // Dead-branch elimination.
+        self.deadBranches = self.deadBranches + 1
+        if cond.truthy() {
+          return run self.emitStatements(sf, node.b, &mut ctx)
+        } else if node.c.isSome() {
+          return run self.emitStatements(sf, node.c, &mut ctx)
+        }
+        return false
+      }
+      run self.emitCond(sf, node.a, &mut ctx)
+      run ctx.openIf(WASM_VOID)
+      let thenEnds = run self.emitStatements(sf, node.b, &mut ctx)
+      let mut elseEnds = false
+      if node.c.isSome() {
+        run ctx.elseArm()
+        elseEnds = run self.emitStatements(sf, node.c, &mut ctx)
+      }
+      run ctx.end()
+      if thenEnds && elseEnds {
+        // Both arms left the block; tell the validator the join point is unreachable.
+        run ctx.op(OP_UNREACHABLE)
+        return true
+      }
+      return false
+    }
+
+    if k == KindWhileStatement {
+      let cond = self.facts.constEval(sf, node.a, &ctx.vars)
+      if cond.known && !cond.truthy() {
+        self.deadBranches = self.deadBranches + 1
+        return false
+      }
+      run ctx.openBlock()
+      let breakDepth = ctx.depth
+      run ctx.openLoop()
+      let continueDepth = ctx.depth
+      if !cond.known {
+        run self.emitCond(sf, node.a, &mut ctx)
+        run ctx.op(OP_I32_EQZ)
+        run ctx.brIf(breakDepth)
+      }
+      run List<LoopTarget>.append(&mut ctx.loops, LoopTarget { breakDepth: breakDepth, continueDepth: continueDepth })
+      drop run self.emitStatements(sf, node.b, &mut ctx)
+      ctx.popLoop()
+      run ctx.br(continueDepth)
+      run ctx.end()
+      run ctx.end()
+      return false
+    }
+
+    if k == KindExpressionStatement {
+      let expr = sf.arena.get(node.a)
+      if expr.kind == KindIdentifier {
+        let word = sf.nodeText(node.a)
+        let loopCount = List<LoopTarget>.length(&ctx.loops)
+        if (word == "break" || word == "continue") && ctx.find(word) < 0 {
+          if loopCount == 0 {
+            run self.facts.diag(sf, id, "break / continue outside a loop")
+            run ctx.op(OP_UNREACHABLE)
+            return true
+          }
+          let target = List<LoopTarget>.get(&ctx.loops, loopCount - 1)
+          if word == "break" {
+            run ctx.br(target.breakDepth)
+          } else {
+            run ctx.br(target.continueDepth)
+          }
+          return true
+        }
+      }
+      drop run self.emitExpr(sf, node.a, &mut ctx, false)
+      run ctx.op(OP_DROP)
+      return false
+    }
+
+    if k == KindFunctionDeclaration {
+      run self.facts.diag(sf, node.a, "nested function declarations are not supported; use a lambda")
+      return false
+    }
+    run self.facts.diag(sf, id, "unsupported statement")
+    run ctx.op(OP_UNREACHABLE)
+    return true
+  }
+
+  effect fn emitVariableStatement(self: &mut Self, sf: &SourceFile<'_>, id: NodeId, ctx: &mut FnCtx) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let listNode = sf.arena.get(sf.arena.get(id).a)
+    let isConst = (listNode.flags & NodeFlagsConst) != 0
+    let mut d: u32 = 0
+    while d < listNode.list.count {
+      let decl = sf.arena.get(sf.arena.listAt(listNode.list, d))
+      let name = sf.nodeText(decl.a)
+      let init = unwrapParens(sf, decl.c)
+
+      let declaredShape = self.facts.annotationShape(sf, decl.b)
+
+      // Scalar replacement: an object literal that never escapes lives in locals, with no allocation.
+      if init.isSome() && sf.arena.get(init).kind == KindObjectLiteralExpression {
+        let shape = if self.facts.literalFits(sf, init, declaredShape) {
+          declaredShape
+        } else {
+          self.facts.shapeOfLiteral(sf, init)
+        }
+        if shape >= 0 && (run countDecls(sf, ctx.root, name)) == 1 && !(run escapes(sf, ctx.root, name, false)) {
+          let fieldCount = self.facts.shapeFieldCount(shape)
+          let mut base: u32 = 0
+          let mut f: u32 = 0
+          while f < fieldCount {
+            let local = run ctx.newLocal(wasmTy(self.facts.fieldAt(shape, f).ty))
+            if f == 0 {
+              base = local
+            }
+            f = f + 1
+          }
+          let literal = sf.arena.get(init)
+          let mut p: u32 = 0
+          while p < literal.list.count {
+            let propId = sf.arena.listAt(literal.list, p)
+            let field = self.facts.fieldOf(shape, sf.nodeText(sf.arena.get(propId).a))
+            run self.emitPropertyValue(sf, propId, &mut ctx, field.ty, field.shape)
+            run ctx.op1(OP_LOCAL_SET, base + field.index)
+            p = p + 1
+          }
+          let owned = run String.copy(name)
+          run List<LocalVar>.append(&mut ctx.vars, LocalVar {
+            name: move owned,
+            index: base,
+            ty: TY_I64,
+            shape: shape,
+            scalarObject: true,
+            constant: ConstVal.unknown(),
+            errTagLocal: -1,
+            closure: false,
+            retShape: -1,
+          })
+          self.scalarReplaced = self.scalarReplaced + 1
+          d = d + 1
+          continue
+        }
+      }
+
+      let folded = if isConst && decl.c.isSome() {
+        self.facts.constEval(sf, decl.c, &ctx.vars)
+      } else {
+        ConstVal.unknown()
+      }
+      let annotated = decl.b.isSome()
+      let annotatedTy = self.facts.annotationTy(sf, decl.b)
+      let mut ty = annotatedTy
+      let mut shape = declaredShape
+      // The binding holds a closure when it starts as a lambda, a function, or another closure.
+      let holdsClosure = isLambda(sf, init) || self.isKnownClosure(sf, init, &ctx)
+        || (init.isSome() && sf.arena.get(init).kind == KindIdentifier
+          && ctx.find(sf.nodeText(init)) < 0 && self.facts.findFunc(sf.nodeText(init)) >= 0)
+      if decl.c.isSome() {
+        let v = run self.emitExprAs(sf, decl.c, &mut ctx, declaredShape)
+        run self.checkLayout(sf, decl.c, v.shape, declaredShape)
+        if !(annotated && annotatedTy == TY_F64) {
+          ty = v.ty
+        }
+        if shape == -1 {
+          shape = v.shape
+        }
+        run self.convert(sf, &mut ctx, v.ty, ty)
+      } else {
+        run ctx.zero(ty)
+      }
+      let local = run ctx.declare(name, ty, shape)
+      run ctx.op1(OP_LOCAL_SET, local)
+      if holdsClosure {
+        let retShape = self.facts.lambdaStructResult(sf, init)
+        ctx.markClosure(retShape)
+      }
+      if folded.known && folded.ty == ty {
+        // Constant propagation: later reads of this `const` fold to the immediate.
+        let vars = List<LocalVar>.asMutSlice(&mut ctx.vars)
+        vars[vars.length - 1].constant = folded
+      }
+      d = d + 1
+    }
+  }
+
+  // ---- Functions ----
+
+  /// Lowers user function `fnIdx` into its reserved Wasm function.
+  effect fn emitFunction(self: &mut Self, sf: &SourceFile<'_>, fnIdx: u32, resetErrTag: bool) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let f = u32.toUsize(fnIdx)
+    let fnNodeId = List<FnSummary>.asSlice(&self.facts.functions)[f].nodeId
+    let retTy = List<FnSummary>.asSlice(&self.facts.functions)[f].retTy
+    let fnNode = sf.arena.get(fnNodeId)
+    let mut ctx = run FnCtx.make(retTy, fnNode.c)
+    ctx.resultShape = List<FnSummary>.asSlice(&self.facts.functions)[f].retShape
+    let mut p: u32 = 0
+    while p < fnNode.list.count {
+      let paramNode = sf.arena.get(sf.arena.listAt(fnNode.list, p))
+      let paramTy = self.facts.annotationTy(sf, paramNode.b)
+      let paramShape = self.facts.annotationShape(sf, paramNode.b)
+      drop run ctx.declare(sf.nodeText(paramNode.a), paramTy, paramShape)
+      p = p + 1
+    }
+    ctx.paramCount = fnNode.list.count
+    if resetErrTag {
+      // Host entry point: start from a clean error register.
+      run ctx.i32c(0)
+      run ctx.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    }
+    let terminated = run self.emitStatements(sf, fnNode.c, &mut ctx)
+    if !terminated {
+      // Falling off the end returns 0.
+      run ctx.zero(retTy)
+    }
+    let types = List<u8>.asSlice(&ctx.localTypes)
+    let split = u32.toUsize(ctx.paramCount)
+    let mut locals = List<u8>.make()
+    let mut i: usize = split
+    while i < types.length {
+      run List<u8>.append(&mut locals, types[i])
+      i = i + 1
+    }
+    run self.module.setFuncBody(FN_USER_BASE + fnIdx, List<u8>.asSlice(&locals), &ctx.body)
+  }
+
+  /// Exported entry for a function that can leave finalizers pending: it owns the root scope. It
+  /// clears `$err_tag`, calls the function, then closes every finalizer registered during the call.
+  effect fn emitRootScopeWrapper(self: &mut Self, sf: &SourceFile<'_>, fnIdx: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let f = u32.toUsize(fnIdx)
+    let fnNodeId = List<FnSummary>.asSlice(&self.facts.functions)[f].nodeId
+    let retTy = List<FnSummary>.asSlice(&self.facts.functions)[f].retTy
+    let fnNode = sf.arena.get(fnNodeId)
+    let mut params = List<u8>.make()
+    let mut body = ByteBuf.make()
+    let mark = fnNode.list.count
+    run body.i32Const(0)
+    run body.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    run body.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run body.op1(OP_LOCAL_SET, mark)
+    let mut p: u32 = 0
+    while p < fnNode.list.count {
+      let paramTy = self.facts.annotationTy(sf, sf.arena.get(sf.arena.listAt(fnNode.list, p)).b)
+      run List<u8>.append(&mut params, wasmTy(paramTy))
+      run body.op1(OP_LOCAL_GET, p)
+      p = p + 1
+    }
+    run body.op1(OP_CALL, FN_USER_BASE + fnIdx)
+    run body.op1(OP_LOCAL_GET, mark)
+    run body.op1(OP_CALL, FN_SCOPE_CLOSE)
+    let locals: [u8; 1] = [WASM_I32]
+    let mut name = run String.copy(sf.nodeText(fnNode.a))
+    run name.append("$export")
+    let funcIdx = run self.module.addFuncTyped(
+      String.view(&name),
+      List<u8>.asSlice(&params),
+      wasmTy(retTy),
+      &locals,
+      &body,
+      false,
+    )
+    run self.module.addExport(sf.nodeText(fnNode.a), 0x00, funcIdx)
+  }
+
+  // ---- Stage 6: Image (runtime helpers, static metadata, ABI exports) ----
+
+  /// `$alloc(size: i32) -> i32`: bump allocation, 8-byte aligned, growing memory on demand.
+  effect fn emitAllocRuntime(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut b = ByteBuf.make()
+    // end = heap_ptr + ((size + 7) & -8)
+    run b.op1(OP_GLOBAL_GET, GLOBAL_HEAP_PTR)
+    run b.op1(OP_LOCAL_TEE, 1)
+    run b.op1(OP_LOCAL_GET, 0)
+    run b.i32Const(7)
+    run b.push(OP_I32_ADD)
+    run b.i32Const(-8)
+    run b.push(OP_I32_AND)
+    run b.push(OP_I32_ADD)
+    run b.op1(OP_LOCAL_TEE, 2)
+    // if end > memory.size * 65536 -> memory.grow
+    run b.memoryOp(OP_MEMORY_SIZE)
+    run b.i32Const(16)
+    run b.push(OP_I32_SHL)
+    run b.push(OP_I32_GT_U)
+    run b.push(OP_IF)
+    run b.push(WASM_VOID)
+    run b.op1(OP_LOCAL_GET, 2)
+    run b.memoryOp(OP_MEMORY_SIZE)
+    run b.i32Const(16)
+    run b.push(OP_I32_SHL)
+    run b.push(OP_I32_SUB)
+    run b.i32Const(65535)
+    run b.push(OP_I32_ADD)
+    run b.i32Const(16)
+    run b.push(OP_I32_SHR_U)
+    run b.memoryOp(OP_MEMORY_GROW)
+    run b.i32Const(-1)
+    run b.push(OP_I32_EQ)
+    run b.push(OP_IF)
+    run b.push(WASM_VOID)
+    run b.push(OP_UNREACHABLE) // out of memory
+    run b.push(OP_END)
+    run b.push(OP_END)
+    run b.op1(OP_LOCAL_GET, 2)
+    run b.op1(OP_GLOBAL_SET, GLOBAL_HEAP_PTR)
+    run b.op1(OP_LOCAL_GET, 1)
+    let locals: [u8; 2] = [WASM_I32, WASM_I32]
+    run self.module.setFuncBody(FN_ALLOC, &locals, &b)
+  }
+
+  /// `$scope_push(closure: i64, resource: i64)`: pushes one finalizer entry. Traps on overflow.
+  effect fn emitScopePushRuntime(self: &mut Self, scopeLimit: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut b = ByteBuf.make()
+    run b.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run b.i32Const(u32.wrappingToI32(scopeLimit))
+    run b.push(OP_I32_GE_U)
+    run b.push(OP_IF)
+    run b.push(WASM_VOID)
+    run b.push(OP_UNREACHABLE) // finalizer stack overflow
+    run b.push(OP_END)
+    run b.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run b.op1(OP_LOCAL_GET, 0)
+    run b.memOp(OP_I64_STORE, 3, 0)
+    run b.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run b.op1(OP_LOCAL_GET, 1)
+    run b.memOp(OP_I64_STORE, 3, 8)
+    run b.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run b.i32Const(u32.wrappingToI32(SCOPE_ENTRY_BYTES))
+    run b.push(OP_I32_ADD)
+    run b.op1(OP_GLOBAL_SET, GLOBAL_SCOPE_SP)
+    let noLocals: [u8; 0] = []
+    run self.module.setFuncBody(FN_SCOPE_PUSH, &noLocals, &b)
+  }
+
+  /// `$scope_close(mark: i32)`: pops and runs finalizers down to `mark`, newest first. The pending
+  /// typed failure is saved around the finalizers and restored afterwards; a failure raised by a
+  /// finalizer itself is discarded.
+  effect fn emitScopeCloseRuntime(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut b = ByteBuf.make()
+    let locals: [u8; 3] = [WASM_I32, WASM_I64, WASM_I32]
+    let finalizerType = run self.module.addType(CLOSURE_ARGS + 1, WASM_I64)
+    // Fast exit: nothing was registered above the mark.
+    run b.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run b.op1(OP_LOCAL_GET, 0)
+    run b.push(OP_I32_LE_U)
+    run b.push(OP_IF)
+    run b.push(WASM_VOID)
+    run b.push(OP_RETURN)
+    run b.push(OP_END)
+    run b.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
+    run b.op1(OP_LOCAL_SET, 1)
+    run b.op1(OP_GLOBAL_GET, GLOBAL_ERR_VAL)
+    run b.op1(OP_LOCAL_SET, 2)
+    run b.i32Const(0)
+    run b.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    run b.push(OP_BLOCK)
+    run b.push(WASM_VOID)
+    run b.push(OP_LOOP)
+    run b.push(WASM_VOID)
+    run b.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run b.op1(OP_LOCAL_GET, 0)
+    run b.push(OP_I32_LE_U)
+    run b.op1(OP_BR_IF, 1)
+    // Pop before the call so a finalizer that opens its own scope sees a consistent stack.
+    run b.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run b.i32Const(u32.wrappingToI32(SCOPE_ENTRY_BYTES))
+    run b.push(OP_I32_SUB)
+    run b.op1(OP_LOCAL_TEE, 3)
+    run b.op1(OP_GLOBAL_SET, GLOBAL_SCOPE_SP)
+    run b.op1(OP_LOCAL_GET, 3)
+    run b.memOp(OP_I64_LOAD, 3, 0) // closure -> env argument
+    run b.op1(OP_LOCAL_GET, 3)
+    run b.memOp(OP_I64_LOAD, 3, 8) // resource argument
+    let mut pad: u32 = 1
+    while pad < CLOSURE_ARGS {
+      run b.i64Const(0)
+      pad = pad + 1
+    }
+    run b.op1(OP_LOCAL_GET, 3)
+    run b.memOp(OP_I64_LOAD, 3, 0)
+    run b.push(OP_I32_WRAP_I64)
+    run b.memOp(OP_I64_LOAD, 3, 0) // table slot from the closure record
+    run b.push(OP_I32_WRAP_I64)
+    run b.callIndirect(finalizerType)
+    run b.push(OP_DROP)
+    run b.i32Const(0)
+    run b.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    run b.op1(OP_BR, 0)
+    run b.push(OP_END)
+    run b.push(OP_END)
+    run b.op1(OP_LOCAL_GET, 1)
+    run b.op1(OP_GLOBAL_SET, GLOBAL_ERR_TAG)
+    run b.op1(OP_LOCAL_GET, 2)
+    run b.op1(OP_GLOBAL_SET, GLOBAL_ERR_VAL)
+    run self.module.setFuncBody(FN_SCOPE_CLOSE, &locals, &b)
+  }
+
+  /// Adds an exported zero-argument getter returning `i32`.
+  effect fn addGetter(self: &mut Self, name: string, body: &ByteBuf, resultType: u8) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let none: [u8; 0] = []
+    drop run self.module.addFuncTyped(name, &none, resultType, &none, body, true)
+  }
+
+  /// Adds `name(index: i32) -> i32` returning the string record address at `table[index - first]`,
+  /// or `0` when `index` is out of range.
+  effect fn addNameLookup(self: &mut Self, name: string, tableAddr: u32, count: u32, first: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut b = ByteBuf.make()
+    run b.op1(OP_LOCAL_GET, 0)
+    run b.i32Const(u32.wrappingToI32(first))
+    run b.push(OP_I32_SUB)
+    run b.op1(OP_LOCAL_TEE, 1)
+    run b.i32Const(u32.wrappingToI32(count))
+    run b.push(OP_I32_GE_U)
+    run b.push(OP_IF)
+    run b.push(WASM_VOID)
+    run b.i32Const(0)
+    run b.push(OP_RETURN)
+    run b.push(OP_END)
+    run b.op1(OP_LOCAL_GET, 1)
+    run b.i32Const(4)
+    run b.push(OP_I32_MUL)
+    run b.memOp(OP_I32_LOAD, 2, tableAddr)
+    let params: [u8; 1] = [WASM_I32]
+    let locals: [u8; 1] = [WASM_I32]
+    drop run self.module.addFuncTyped(name, &params, WASM_I32, &locals, &b, true)
+  }
+
+  /// Reports top-level statements that would not run: only declarations are compiled. VibeLang's
+  /// `error Name { ... }` and the `effect` word before a function are declaration syntax.
+  effect fn checkTopLevel(self: &mut Self, sf: &SourceFile<'_>) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
     let root = sf.arena.get(sf.root)
@@ -286,602 +3369,282 @@ impl AotCompiler {
     while i < root.list.count {
       let stmtId = sf.arena.listAt(root.list, i)
       let stmt = sf.arena.get(stmtId)
-      // Detect top-level `const SvcLayer = Layer.succeed(ServiceName, 42)`
-      if stmt.kind == KindVariableStatement {
-        let listNode = sf.arena.get(stmt.a)
-        let mut d: u32 = 0
-        while d < listNode.list.count {
-          let decl = sf.arena.get(sf.arena.listAt(listNode.list, d))
-          if decl.c.isSome() {
-            let init = sf.arena.get(decl.c)
-            if init.kind == KindCallExpression {
-              let callee = sf.arena.get(init.a)
-              if callee.kind == KindPropertyAccessExpression
-                && sf.nodeText(callee.a) == "Layer"
-                && sf.nodeText(callee.b) == "succeed"
-                && init.list.count >= 2 {
-                let svcName = sf.nodeText(sf.arena.listAt(init.list, 0))
-                let valText = sf.nodeText(sf.arena.listAt(init.list, 1))
-                let val = parseIntegerLiteral(valText)
-                drop run self.ensureService(svcName, val)
-                self.eliminatedOps = self.eliminatedOps + 1
-              }
-            }
-          }
-          d = d + 1
+      let k = stmt.kind
+      let mut ok = k == KindFunctionDeclaration || k == KindVariableStatement || k == KindInterfaceDeclaration
+        || k == KindTypeAliasDeclaration || k == KindImportDeclaration || k == KindEmptyStatement
+      if k == KindExpressionStatement && sf.arena.get(stmt.a).kind == KindIdentifier {
+        let word = sf.nodeText(stmt.a)
+        if word == "effect" && i + 1 < root.list.count
+          && sf.arena.get(sf.arena.listAt(root.list, i + 1)).kind == KindFunctionDeclaration {
+          ok = true
         }
-      } else if stmt.kind == KindFunctionDeclaration {
-        let name = sf.nodeText(stmt.a)
-        let mut isEffectGen = false
-        let mut canFail = false
-        let mut usesEnv = false
-        let mut usesScope = false
-        run self.scanExpr(sf, stmt.c, &mut isEffectGen, &mut canFail, &mut usesEnv, &mut usesScope)
-        let tier = if canFail || isEffectGen { TierSyncFail } else { TierPure }
-        let ownedName = run String.copy(name)
-        let fnIdx = usize.toU32(List<FnSummary>.length(&self.functions))
-        run List<FnSummary>.append(&mut self.functions, FnSummary {
-          name: move ownedName,
-          nodeId: stmtId,
-          paramCount: stmt.list.count,
-          exported: (stmt.modifiers & ModifierFlagsExport) != 0,
-          isEffectGen: isEffectGen,
-          canFail: canFail,
-          usesEnv: usesEnv,
-          usesScope: usesScope,
-          tier: tier,
-          wasmFuncIdx: fnIdx,
-        })
+        if word == "error" && i + 1 < root.list.count {
+          // `error Name` and its optional `{ fields }` block.
+          ok = true
+          i = i + 1
+          if i + 1 < root.list.count && sf.arena.get(sf.arena.listAt(root.list, i + 1)).kind == KindBlock {
+            i = i + 1
+          }
+        }
+      }
+      if !ok {
+        run self.facts.diag(sf, stmtId, "top-level statement is not executed; only declarations are compiled")
       }
       i = i + 1
     }
   }
 
-  // ---- Stage 4: Walk & Lower AST -> Wasm Instructions ----
-
-  fn findLocal(locals: &List<LocalVar>, name: string) -> i32 {
-    let slice = List<LocalVar>.asSlice(locals)
-    let mut i: usize = 0
-    while i < slice.length {
-      if String.view(&slice[i].name) == name {
-        return u32.toI32(slice[i].index)
-      }
-      i = i + 1
+  /// Whether user function `fnIdx` can be exported under its own name. Reserved names and a second
+  /// function of the same name would make the export section invalid.
+  fn exportNameAllowed(self: &Self, sf: &SourceFile<'_>, fnIdx: usize) -> bool {
+    let fnNode = sf.arena.get(List<FnSummary>.asSlice(&self.facts.functions)[fnIdx].nodeId)
+    let name = sf.nodeText(fnNode.a)
+    if name == "memory" || String.startsWith(name, "__ts_silk_") {
+      return false
     }
-    return -1
-  }
-
-  effect fn ensureLocal(locals: &mut List<LocalVar>, name: string) -> u32
-    ! OutOfMemoryError
-    ? &mut Allocator {
-    let existing = AotCompiler.findLocal(&locals, name)
-    if existing >= 0 {
-      return i32.toU32(existing)
-    }
-    let idx = usize.toU32(List<LocalVar>.length(&locals))
-    let owned = run String.copy(name)
-    run List<LocalVar>.append(&mut locals, LocalVar { name: move owned, index: idx })
-    return idx
-  }
-
-  effect fn emitExpr<'src>(
-    self: &mut Self,
-    sf: &SourceFile<'src>,
-    id: NodeId,
-    locals: &mut List<LocalVar>,
-    body: &mut ByteBuf,
-  ) -> ()
-    ! OutOfMemoryError
-    ? &mut Allocator {
-    if id.isNone() {
-      run body.push(OP_I64_CONST)
-      run body.pushI64(0)
-      return ()
-    }
-    let node = sf.arena.get(id)
-    let k = node.kind
-
-    if k == KindNumericLiteral {
-      let val = parseIntegerLiteral(sf.nodeText(id))
-      run body.push(OP_I64_CONST)
-      run body.pushI64(val)
-      return ()
-    }
-    if k == KindTrueKeyword {
-      run body.push(OP_I64_CONST)
-      run body.pushI64(1)
-      return ()
-    }
-    if k == KindFalseKeyword {
-      run body.push(OP_I64_CONST)
-      run body.pushI64(0)
-      return ()
-    }
-    if k == KindParenthesizedExpression {
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      return ()
-    }
-    if k == KindIdentifier {
-      let name = sf.nodeText(id)
-      let localIdx = AotCompiler.findLocal(&locals, name)
-      if localIdx >= 0 {
-        run body.push(OP_LOCAL_GET)
-        run body.pushU32(i32.toU32(localIdx))
-        return ()
-      }
-      let svcGlobal = self.findServiceGlobal(name)
-      if svcGlobal >= 0 {
-        // Direct $AppEnv slot load!
-        run body.push(OP_GLOBAL_GET)
-        run body.pushU32(i32.toU32(svcGlobal))
-        return ()
-      }
-      run body.push(OP_I64_CONST)
-      run body.pushI64(0)
-      return ()
-    }
-
-    if k == KindPrefixUnaryExpression {
-      if node.operatorKind == KindMinusToken {
-        run body.push(OP_I64_CONST)
-        run body.pushI64(0)
-        run self.emitExpr(sf, node.a, &mut locals, &mut body)
-        run body.push(OP_I64_SUB)
-        return ()
-      }
-      if node.operatorKind == KindExclamationToken {
-        run self.emitExpr(sf, node.a, &mut locals, &mut body)
-        run body.push(OP_I64_EQZ)
-        run body.push(OP_I64_EXTEND_I32_U)
-        return ()
-      }
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      return ()
-    }
-
-    if k == KindBinaryExpression {
-      let op = node.operatorKind
-      if op == KindEqualsToken {
-        let targetName = sf.nodeText(node.a)
-        let lidx = run AotCompiler.ensureLocal(&mut locals, targetName)
-        run self.emitExpr(sf, node.b, &mut locals, &mut body)
-        run body.push(OP_LOCAL_SET)
-        run body.pushU32(lidx)
-        run body.push(OP_LOCAL_GET)
-        run body.pushU32(lidx)
-        return ()
-      }
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      run self.emitExpr(sf, node.b, &mut locals, &mut body)
-      if op == KindPlusToken {
-        run body.push(OP_I64_ADD)
-        return ()
-      }
-      if op == KindMinusToken {
-        run body.push(OP_I64_SUB)
-        return ()
-      }
-      if op == KindAsteriskToken {
-        run body.push(OP_I64_MUL)
-        return ()
-      }
-      if op == KindSlashToken {
-        run body.push(OP_I64_DIV_S)
-        return ()
-      }
-      if op == KindPercentToken {
-        run body.push(OP_I64_REM_S)
-        return ()
-      }
-      if op == KindAmpersandAmpersandToken {
-        run body.push(OP_I64_AND)
-        return ()
-      }
-      if op == KindBarBarToken {
-        run body.push(OP_I64_OR)
-        return ()
-      }
-      if op == KindEqualsEqualsToken || op == KindEqualsEqualsEqualsToken {
-        run body.push(OP_I64_EQ)
-        run body.push(OP_I64_EXTEND_I32_U)
-        return ()
-      }
-      if op == KindExclamationEqualsToken || op == KindExclamationEqualsEqualsToken {
-        run body.push(OP_I64_NE)
-        run body.push(OP_I64_EXTEND_I32_U)
-        return ()
-      }
-      if op == KindLessThanToken {
-        run body.push(OP_I64_LT_S)
-        run body.push(OP_I64_EXTEND_I32_U)
-        return ()
-      }
-      if op == KindLessThanEqualsToken {
-        run body.push(OP_I64_LE_S)
-        run body.push(OP_I64_EXTEND_I32_U)
-        return ()
-      }
-      if op == KindGreaterThanToken {
-        run body.push(OP_I64_GT_S)
-        run body.push(OP_I64_EXTEND_I32_U)
-        return ()
-      }
-      if op == KindGreaterThanEqualsToken {
-        run body.push(OP_I64_GE_S)
-        run body.push(OP_I64_EXTEND_I32_U)
-        return ()
-      }
-      run body.push(OP_I64_ADD)
-      return ()
-    }
-
-    if k == KindConditionalExpression {
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      run body.push(OP_I64_EQZ)
-      run body.push(OP_I32_EQZ)
-      run body.push(OP_IF)
-      run body.push(WASM_I64)
-      run self.emitExpr(sf, node.b, &mut locals, &mut body)
-      run body.push(OP_ELSE)
-      run self.emitExpr(sf, node.c, &mut locals, &mut body)
-      run body.push(OP_END)
-      return ()
-    }
-
-    // `yield* expr` — Effect elimination!
-    if k == KindYieldExpression {
-      self.eliminatedOps = self.eliminatedOps + 1
-      let inner = sf.arena.get(node.a)
-      // `yield* ServiceName` -> direct Wasm global load ($AppEnv)
-      if inner.kind == KindIdentifier {
-        let svcGlobal = self.findServiceGlobal(sf.nodeText(node.a))
-        if svcGlobal >= 0 {
-          run body.push(OP_GLOBAL_GET)
-          run body.pushU32(i32.toU32(svcGlobal))
-          return ()
-        }
-      }
-      // Evaluate inner expression, then propagate error if `$err_tag != 0`
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      run body.push(OP_GLOBAL_GET)
-      run body.pushU32(GLOBAL_ERR_TAG)
-      run body.push(OP_IF)
-      run body.push(WASM_VOID)
-      run body.push(OP_I64_CONST)
-      run body.pushI64(0)
-      run body.push(OP_RETURN)
-      run body.push(OP_END)
-      return ()
-    }
-
-    if k == KindCallExpression {
-      let callee = sf.arena.get(node.a)
-      // Effect.* intrinsic elimination
-      if callee.kind == KindPropertyAccessExpression {
-        let obj = sf.nodeText(callee.a)
-        let method = sf.nodeText(callee.b)
-        if obj == "Effect" {
-          self.eliminatedOps = self.eliminatedOps + 1
-          // Effect.succeed(x) -> direct x (zero allocation!)
-          if method == "succeed" && node.list.count >= 1 {
-            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
-            return ()
-          }
-          // Effect.fail(code) -> set $err_tag=1, $err_val=code, return 0
-          if method == "fail" && node.list.count >= 1 {
-            run body.push(OP_I32_CONST)
-            run body.pushI64(1)
-            run body.push(OP_GLOBAL_SET)
-            run body.pushU32(GLOBAL_ERR_TAG)
-            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
-            run body.push(OP_GLOBAL_SET)
-            run body.pushU32(GLOBAL_ERR_VAL)
-            run body.push(OP_I64_CONST)
-            run body.pushI64(0)
-            return ()
-          }
-          // Effect.gen(function* () { ... }) -> inline generator body directly into Wasm!
-          if method == "gen" && node.list.count >= 1 {
-            let genArg = sf.arena.get(sf.arena.listAt(node.list, 0))
-            if genArg.kind == KindFunctionExpression {
-              run self.emitStmt(sf, genArg.c, &mut locals, &mut body)
-              run body.push(OP_I64_CONST)
-              run body.pushI64(0)
-              return ()
-            }
-          }
-          // Effect.catchAll(eff, fallbackVal) -> if $err_tag != 0 { $err_tag = 0; fallbackVal }
-          if method == "catchAll" && node.list.count >= 2 {
-            let resLocal = run AotCompiler.ensureLocal(&mut locals, "__catch_res")
-            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
-            run body.push(OP_LOCAL_SET)
-            run body.pushU32(resLocal)
-            run body.push(OP_GLOBAL_GET)
-            run body.pushU32(GLOBAL_ERR_TAG)
-            run body.push(OP_IF)
-            run body.push(WASM_I64)
-            run body.push(OP_I32_CONST)
-            run body.pushI64(0)
-            run body.push(OP_GLOBAL_SET)
-            run body.pushU32(GLOBAL_ERR_TAG)
-            run self.emitExpr(sf, sf.arena.listAt(node.list, 1), &mut locals, &mut body)
-            run body.push(OP_ELSE)
-            run body.push(OP_LOCAL_GET)
-            run body.pushU32(resLocal)
-            run body.push(OP_END)
-            return ()
-          }
-          // Effect.provideService(eff, ServiceName, value) -> save/set/restore $AppEnv global
-          if method == "provideService" && node.list.count >= 3 {
-            let svcName = sf.nodeText(sf.arena.listAt(node.list, 1))
-            let svcGlobal = run self.ensureService(svcName, 0)
-            let savedLocal = run AotCompiler.ensureLocal(&mut locals, "__saved_svc")
-            let outLocal = run AotCompiler.ensureLocal(&mut locals, "__provide_out")
-            // saved = global[svc]
-            run body.push(OP_GLOBAL_GET)
-            run body.pushU32(svcGlobal)
-            run body.push(OP_LOCAL_SET)
-            run body.pushU32(savedLocal)
-            // global[svc] = value
-            run self.emitExpr(sf, sf.arena.listAt(node.list, 2), &mut locals, &mut body)
-            run body.push(OP_GLOBAL_SET)
-            run body.pushU32(svcGlobal)
-            // out = eval(eff)
-            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
-            run body.push(OP_LOCAL_SET)
-            run body.pushU32(outLocal)
-            // global[svc] = saved
-            run body.push(OP_LOCAL_GET)
-            run body.pushU32(savedLocal)
-            run body.push(OP_GLOBAL_SET)
-            run body.pushU32(svcGlobal)
-            run body.push(OP_LOCAL_GET)
-            run body.pushU32(outLocal)
-            return ()
-          }
-          // Effect.scoped(eff) -> deterministic scope depth increment/decrement
-          if method == "scoped" && node.list.count >= 1 {
-            let outLocal = run AotCompiler.ensureLocal(&mut locals, "__scoped_out")
-            run body.push(OP_GLOBAL_GET)
-            run body.pushU32(GLOBAL_SCOPE_DEPTH)
-            run body.push(OP_I32_CONST)
-            run body.pushI64(1)
-            run body.push(OP_I32_ADD)
-            run body.push(OP_GLOBAL_SET)
-            run body.pushU32(GLOBAL_SCOPE_DEPTH)
-            run self.emitExpr(sf, sf.arena.listAt(node.list, 0), &mut locals, &mut body)
-            run body.push(OP_LOCAL_SET)
-            run body.pushU32(outLocal)
-            run body.push(OP_GLOBAL_GET)
-            run body.pushU32(GLOBAL_SCOPE_DEPTH)
-            run body.push(OP_I32_CONST)
-            run body.pushI64(1)
-            run body.push(OP_I32_SUB)
-            run body.push(OP_GLOBAL_SET)
-            run body.pushU32(GLOBAL_SCOPE_DEPTH)
-            run body.push(OP_LOCAL_GET)
-            run body.pushU32(outLocal)
-            return ()
-          }
-        }
-      }
-
-      // Direct user function call
-      if callee.kind == KindIdentifier {
-        let fnName = sf.nodeText(node.a)
-        let fnIdx = self.findFuncIndex(fnName)
-        if fnIdx >= 0 {
-          let mut a: u32 = 0
-          while a < node.list.count {
-            run self.emitExpr(sf, sf.arena.listAt(node.list, a), &mut locals, &mut body)
-            a = a + 1
-          }
-          run body.push(OP_CALL)
-          run body.pushU32(i32.toU32(fnIdx))
-          return ()
-        }
-      }
-    }
-
-    run body.push(OP_I64_CONST)
-    run body.pushI64(0)
-  }
-
-  effect fn emitStmt<'src>(
-    self: &mut Self,
-    sf: &SourceFile<'src>,
-    id: NodeId,
-    locals: &mut List<LocalVar>,
-    body: &mut ByteBuf,
-  ) -> ()
-    ! OutOfMemoryError
-    ? &mut Allocator {
-    if id.isNone() {
-      return ()
-    }
-    let node = sf.arena.get(id)
-    let k = node.kind
-
-    if k == KindBlock {
-      let mut i: u32 = 0
-      while i < node.list.count {
-        run self.emitStmt(sf, sf.arena.listAt(node.list, i), &mut locals, &mut body)
-        i = i + 1
-      }
-      return ()
-    }
-
-    if k == KindVariableStatement {
-      let listNode = sf.arena.get(node.a)
-      let mut i: u32 = 0
-      while i < listNode.list.count {
-        let decl = sf.arena.get(sf.arena.listAt(listNode.list, i))
-        let name = sf.nodeText(decl.a)
-        let lidx = run AotCompiler.ensureLocal(&mut locals, name)
-        run self.emitExpr(sf, decl.c, &mut locals, &mut body)
-        run body.push(OP_LOCAL_SET)
-        run body.pushU32(lidx)
-        i = i + 1
-      }
-      return ()
-    }
-
-    if k == KindReturnStatement {
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      run body.push(OP_RETURN)
-      return ()
-    }
-
-    if k == KindThrowStatement {
-      self.eliminatedOps = self.eliminatedOps + 1
-      run body.push(OP_I32_CONST)
-      run body.pushI64(1)
-      run body.push(OP_GLOBAL_SET)
-      run body.pushU32(GLOBAL_ERR_TAG)
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      run body.push(OP_GLOBAL_SET)
-      run body.pushU32(GLOBAL_ERR_VAL)
-      run body.push(OP_I64_CONST)
-      run body.pushI64(0)
-      run body.push(OP_RETURN)
-      return ()
-    }
-
-    if k == KindIfStatement {
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      run body.push(OP_I64_EQZ)
-      run body.push(OP_I32_EQZ)
-      run body.push(OP_IF)
-      run body.push(WASM_VOID)
-      run self.emitStmt(sf, node.b, &mut locals, &mut body)
-      if node.c.isSome() {
-        run body.push(OP_ELSE)
-        run self.emitStmt(sf, node.c, &mut locals, &mut body)
-      }
-      run body.push(OP_END)
-      return ()
-    }
-
-    if k == KindWhileStatement {
-      run body.push(OP_BLOCK)
-      run body.push(WASM_VOID)
-      run body.push(OP_LOOP)
-      run body.push(WASM_VOID)
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      run body.push(OP_I64_EQZ)
-      run body.push(OP_BR_IF)
-      run body.pushU32(1)
-      run self.emitStmt(sf, node.b, &mut locals, &mut body)
-      run body.push(OP_BR)
-      run body.pushU32(0)
-      run body.push(OP_END)
-      run body.push(OP_END)
-      return ()
-    }
-
-    if k == KindExpressionStatement {
-      run self.emitExpr(sf, node.a, &mut locals, &mut body)
-      run body.push(OP_DROP)
-      return ()
-    }
+    return self.facts.findFunc(name) == usize.toI32(fnIdx)
   }
 
   /// Compiles a parsed TypeScript / Effect.ts / VibeLang `SourceFile` to standalone `.wasm` bytecode.
   pub effect fn compileToWasm<'src>(sf: &SourceFile<'src>) -> AotOutput
     ! OutOfMemoryError
     ? &mut Allocator {
-    let mut compiler = AotCompiler.make()
+    let mut c = AotCompiler.make()
+    // Closure calls and finalizers use `call_indirect`, which needs table 0 even when it is empty.
+    c.module.forceTable = true
 
-    // Stage 1 & 2: Scan + Link (discover functions, Effect tiers, promoted $AppEnv service slots)
-    run compiler.stage1Scan(sf)
+    // Stage 1 + 2: Scan, then Link to a fixed point.
+    run c.facts.scan(sf)
+    c.facts.link()
+    run c.checkTopLevel(sf)
 
-    // Stage 3: Plan Wasm globals ($err_tag, $err_val, $scope_depth, $env_slot_0..N)
-    let mut module = WasmModule.make()
-    drop run module.addGlobal(WASM_I32, true, 0) // GLOBAL_ERR_TAG
-    drop run module.addGlobal(WASM_I64, true, 0) // GLOBAL_ERR_VAL
-    drop run module.addGlobal(WASM_I32, true, 0) // GLOBAL_SCOPE_DEPTH
-    let svcs = List<ServiceSlot>.asSlice(&compiler.services)
+    // Stage 3: Plan globals, runtime function indices, and user function signatures.
+    drop run c.module.addGlobal(WASM_I32, true, 0) // GLOBAL_ERR_TAG
+    drop run c.module.addGlobal(WASM_I64, true, 0) // GLOBAL_ERR_VAL
+    drop run c.module.addGlobal(WASM_I32, true, 0) // GLOBAL_HEAP_PTR (set in Image)
+    drop run c.module.addGlobal(WASM_I32, true, 0) // GLOBAL_SCOPE_SP (set in Image)
+    let serviceCount = List<ServiceSlot>.length(&c.facts.services)
     let mut si: usize = 0
-    while si < svcs.length {
-      drop run module.addGlobal(WASM_I64, true, svcs[si].defaultValue)
+    while si < serviceCount {
+      let value = List<ServiceSlot>.asSlice(&c.facts.services)[si].defaultValue
+      if List<ServiceSlot>.asSlice(&c.facts.services)[si].ty == TY_F64 {
+        drop run c.module.addGlobalF64(true, i64.wrappingToU64(value))
+      } else {
+        drop run c.module.addGlobal(WASM_I64, true, value)
+      }
       si = si + 1
     }
+    let globalCount = List<ModuleGlobal>.length(&c.facts.globals)
+    let mut gi: usize = 0
+    while gi < globalCount {
+      let init = List<ModuleGlobal>.asSlice(&c.facts.globals)[gi].init
+      // A folded `const` is an immutable global; every read of it is already an immediate.
+      let mutable = !List<ModuleGlobal>.asSlice(&c.facts.globals)[gi].isConst
+      if List<ModuleGlobal>.asSlice(&c.facts.globals)[gi].ty == TY_F64 {
+        drop run c.module.addGlobalF64(mutable, f64.toBits(init.f))
+      } else {
+        drop run c.module.addGlobal(WASM_I64, mutable, init.i)
+      }
+      gi = gi + 1
+    }
 
-    // Stage 4 & 5: Walk + Emit each function body to Wasm bytecode
-    let fnCount = List<FnSummary>.length(&compiler.functions)
+    let allocParams: [u8; 1] = [WASM_I32]
+    let pushParams: [u8; 2] = [WASM_I64, WASM_I64]
+    drop run c.module.reserveFunc("__ts_silk_alloc", &allocParams, WASM_I32, true)
+    drop run c.module.reserveFunc("$scope_push", &pushParams, WASM_VOID, false)
+    drop run c.module.reserveFunc("$scope_close", &allocParams, WASM_VOID, false)
+
+    let fnCount = u32.toUsize(c.facts.userFunctionCount)
     let mut pureCount: u32 = 0
     let mut syncFailCount: u32 = 0
     let mut fi: usize = 0
     while fi < fnCount {
-      let fnNodeId = List<FnSummary>.asSlice(&compiler.functions)[fi].nodeId
-      let exported = List<FnSummary>.asSlice(&compiler.functions)[fi].exported
-      let tier = List<FnSummary>.asSlice(&compiler.functions)[fi].tier
-      if tier == TierPure {
+      let fnNodeId = List<FnSummary>.asSlice(&c.facts.functions)[fi].nodeId
+      let mut exported = List<FnSummary>.asSlice(&c.facts.functions)[fi].exported
+      if exported && !c.exportNameAllowed(sf, fi) {
+        run c.facts.diag(sf, sf.arena.get(fnNodeId).a, "export name is reserved or already exported")
+        exported = false
+        let fns = List<FnSummary>.asMutSlice(&mut c.facts.functions)
+        fns[fi].exported = false
+      }
+      let usesScope = List<FnSummary>.asSlice(&c.facts.functions)[fi].usesScope
+      let retTy = List<FnSummary>.asSlice(&c.facts.functions)[fi].retTy
+      if List<FnSummary>.asSlice(&c.facts.functions)[fi].tier == TierPure {
         pureCount = pureCount + 1
       } else {
         syncFailCount = syncFailCount + 1
       }
-
       let fnNode = sf.arena.get(fnNodeId)
-      let fnName = sf.nodeText(fnNode.a)
-      let mut locals = List<LocalVar>.make()
-      let mut pi: u32 = 0
-      while pi < fnNode.list.count {
-        let p = sf.arena.get(sf.arena.listAt(fnNode.list, pi))
-        drop run AotCompiler.ensureLocal(&mut locals, sf.nodeText(p.a))
-        pi = pi + 1
+      let mut params = List<u8>.make()
+      let mut p: u32 = 0
+      while p < fnNode.list.count {
+        let paramTy = c.facts.annotationTy(sf, sf.arena.get(sf.arena.listAt(fnNode.list, p)).b)
+        run List<u8>.append(&mut params, wasmTy(paramTy))
+        p = p + 1
       }
-
-      let mut body = ByteBuf.make()
-      // Reset $err_tag on entry of exported functions
-      if exported {
-        run body.push(OP_I32_CONST)
-        run body.pushI64(0)
-        run body.push(OP_GLOBAL_SET)
-        run body.pushU32(GLOBAL_ERR_TAG)
-      }
-      run compiler.emitStmt(sf, fnNode.c, &mut locals, &mut body)
-      // Default return 0 if control reaches end
-      run body.push(OP_I64_CONST)
-      run body.pushI64(0)
-
-      let totalLocals = usize.toU32(List<LocalVar>.length(&locals))
-      let extraLocals = if totalLocals > fnNode.list.count {
-        totalLocals - fnNode.list.count
-      } else {
-        0
-      }
-      drop run module.addFunc(fnName, fnNode.list.count, WASM_I64, extraLocals, move body, exported)
+      // A function that can leave finalizers pending is exported through a root-scope wrapper.
+      drop run c.module.reserveFunc(
+        sf.nodeText(fnNode.a),
+        List<u8>.asSlice(&params),
+        wasmTy(retTy),
+        exported && !usesScope,
+      )
       fi = fi + 1
     }
 
-    // Export runtime ABI helpers: `__ts_silk_err_tag() -> i32`, `__ts_silk_err_val() -> i64`, `__ts_silk_scope_depth() -> i32`
+    // Stage 4 + 5: Walk and Emit. Module-level closures first, then every function body.
+    let patchCount = List<ClosurePatch>.length(&c.facts.patches)
+    let mut pi: usize = 0
+    while pi < patchCount {
+      let patch = List<ClosurePatch>.get(&c.facts.patches, pi)
+      let moduleCtx = run FnCtx.make(TY_I64, patch.lambda)
+      let mut captures = List<Capture>.make()
+      let slot = run c.liftLambda(sf, patch.lambda, &moduleCtx, &mut captures)
+      if patch.isRecord {
+        c.facts.staticWrite64(patch.slotAddr, u32.toU64(slot))
+      } else {
+        let ptr = run c.staticClosure(slot)
+        c.facts.staticWrite64(patch.slotAddr, u32.toU64(ptr))
+      }
+      pi = pi + 1
+    }
+    fi = 0
+    while fi < fnCount {
+      let exported = List<FnSummary>.asSlice(&c.facts.functions)[fi].exported
+      let usesScope = List<FnSummary>.asSlice(&c.facts.functions)[fi].usesScope
+      run c.emitFunction(sf, usize.toU32(fi), exported && !usesScope)
+      fi = fi + 1
+    }
+    fi = 0
+    while fi < fnCount {
+      let exported = List<FnSummary>.asSlice(&c.facts.functions)[fi].exported
+      let usesScope = List<FnSummary>.asSlice(&c.facts.functions)[fi].usesScope
+      if exported && usesScope {
+        run c.emitRootScopeWrapper(sf, usize.toU32(fi))
+      }
+      fi = fi + 1
+    }
+
+    // Stage 6: Image. Static metadata tables: error tag names and service names.
+    let tagCount = usize.toU32(List<ErrorTag>.length(&c.facts.tags))
+    let tagTable = run c.facts.staticAlloc(tagCount * 4)
+    let mut ti: u32 = 0
+    while ti < tagCount {
+      let name = run String.copy(String.view(&List<ErrorTag>.asSlice(&c.facts.tags)[u32.toUsize(ti)].name))
+      let ptr = run c.facts.internString(String.view(&name))
+      c.facts.staticWrite32(tagTable + ti * 4, ptr)
+      ti = ti + 1
+    }
+    let svcCount = usize.toU32(serviceCount)
+    let svcTable = run c.facts.staticAlloc(svcCount * 4)
+    let mut vi: u32 = 0
+    while vi < svcCount {
+      let name = run String.copy(String.view(&List<ServiceSlot>.asSlice(&c.facts.services)[u32.toUsize(vi)].name))
+      let ptr = run c.facts.internString(String.view(&name))
+      c.facts.staticWrite32(svcTable + vi * 4, ptr)
+      vi = vi + 1
+    }
+
+    // Linear-memory layout: [0,16) null guard | static data | finalizer stack | bump heap.
+    let dataBytes = usize.toU32(c.facts.staticData.len())
+    let scopeBase = (DATA_BASE + dataBytes + 15) & 0xFFFFFFF0
+    let mut heapBase = HEAP_BASE_MIN
+    while heapBase < scopeBase + SCOPE_STACK_MIN_BYTES {
+      heapBase = heapBase + 4096
+    }
+    c.module.setGlobalInit(GLOBAL_HEAP_PTR, u32.toI64(heapBase))
+    c.module.setGlobalInit(GLOBAL_SCOPE_SP, u32.toI64(scopeBase))
+    c.module.memoryPages = (heapBase + 65535) / 65536 + 1
+    if dataBytes > 0 {
+      run c.module.addData(DATA_BASE, c.facts.staticData.asSlice())
+    }
+
+    run c.emitAllocRuntime()
+    run c.emitScopePushRuntime(heapBase)
+    run c.emitScopeCloseRuntime()
+
+    // Runtime ABI v2 exports.
     let mut errTagBody = ByteBuf.make()
-    run errTagBody.push(OP_GLOBAL_GET)
-    run errTagBody.pushU32(GLOBAL_ERR_TAG)
-    drop run module.addFunc("__ts_silk_err_tag", 0, WASM_I32, 0, move errTagBody, true)
+    run errTagBody.op1(OP_GLOBAL_GET, GLOBAL_ERR_TAG)
+    run c.addGetter("__ts_silk_err_tag", &errTagBody, WASM_I32)
 
     let mut errValBody = ByteBuf.make()
-    run errValBody.push(OP_GLOBAL_GET)
-    run errValBody.pushU32(GLOBAL_ERR_VAL)
-    drop run module.addFunc("__ts_silk_err_val", 0, WASM_I64, 0, move errValBody, true)
+    run errValBody.op1(OP_GLOBAL_GET, GLOBAL_ERR_VAL)
+    run c.addGetter("__ts_silk_err_val", &errValBody, WASM_I64)
 
+    // Pending finalizers. `0` whenever no exported call is running.
     let mut scopeBody = ByteBuf.make()
-    run scopeBody.push(OP_GLOBAL_GET)
-    run scopeBody.pushU32(GLOBAL_SCOPE_DEPTH)
-    drop run module.addFunc("__ts_silk_scope_depth", 0, WASM_I32, 0, move scopeBody, true)
+    run scopeBody.op1(OP_GLOBAL_GET, GLOBAL_SCOPE_SP)
+    run scopeBody.i32Const(u32.wrappingToI32(scopeBase))
+    run scopeBody.push(OP_I32_SUB)
+    run scopeBody.i32Const(4)
+    run scopeBody.push(OP_I32_SHR_U)
+    run c.addGetter("__ts_silk_scope_depth", &scopeBody, WASM_I32)
 
-    // Stage 6: Image
-    let wasm = run module.encode()
+    let mut heapPtrBody = ByteBuf.make()
+    run heapPtrBody.op1(OP_GLOBAL_GET, GLOBAL_HEAP_PTR)
+    run c.addGetter("__ts_silk_heap_ptr", &heapPtrBody, WASM_I32)
+
+    let mut heapBaseBody = ByteBuf.make()
+    run heapBaseBody.i32Const(u32.wrappingToI32(heapBase))
+    run c.addGetter("__ts_silk_heap_base", &heapBaseBody, WASM_I32)
+
+    // Frees every heap object at once. The host calls it between requests.
+    let mut heapResetBody = ByteBuf.make()
+    run heapResetBody.i32Const(u32.wrappingToI32(heapBase))
+    run heapResetBody.op1(OP_GLOBAL_SET, GLOBAL_HEAP_PTR)
+    run c.addGetter("__ts_silk_heap_reset", &heapResetBody, WASM_VOID)
+
+    let mut tagCountBody = ByteBuf.make()
+    run tagCountBody.i32Const(u32.wrappingToI32(tagCount))
+    run c.addGetter("__ts_silk_err_tag_count", &tagCountBody, WASM_I32)
+    run c.addNameLookup("__ts_silk_err_tag_name", tagTable, tagCount, 1)
+
+    let mut svcCountBody = ByteBuf.make()
+    run svcCountBody.i32Const(u32.wrappingToI32(svcCount))
+    run c.addGetter("__ts_silk_service_count", &svcCountBody, WASM_I32)
+    run c.addNameLookup("__ts_silk_service_name", svcTable, svcCount, 0)
+
+    // Compile diagnostics travel with the binary so a host can refuse a partially lowered module.
+    let diagCount = List<String>.length(&c.facts.diagnostics)
+    if diagCount > 0 {
+      let mut payload = ByteBuf.make()
+      let mut di: usize = 0
+      while di < diagCount {
+        run payload.pushSlice(String.utf8Bytes(String.view(&List<String>.asSlice(&c.facts.diagnostics)[di])))
+        run payload.push(0x0A)
+        di = di + 1
+      }
+      run c.module.addCustomSection("ts-silk.diagnostics", payload.asSlice())
+    }
+
+    let wasm = run c.module.encode()
     return AotOutput {
       wasm: move wasm,
       functionCount: usize.toU32(fnCount),
       pureCount: pureCount,
       syncFailCount: syncFailCount,
-      eliminatedEffectOps: compiler.eliminatedOps,
-      promotedServiceSlots: usize.toU32(List<ServiceSlot>.length(&compiler.services)),
+      eliminatedEffectOps: c.facts.eliminatedOps,
+      promotedServiceSlots: svcCount,
+      errorTagCount: tagCount,
+      linkIterations: c.facts.linkIterations,
+      foldedConstants: c.foldedConstants,
+      deadBranches: c.deadBranches,
+      elidedErrorChecks: c.elidedChecks,
+      scalarReplacedObjects: c.scalarReplaced,
+      liftedClosures: c.liftedClosures,
+      staticDataBytes: dataBytes,
+      heapBase: heapBase,
+      diagnostics: move c.facts.diagnostics,
     }
   }
+}
+
+effect fn compileSource(src: string) -> AotOutput
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let sf = run Parser.parseSourceFile("test.ts", src)
+  return run AotCompiler.compileToWasm(&sf)
 }
 
 test effect fn compileEffectProgramToWasmBytecode() -> ()
@@ -897,7 +3660,201 @@ test effect fn compileEffectProgramToWasmBytecode() -> ()
   run Testing.expect(out.functionCount == 2, "compiled 2 functions")
   run Testing.expect(out.promotedServiceSlots == 1, "promoted TaxRate service to $AppEnv Wasm global")
   run Testing.expect(out.eliminatedEffectOps >= 5, "eliminated Effect.gen, yield*, Effect.fail, Effect.succeed, Effect.catchAll, Layer.succeed")
+  run Testing.expect(out.errorTagCount == 1, "untagged failure registers the Error tag")
+  run Testing.expect(out.pureCount == 1 && out.syncFailCount == 1, "catchAll makes safeTotal Pure; computeTotal is SyncFail")
+  run Testing.expect(List<String>.length(&out.diagnostics) == 0, "no diagnostics")
   let bytes = out.wasm.asSlice()
   run Testing.expect(bytes.length > 80, "generated complete Wasm binary")
   run Testing.expect(bytes[0] == 0x00 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6D, "valid Wasm magic")
+}
+
+test effect fn linkPropagatesErrorTagsAcrossCallees() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  // c raises NotFound and Unauthorized. b catches NotFound only. a catches everything.
+  let src = "function c(x: number): number {\n  if (x === 1) { return Effect.fail(new NotFound(x)); }\n  if (x === 2) { throw new Unauthorized(x); }\n  return x;\n}\nfunction mid(x: number): number { return c(x) + 1; }\nfunction b(x: number): number { return Effect.catchTag(mid(x), \"NotFound\", 0); }\nfunction a(x: number): number { return Effect.catchAll(b(x), 0); }\nfunction pure(x: number): number { return x * 2; }\n"
+  let sf = run Parser.parseSourceFile("link.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut facts = ProgramFacts.make()
+  run facts.scan(&sf) |> Effect.provideMut<Allocator>(&mut allocator)
+  facts.link()
+  run Testing.expect(facts.findTag("NotFound") == 1, "NotFound = 1")
+  run Testing.expect(facts.findTag("Unauthorized") == 2, "Unauthorized = 2")
+  let fns = List<FnSummary>.asSlice(&facts.functions)
+  run Testing.expect(fns[0].errSet == 3, "c raises both tags")
+  run Testing.expect(fns[1].errSet == 3 && fns[1].canFail, "mid inherits both tags from its callee")
+  run Testing.expect(fns[2].errSet == 2, "catchTag removes only NotFound")
+  run Testing.expect(fns[3].errSet == 0 && !fns[3].canFail, "catchAll removes every tag")
+  run Testing.expect(fns[3].tier == TierPure && fns[4].tier == TierPure, "a and pure are in the Pure tier")
+  run Testing.expect(fns[1].tier != TierPure, "mid is SyncFail")
+  run Testing.expect(facts.linkIterations >= 2, "fixed point needs more than one pass")
+}
+
+test effect fn linkPropagatesEnvAndScope() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "const L = Layer.succeed(Rate, 7);\nlet closed = 0;\nfunction leaf(): number { return Effect.gen(function* () { return yield* Rate; }); }\nfunction viaLeaf(): number { return leaf() + 1; }\nfunction provided(): number { return Effect.provideService(viaLeaf(), Rate, 9); }\nfunction open(x: number): number { return Effect.acquireRelease(x, (r) => { closed = closed + 1; }); }\nfunction usesOpen(x: number): number { return open(x) + 1; }\nfunction closes(x: number): number { return Effect.scoped(usesOpen(x)); }\n"
+  let sf = run Parser.parseSourceFile("env.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut facts = ProgramFacts.make()
+  run facts.scan(&sf) |> Effect.provideMut<Allocator>(&mut allocator)
+  facts.link()
+  let fns = List<FnSummary>.asSlice(&facts.functions)
+  run Testing.expect(fns[0].usesEnv && fns[1].usesEnv, "service use propagates to the caller")
+  run Testing.expect(!fns[2].usesEnv, "provideService discharges the requirement")
+  run Testing.expect(fns[3].usesScope && fns[4].usesScope, "scope use propagates to the caller")
+  run Testing.expect(!fns[5].usesScope, "Effect.scoped discharges the scope")
+  run Testing.expect(facts.findGlobal("closed") == 0, "module let becomes a global")
+}
+
+test effect fn walkFoldsConstantsAndDropsDeadBranches() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "const LIMIT = 10 * 10;\nexport function f(x: number): number {\n  const k = 2 + 3;\n  if (LIMIT > 50) { return x + k * 2; } else { return unknownCall(x); }\n}\nexport function g(x: number): number {\n  const p = { a: x, b: 2 };\n  return p.a + p.b;\n}\n"
+  let out = run compileSource(src) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(out.deadBranches >= 1, "constant condition drops the else branch")
+  run Testing.expect(out.foldedConstants >= 1, "k * 2 folds to 10")
+  run Testing.expect(out.scalarReplacedObjects == 1, "non-escaping object literal becomes locals")
+  run Testing.expect(List<String>.length(&out.diagnostics) == 0, "dead branch with an unknown call is never lowered")
+}
+
+test effect fn imageCarriesDataTableAndDiagnostics() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "let n = 0;\nexport function h(x: number): number {\n  return Effect.scoped(Effect.gen(function* () {\n    const r = yield* Effect.acquireRelease(Effect.succeed({ id: x }), (res) => { n = n + 1; });\n    if (x < 0) { return yield* Effect.fail(new Broken(x)); }\n    return r.id;\n  }));\n}\nexport function bad(x: number): number { return x ** 2; }\n"
+  let out = run compileSource(src) |> Effect.provideMut<Allocator>(&mut allocator)
+  let wasm = out.wasm.asSlice()
+  run Testing.expect(findSection(wasm, SEC_DATA) > 0, "data section holds tag names and closure records")
+  run Testing.expect(findSection(wasm, SEC_TABLE) > 0 && findSection(wasm, SEC_ELEMENT) > 0, "table + element for finalizer closures")
+  run Testing.expect(out.liftedClosures == 1, "release lambda is lifted")
+  run Testing.expect(out.heapBase == 4096, "bump heap starts at 4096")
+  run Testing.expect(out.errorTagCount == 1, "Broken = 1")
+  run Testing.expect(List<String>.length(&out.diagnostics) == 1, "`**` is reported as unsupported")
+}
+
+test effect fn linkTreatsFunctionReferencesAndRethrowAsEdges() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let src = "function mayFail(x: number): number { if (x < 0) { return Effect.fail(new Neg(x)); } return x; }\nfunction viaMap(x: number): number { return Effect.map(Effect.succeed(x), mayFail); }\nfunction rethrows(x: number): number {\n  try { return mayFail(x); } catch (e) { throw e; }\n}\nfunction swallows(x: number): number {\n  try { return mayFail(x); } catch (e) { return 0; }\n}\n"
+  let sf = run Parser.parseSourceFile("refs.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut facts = ProgramFacts.make()
+  run facts.scan(&sf) |> Effect.provideMut<Allocator>(&mut allocator)
+  facts.link()
+  let fns = List<FnSummary>.asSlice(&facts.functions)
+  run Testing.expect(fns[1].errSet == 1, "a function passed to Effect.map is a call-graph edge")
+  run Testing.expect(fns[2].errSet == MASK_ALL, "re-throwing a catch binding can raise any tag")
+  run Testing.expect(fns[3].errSet == 0, "try/catch without rethrow discharges every tag")
+}
+
+test effect fn closureCapturingReassignedVariableIsDiagnosed() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let ok = "export function f(x: number): number {\n  const k = x + 1;\n  const add = (v) => v + k;\n  return add(x);\n}\n"
+  let outOk = run compileSource(ok) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(List<String>.length(&outOk.diagnostics) == 0, "capturing an unassigned binding is fine")
+  run Testing.expect(outOk.liftedClosures == 1, "one lifted closure")
+  let bad = "export function f(x: number): number {\n  let k = x + 1;\n  const add = (v) => v + k;\n  k = k + 1;\n  return add(x);\n}\n"
+  let outBad = run compileSource(bad) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(List<String>.length(&outBad.diagnostics) == 1, "by-value capture of a reassigned variable is reported")
+}
+
+test effect fn linkClosureNodeIsClosedWorld() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  // The only closure that can fail is Users.find (NotFound). Unauthorized is raised by a plain function.
+  let src = "const UsersLive = Layer.succeed(Users, { find: (id) => id === 9 ? Effect.fail(new NotFound(id)) : id });\nfunction auth(t: number): number { if (t < 0) { return Effect.fail(new Unauthorized(t)); } return t; }\nfunction viaService(x: number): number {\n  return Effect.gen(function* () { const u = yield* Users; return yield* u.find(x); });\n}\nfunction handled(x: number): number { return Effect.catchTag(viaService(x), \"NotFound\", () => 0); }\n"
+  let sf = run Parser.parseSourceFile("closure.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut facts = ProgramFacts.make()
+  run facts.scan(&sf) |> Effect.provideMut<Allocator>(&mut allocator)
+  facts.link()
+  let fns = List<FnSummary>.asSlice(&facts.functions)
+  run Testing.expect(facts.userFunctionCount == 3, "three source functions")
+  run Testing.expect(fns[facts.closureNode()].errSet == 1, "closure node raises exactly NotFound")
+  run Testing.expect(!fns[facts.closureNode()].usesScope, "no closure registers a finalizer")
+  run Testing.expect(fns[1].errSet == 1, "a closure call inherits the closure node's tags, not every tag")
+  run Testing.expect(fns[2].errSet == 0, "catchTag(NotFound) discharges the service call")
+
+  let pureSrc = "export function f(x: number): number {\n  const k = x + 1;\n  const add = (v) => v + k;\n  return add(x) + add(1);\n}\n"
+  let out = run compileSource(pureSrc) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(out.pureCount == 1, "a function that only calls non-failing closures is Pure")
+  run Testing.expect(out.elidedErrorChecks == 2, "both closure calls skip the $err_tag test")
+}
+
+test effect fn linkKeepsBothReadingsOfShadowedNames() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  // read: a block-local `S` must not hide the service read after the block.
+  // open: a finalizer expression that fails is a failure of `open` itself.
+  // invoke: a parameter named `Math` makes `Math.go()` a closure call.
+  let src = "const Live = Layer.succeed(S, 1);\nfunction read(): number { { const S = 2; } return S; }\nfunction makeRelease(): number { return Effect.fail(\"E\"); }\nfunction open(): number { return Effect.acquireRelease(1, makeRelease()); }\nfunction invoke(Math: number): number { return Math.go(); }\nfunction holder(): number { const obj = { go: () => Effect.fail(\"E\") }; return invoke(obj); }\n"
+  let sf = run Parser.parseSourceFile("shadow.ts", src)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut facts = ProgramFacts.make()
+  run facts.scan(&sf) |> Effect.provideMut<Allocator>(&mut allocator)
+  facts.link()
+  let fns = List<FnSummary>.asSlice(&facts.functions)
+  run Testing.expect(fns[0].usesEnv, "service read outside the shadowing block counts")
+  run Testing.expect(fns[2].canFail, "failure while building the finalizer escapes the caller")
+  run Testing.expect(fns[3].canFail, "Math.go() on a parameter is a closure call")
+  run Testing.expect(fns[facts.closureNode()].canFail, "the lifted lambda can fail")
+}
+
+test effect fn handlerEliminationNeedsPureArguments() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let pureArgs = "function identity(x: number): number { return x; }\nexport function f(a: number): number { return Effect.catchTag(identity(a + 1), \"E\", () => 42); }\n"
+  let outPure = run compileSource(pureArgs) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(outPure.deadBranches == 1, "handler removed: the callee cannot fail and the argument is pure")
+  let failingArg = "function identity(x: number): number { return x; }\nexport function f(a: number): number { return Effect.catchTag(identity(Effect.fail(\"E\")), \"E\", () => 42); }\n"
+  let outFailing = run compileSource(failingArg) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(outFailing.deadBranches == 0, "handler kept: the argument can fail")
+}
+
+effect fn diagnosticCount(src: string) -> usize
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let out = run compileSource(src)
+  return List<String>.length(&out.diagnostics)
+}
+
+test effect fn narrowingF64IsNeverImplicit() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let implicit = run diagnosticCount("export function f(x: number): number { return x * 0.5; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(implicit == 1, "returning f64 from a number function is reported")
+  let explicit = run diagnosticCount("export function f(x: number): number { return Math.trunc(x * 0.5); }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(explicit == 0, "Math.trunc is the explicit conversion")
+  let widening = run diagnosticCount("type f64 = number;\nexport function f(x: number): f64 { const y: f64 = x; return y + 1; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(widening == 0, "i64 widens to f64 implicitly")
+  let assigned = run diagnosticCount("type f64 = number;\nexport function f(): f64 { let x = 0; x = x + 0.5; return x; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(assigned == 1, "assigning f64 to an integer binding is reported")
+}
+
+test effect fn refusesWhatItCannotLowerFaithfully() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let topLevel = run diagnosticCount("let x = 0;\nx = 5;\nexport function f(): number { return x; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(topLevel == 1, "top-level statement")
+  let nullish = run diagnosticCount("export function f(a: number): number { return a ?? 7; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(nullish == 1, "?? operator")
+  let concat = run diagnosticCount("export function f(): string { return \"a\" + \"b\"; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(concat == 1, "string concatenation")
+  let layout = run diagnosticCount("interface Named { name: number; }\ninterface User { id: number; name: number; }\nfunction getName(n: Named): number { return n.name; }\nexport function f(): number { const u: User = { id: 7, name: 42 }; return getName(u); }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(layout == 1, "structural subtyping between fixed layouts")
+  let reserved = run diagnosticCount("export function memory(): number { return 1; }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(reserved == 1, "reserved export name")
+  let vibeDecls = run diagnosticCount("error Negative\nerror TooLarge { limit: number }\nexport effect function f(n: number): number { if (n < 0) throw Negative(n)\n return n }\n")
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(vibeDecls == 0, "VibeLang error and effect declarations are not stray statements")
 }
