@@ -1,0 +1,289 @@
+//! Port of the token predicates the parser reads from `typescript-go/internal/parser/utilities.go`,
+//! `internal/ast/precedence.go` and `internal/ast/utilities.go` (Phase 1 verbatim Go-style port).
+
+import ast.kind {
+  Kind,
+  KindIdentifier,
+  KindGreaterThanToken,
+  KindQuestionQuestionToken,
+  KindBarBarToken,
+  KindAmpersandAmpersandToken,
+  KindBarToken,
+  KindCaretToken,
+  KindAmpersandToken,
+  KindEqualsEqualsToken,
+  KindExclamationEqualsToken,
+  KindEqualsEqualsEqualsToken,
+  KindExclamationEqualsEqualsToken,
+  KindLessThanToken,
+  KindLessThanEqualsToken,
+  KindGreaterThanEqualsToken,
+  KindInstanceOfKeyword,
+  KindInKeyword,
+  KindAsKeyword,
+  KindSatisfiesKeyword,
+  KindLessThanLessThanToken,
+  KindGreaterThanGreaterThanToken,
+  KindGreaterThanGreaterThanGreaterThanToken,
+  KindPlusToken,
+  KindMinusToken,
+  KindAsteriskToken,
+  KindSlashToken,
+  KindPercentToken,
+  KindAsteriskAsteriskToken,
+  KindFirstAssignment,
+  KindLastAssignment,
+  KindAbstractKeyword,
+  KindAccessorKeyword,
+  KindAsyncKeyword,
+  KindConstKeyword,
+  KindDeclareKeyword,
+  KindDefaultKeyword,
+  KindExportKeyword,
+  KindOutKeyword,
+  KindOverrideKeyword,
+  KindPrivateKeyword,
+  KindProtectedKeyword,
+  KindPublicKeyword,
+  KindReadonlyKeyword,
+  KindStaticKeyword,
+  KindPropertyAccessExpression,
+  KindElementAccessExpression,
+  KindNewExpression,
+  KindCallExpression,
+  KindTaggedTemplateExpression,
+  KindArrayLiteralExpression,
+  KindParenthesizedExpression,
+  KindObjectLiteralExpression,
+  KindClassExpression,
+  KindFunctionExpression,
+  KindPrivateIdentifier,
+  KindRegularExpressionLiteral,
+  KindNumericLiteral,
+  KindBigIntLiteral,
+  KindStringLiteral,
+  KindNoSubstitutionTemplateLiteral,
+  KindTemplateExpression,
+  KindFalseKeyword,
+  KindNullKeyword,
+  KindThisKeyword,
+  KindTrueKeyword,
+  KindSuperKeyword,
+  KindNonNullExpression,
+  KindExpressionWithTypeArguments,
+  KindMetaProperty,
+  KindImportKeyword,
+}
+import ast.modifierflags {
+  ModifierFlags,
+  ModifierFlagsNone,
+  ModifierFlagsPublic,
+  ModifierFlagsPrivate,
+  ModifierFlagsProtected,
+  ModifierFlagsReadonly,
+  ModifierFlagsOverride,
+  ModifierFlagsExport,
+  ModifierFlagsAbstract,
+  ModifierFlagsAmbient,
+  ModifierFlagsStatic,
+  ModifierFlagsAccessor,
+  ModifierFlagsAsync,
+  ModifierFlagsDefault,
+  ModifierFlagsConst,
+  ModifierFlagsIn,
+  ModifierFlagsOut,
+  ModifierFlagsParameterPropertyModifier,
+}
+import stringutil.util { isLineBreak, isWhiteSpaceSingleLine }
+import silk.num.u8
+import silk.text.string { String }
+import silk.testing.testing { AssertionError, Testing }
+
+/// Mirrors `ast.OperatorPrecedence`.
+pub type OperatorPrecedence = i32
+
+pub const OperatorPrecedenceComma: OperatorPrecedence = 0
+pub const OperatorPrecedenceSpread: OperatorPrecedence = 1
+pub const OperatorPrecedenceYield: OperatorPrecedence = 2
+pub const OperatorPrecedenceAssignment: OperatorPrecedence = 3
+pub const OperatorPrecedenceConditional: OperatorPrecedence = 4
+pub const OperatorPrecedenceLogicalOR: OperatorPrecedence = 5
+pub const OperatorPrecedenceLogicalAND: OperatorPrecedence = 6
+pub const OperatorPrecedenceBitwiseOR: OperatorPrecedence = 7
+pub const OperatorPrecedenceBitwiseXOR: OperatorPrecedence = 8
+pub const OperatorPrecedenceBitwiseAND: OperatorPrecedence = 9
+pub const OperatorPrecedenceEquality: OperatorPrecedence = 10
+pub const OperatorPrecedenceRelational: OperatorPrecedence = 11
+pub const OperatorPrecedenceShift: OperatorPrecedence = 12
+pub const OperatorPrecedenceAdditive: OperatorPrecedence = 13
+pub const OperatorPrecedenceMultiplicative: OperatorPrecedence = 14
+pub const OperatorPrecedenceExponentiation: OperatorPrecedence = 15
+pub const OperatorPrecedenceUnary: OperatorPrecedence = 16
+pub const OperatorPrecedenceUpdate: OperatorPrecedence = 17
+pub const OperatorPrecedenceLeftHandSide: OperatorPrecedence = 18
+pub const OperatorPrecedenceOptionalChain: OperatorPrecedence = 19
+pub const OperatorPrecedenceMember: OperatorPrecedence = 20
+pub const OperatorPrecedencePrimary: OperatorPrecedence = 21
+pub const OperatorPrecedenceParentheses: OperatorPrecedence = 22
+pub const OperatorPrecedenceLowest: OperatorPrecedence = OperatorPrecedenceComma
+pub const OperatorPrecedenceHighest: OperatorPrecedence = OperatorPrecedenceParentheses
+pub const OperatorPrecedenceCoalesce: OperatorPrecedence = OperatorPrecedenceLogicalOR
+pub const OperatorPrecedenceInvalid: OperatorPrecedence = -1
+
+/// Mirrors `ast.GetBinaryOperatorPrecedence`.
+pub fn getBinaryOperatorPrecedence(kind: Kind) -> OperatorPrecedence {
+  if kind == KindQuestionQuestionToken { return OperatorPrecedenceCoalesce }
+  if kind == KindBarBarToken { return OperatorPrecedenceLogicalOR }
+  if kind == KindAmpersandAmpersandToken { return OperatorPrecedenceLogicalAND }
+  if kind == KindBarToken { return OperatorPrecedenceBitwiseOR }
+  if kind == KindCaretToken { return OperatorPrecedenceBitwiseXOR }
+  if kind == KindAmpersandToken { return OperatorPrecedenceBitwiseAND }
+  if kind == KindEqualsEqualsToken || kind == KindExclamationEqualsToken
+    || kind == KindEqualsEqualsEqualsToken || kind == KindExclamationEqualsEqualsToken {
+    return OperatorPrecedenceEquality
+  }
+  if kind == KindLessThanToken || kind == KindGreaterThanToken || kind == KindLessThanEqualsToken
+    || kind == KindGreaterThanEqualsToken || kind == KindInstanceOfKeyword || kind == KindInKeyword
+    || kind == KindAsKeyword || kind == KindSatisfiesKeyword {
+    return OperatorPrecedenceRelational
+  }
+  if kind == KindLessThanLessThanToken || kind == KindGreaterThanGreaterThanToken
+    || kind == KindGreaterThanGreaterThanGreaterThanToken {
+    return OperatorPrecedenceShift
+  }
+  if kind == KindPlusToken || kind == KindMinusToken { return OperatorPrecedenceAdditive }
+  if kind == KindAsteriskToken || kind == KindSlashToken || kind == KindPercentToken {
+    return OperatorPrecedenceMultiplicative
+  }
+  if kind == KindAsteriskAsteriskToken { return OperatorPrecedenceExponentiation }
+  return OperatorPrecedenceInvalid
+}
+
+/// Mirrors `tokenIsIdentifierOrKeyword`.
+pub fn tokenIsIdentifierOrKeyword(token: Kind) -> bool {
+  return token >= KindIdentifier
+}
+
+/// Mirrors `tokenIsIdentifierOrKeywordOrGreaterThan`.
+pub fn tokenIsIdentifierOrKeywordOrGreaterThan(token: Kind) -> bool {
+  return token == KindGreaterThanToken || tokenIsIdentifierOrKeyword(token)
+}
+
+/// Mirrors `ast.IsAssignmentOperator`.
+pub fn isAssignmentOperator(token: Kind) -> bool {
+  return token >= KindFirstAssignment && token <= KindLastAssignment
+}
+
+/// Mirrors `ast.ModifierToFlag`.
+pub fn modifierToFlag(token: Kind) -> ModifierFlags {
+  if token == KindStaticKeyword { return ModifierFlagsStatic }
+  if token == KindPublicKeyword { return ModifierFlagsPublic }
+  if token == KindProtectedKeyword { return ModifierFlagsProtected }
+  if token == KindPrivateKeyword { return ModifierFlagsPrivate }
+  if token == KindAbstractKeyword { return ModifierFlagsAbstract }
+  if token == KindAccessorKeyword { return ModifierFlagsAccessor }
+  if token == KindExportKeyword { return ModifierFlagsExport }
+  if token == KindDeclareKeyword { return ModifierFlagsAmbient }
+  if token == KindConstKeyword { return ModifierFlagsConst }
+  if token == KindDefaultKeyword { return ModifierFlagsDefault }
+  if token == KindAsyncKeyword { return ModifierFlagsAsync }
+  if token == KindReadonlyKeyword { return ModifierFlagsReadonly }
+  if token == KindOverrideKeyword { return ModifierFlagsOverride }
+  if token == KindInKeyword { return ModifierFlagsIn }
+  if token == KindOutKeyword { return ModifierFlagsOut }
+  return ModifierFlagsNone
+}
+
+/// Mirrors `ast.IsModifierKind`.
+pub fn isModifierKind(token: Kind) -> bool {
+  return modifierToFlag(token) != ModifierFlagsNone
+}
+
+/// Mirrors `ast.IsParameterPropertyModifier`.
+pub fn isParameterPropertyModifier(token: Kind) -> bool {
+  return (modifierToFlag(token) & ModifierFlagsParameterPropertyModifier) != 0
+}
+
+/// Mirrors `ast.IsClassMemberModifier`.
+pub fn isClassMemberModifier(token: Kind) -> bool {
+  return isParameterPropertyModifier(token) || token == KindStaticKeyword
+    || token == KindOverrideKeyword || token == KindAccessorKeyword
+}
+
+/// Mirrors `ast.IsLeftHandSideExpressionKind`.
+pub fn isLeftHandSideExpressionKind(kind: Kind) -> bool {
+  return kind == KindPropertyAccessExpression || kind == KindElementAccessExpression
+    || kind == KindNewExpression || kind == KindCallExpression
+    || kind == KindTaggedTemplateExpression || kind == KindArrayLiteralExpression
+    || kind == KindParenthesizedExpression || kind == KindObjectLiteralExpression
+    || kind == KindClassExpression || kind == KindFunctionExpression || kind == KindIdentifier
+    || kind == KindPrivateIdentifier || kind == KindRegularExpressionLiteral
+    || kind == KindNumericLiteral || kind == KindBigIntLiteral || kind == KindStringLiteral
+    || kind == KindNoSubstitutionTemplateLiteral || kind == KindTemplateExpression
+    || kind == KindFalseKeyword || kind == KindNullKeyword || kind == KindThisKeyword
+    || kind == KindTrueKeyword || kind == KindSuperKeyword || kind == KindNonNullExpression
+    || kind == KindExpressionWithTypeArguments || kind == KindMetaProperty
+    || kind == KindImportKeyword
+}
+
+/// Mirrors `scanner.SkipTrivia`: returns the offset of the first byte at or after `pos` that is
+/// neither whitespace, a line break, nor part of a comment. The result never passes `end`.
+pub fn skipTrivia(bytes: &[u8], pos: usize, end: usize) -> usize {
+  let mut p = pos
+  while p < end {
+    let ch = u8.toU32(bytes[p])
+    if isLineBreak(ch) || isWhiteSpaceSingleLine(ch) {
+      p = p + 1
+      continue
+    }
+    if ch == 0x2F && p + 1 < end {
+      let next = u8.toU32(bytes[p + 1])
+      if next == 0x2F {
+        p = p + 2
+        while p < end && !isLineBreak(u8.toU32(bytes[p])) {
+          p = p + 1
+        }
+        continue
+      }
+      if next == 0x2A {
+        p = p + 2
+        while p < end {
+          if u8.toU32(bytes[p]) == 0x2A && p + 1 < end && u8.toU32(bytes[p + 1]) == 0x2F {
+            p = p + 2
+            break
+          }
+          p = p + 1
+        }
+        continue
+      }
+    }
+    break
+  }
+  if p > end {
+    return end
+  }
+  return p
+}
+
+test effect fn skipTriviaSkipsWhitespaceAndComments() -> ()
+  ! AssertionError<'static> {
+  let text = "  // line\n /* block */ x"
+  let bytes = String.utf8Bytes(text)
+  run Testing.expect(skipTrivia(bytes, 0, bytes.length) == bytes.length - 1, "stops at x")
+  run Testing.expect(skipTrivia(bytes, 0, 1) == 1, "never passes end")
+}
+
+test effect fn precedenceAndModifierPredicates() -> ()
+  ! AssertionError<'static> {
+  run Testing.expect(getBinaryOperatorPrecedence(KindAsteriskToken) > getBinaryOperatorPrecedence(KindPlusToken), "* binds tighter than +")
+  run Testing.expect(getBinaryOperatorPrecedence(KindQuestionQuestionToken) == getBinaryOperatorPrecedence(KindBarBarToken), "?? shares the || level")
+  run Testing.expect(getBinaryOperatorPrecedence(KindAsKeyword) == OperatorPrecedenceRelational, "as is relational")
+  run Testing.expect(getBinaryOperatorPrecedence(KindIdentifier) == OperatorPrecedenceInvalid, "an identifier is no binary operator")
+  run Testing.expect(isModifierKind(KindReadonlyKeyword), "readonly is a modifier")
+  run Testing.expect(!isModifierKind(KindIdentifier), "an identifier is no modifier")
+  run Testing.expect(isClassMemberModifier(KindStaticKeyword), "static is a class member modifier")
+  run Testing.expect(!isClassMemberModifier(KindExportKeyword), "export is no class member modifier")
+  run Testing.expect(isAssignmentOperator(KindFirstAssignment), "= is an assignment operator")
+  run Testing.expect(isLeftHandSideExpressionKind(KindCallExpression), "a call is a left-hand side expression")
+  run Testing.expect(tokenIsIdentifierOrKeywordOrGreaterThan(KindGreaterThanToken), "> counts")
+}

@@ -1,0 +1,301 @@
+//! S-expression dump of a parsed `SourceFile`, for parser tests and for differential comparison
+//! against `typescript-go` AST dumps.
+//!
+//! A node prints as `(Kind "text" op=Token +Flag @modifier a b c d [list] <list2> {list3})`:
+//!
+//! - `"text"` is the source text of an identifier, literal or template piece.
+//! - `op=` is `operatorKind`; `+Flag` is one `SyntaxFlags` or `NodeFlags` bit; `@modifier` is
+//!   one `ModifierFlags` bit.
+//! - `a b c d` are the child slots up to the last one present; `_` stands for a nil slot.
+//! - `[...]`, `<...>` and `{...}` are `list`, `list2` and `list3`, printed when not empty.
+//! - `#(Decorator ...)` is a decorator of `modifierList`.
+
+import ast.ast {
+  Node,
+  NodeId,
+  NodeList,
+  SourceFile,
+  SyntaxFlags,
+  SyntaxFlagsOptional,
+  SyntaxFlagsRest,
+  SyntaxFlagsExclamation,
+  SyntaxFlagsGenerator,
+  SyntaxFlagsTypeOnly,
+  SyntaxFlagsAwait,
+  SyntaxFlagsAsserts,
+  SyntaxFlagsExportEquals,
+  SyntaxFlagsTypeOf,
+  SyntaxFlagsMappedReadonly,
+  SyntaxFlagsMappedReadonlyPlus,
+  SyntaxFlagsMappedReadonlyMinus,
+  SyntaxFlagsMappedOptional,
+  SyntaxFlagsMappedOptionalPlus,
+  SyntaxFlagsMappedOptionalMinus,
+  SyntaxFlagsVibeEffect,
+  SyntaxFlagsDefer,
+  SyntaxFlagsMissing,
+  SyntaxFlagsSimpleArrow,
+  nodeKindToString,
+}
+import ast.kind {
+  Kind,
+  KindUnknown,
+  KindNumericLiteral,
+  KindBigIntLiteral,
+  KindStringLiteral,
+  KindRegularExpressionLiteral,
+  KindNoSubstitutionTemplateLiteral,
+  KindTemplateHead,
+  KindTemplateMiddle,
+  KindTemplateTail,
+  KindIdentifier,
+  KindPrivateIdentifier,
+  KindDecorator,
+  KindModuleDeclaration,
+}
+import ast.modifierflags {
+  ModifierFlags,
+  ModifierFlagsPublic,
+  ModifierFlagsPrivate,
+  ModifierFlagsProtected,
+  ModifierFlagsReadonly,
+  ModifierFlagsOverride,
+  ModifierFlagsExport,
+  ModifierFlagsAbstract,
+  ModifierFlagsAmbient,
+  ModifierFlagsStatic,
+  ModifierFlagsAccessor,
+  ModifierFlagsAsync,
+  ModifierFlagsDefault,
+  ModifierFlagsConst,
+  ModifierFlagsIn,
+  ModifierFlagsOut,
+}
+import ast.nodeflags {
+  NodeFlags,
+  NodeFlagsLet,
+  NodeFlagsConst,
+  NodeFlagsUsing,
+  NodeFlagsOptionalChain,
+  NodeFlagsNestedNamespace,
+}
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.text.string { String }
+
+fn hasText(kind: Kind) -> bool {
+  return kind == KindIdentifier || kind == KindPrivateIdentifier || kind == KindNumericLiteral
+    || kind == KindBigIntLiteral || kind == KindStringLiteral || kind == KindRegularExpressionLiteral
+    || kind == KindNoSubstitutionTemplateLiteral || kind == KindTemplateHead
+    || kind == KindTemplateMiddle || kind == KindTemplateTail
+}
+
+/// Strips the `Kind` prefix of a kind name.
+fn shortKindName(kind: Kind) -> string<'static> {
+  let name = nodeKindToString(kind)
+  let length = String.byteLength(name)
+  if length > 4 && String.startsWith(name, "Kind") {
+    return String.slice(name, 4, length - 4)
+  }
+  return name
+}
+
+/// Writes S-expression dumps of AST nodes into an owned string.
+pub struct AstDumper {
+  pub out: String,
+}
+
+impl AstDumper {
+  pub fn make() -> AstDumper {
+    return AstDumper { out: String.make() }
+  }
+
+  effect fn write(self: &mut Self, text: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run String.append(&mut self.out, text)
+    return ()
+  }
+
+  effect fn writeSyntaxFlag(self: &mut Self, flags: SyntaxFlags, flag: SyntaxFlags, name: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if (flags & flag) != 0 {
+      run self.write(" +")
+      run self.write(name)
+    }
+    return ()
+  }
+
+  effect fn writeNodeFlag(self: &mut Self, flags: NodeFlags, flag: NodeFlags, name: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if (flags & flag) == flag {
+      run self.write(" +")
+      run self.write(name)
+    }
+    return ()
+  }
+
+  effect fn writeModifier(self: &mut Self, flags: ModifierFlags, flag: ModifierFlags, name: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if (flags & flag) != 0 {
+      run self.write(" @")
+      run self.write(name)
+    }
+    return ()
+  }
+
+  effect fn writeFlags(self: &mut Self, node: Node) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let s = node.syntaxFlags
+    run self.writeSyntaxFlag(s, SyntaxFlagsOptional, "Optional")
+    run self.writeSyntaxFlag(s, SyntaxFlagsRest, "Rest")
+    run self.writeSyntaxFlag(s, SyntaxFlagsExclamation, "Exclamation")
+    run self.writeSyntaxFlag(s, SyntaxFlagsGenerator, "Generator")
+    run self.writeSyntaxFlag(s, SyntaxFlagsTypeOnly, "TypeOnly")
+    run self.writeSyntaxFlag(s, SyntaxFlagsAwait, "Await")
+    run self.writeSyntaxFlag(s, SyntaxFlagsAsserts, "Asserts")
+    run self.writeSyntaxFlag(s, SyntaxFlagsExportEquals, "ExportEquals")
+    run self.writeSyntaxFlag(s, SyntaxFlagsTypeOf, "TypeOf")
+    run self.writeSyntaxFlag(s, SyntaxFlagsMappedReadonly, "MappedReadonly")
+    run self.writeSyntaxFlag(s, SyntaxFlagsMappedReadonlyPlus, "MappedReadonlyPlus")
+    run self.writeSyntaxFlag(s, SyntaxFlagsMappedReadonlyMinus, "MappedReadonlyMinus")
+    run self.writeSyntaxFlag(s, SyntaxFlagsMappedOptional, "MappedOptional")
+    run self.writeSyntaxFlag(s, SyntaxFlagsMappedOptionalPlus, "MappedOptionalPlus")
+    run self.writeSyntaxFlag(s, SyntaxFlagsMappedOptionalMinus, "MappedOptionalMinus")
+    run self.writeSyntaxFlag(s, SyntaxFlagsVibeEffect, "VibeEffect")
+    run self.writeSyntaxFlag(s, SyntaxFlagsDefer, "Defer")
+    run self.writeSyntaxFlag(s, SyntaxFlagsMissing, "Missing")
+    run self.writeSyntaxFlag(s, SyntaxFlagsSimpleArrow, "SimpleArrow")
+    let f = node.flags
+    // `await using` is `const` and `using` together.
+    if (f & (NodeFlagsConst | NodeFlagsUsing)) == (NodeFlagsConst | NodeFlagsUsing) {
+      run self.write(" +AwaitUsing")
+    } else {
+      run self.writeNodeFlag(f, NodeFlagsConst, "Const")
+      run self.writeNodeFlag(f, NodeFlagsUsing, "Using")
+    }
+    run self.writeNodeFlag(f, NodeFlagsLet, "Let")
+    // `NodeFlagsNestedNamespace` shares its bit with `NodeFlagsOptionalChain`.
+    if node.kind == KindModuleDeclaration {
+      run self.writeNodeFlag(f, NodeFlagsNestedNamespace, "NestedNamespace")
+    } else {
+      run self.writeNodeFlag(f, NodeFlagsOptionalChain, "OptionalChain")
+    }
+    let m = node.modifiers
+    run self.writeModifier(m, ModifierFlagsExport, "export")
+    run self.writeModifier(m, ModifierFlagsDefault, "default")
+    run self.writeModifier(m, ModifierFlagsAmbient, "declare")
+    run self.writeModifier(m, ModifierFlagsAbstract, "abstract")
+    run self.writeModifier(m, ModifierFlagsPublic, "public")
+    run self.writeModifier(m, ModifierFlagsPrivate, "private")
+    run self.writeModifier(m, ModifierFlagsProtected, "protected")
+    run self.writeModifier(m, ModifierFlagsStatic, "static")
+    run self.writeModifier(m, ModifierFlagsReadonly, "readonly")
+    run self.writeModifier(m, ModifierFlagsOverride, "override")
+    run self.writeModifier(m, ModifierFlagsAccessor, "accessor")
+    run self.writeModifier(m, ModifierFlagsAsync, "async")
+    run self.writeModifier(m, ModifierFlagsConst, "const")
+    run self.writeModifier(m, ModifierFlagsIn, "in")
+    run self.writeModifier(m, ModifierFlagsOut, "out")
+    return ()
+  }
+
+  effect fn writeList<'src>(self: &mut Self, sf: &SourceFile<'src>, list: NodeList, open: string, close: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if list.count == 0 {
+      return ()
+    }
+    run self.write(" ")
+    run self.write(open)
+    let mut i: u32 = 0
+    while i < list.count {
+      if i > 0 {
+        run self.write(" ")
+      }
+      run self.writeNode(sf, sf.arena.listAt(list, i))
+      i = i + 1
+    }
+    run self.write(close)
+    return ()
+  }
+
+  /// Appends the dump of `id`; the nil node prints as `_`.
+  pub effect fn writeNode<'src>(self: &mut Self, sf: &SourceFile<'src>, id: NodeId) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if id.isNone() {
+      run self.write("_")
+      return ()
+    }
+    let node = sf.arena.get(id)
+    run self.write("(")
+    run self.write(shortKindName(node.kind))
+    if hasText(node.kind) {
+      run self.write(" ")
+      run self.write(sf.nodeText(id))
+    }
+    if node.operatorKind != KindUnknown {
+      run self.write(" op=")
+      run self.write(shortKindName(node.operatorKind))
+    }
+    run self.writeFlags(node)
+    // Decorators.
+    let mut i: u32 = 0
+    while i < node.modifierList.count {
+      let modifier = sf.arena.listAt(node.modifierList, i)
+      if sf.arena.kindOf(modifier) == KindDecorator {
+        run self.write(" #")
+        run self.writeNode(sf, modifier)
+      }
+      i = i + 1
+    }
+    // Child slots up to the last one present.
+    let mut last: u32 = 0
+    if node.a.isSome() { last = 1 }
+    if node.b.isSome() { last = 2 }
+    if node.c.isSome() { last = 3 }
+    if node.d.isSome() { last = 4 }
+    if last >= 1 {
+      run self.write(" ")
+      run self.writeNode(sf, node.a)
+    }
+    if last >= 2 {
+      run self.write(" ")
+      run self.writeNode(sf, node.b)
+    }
+    if last >= 3 {
+      run self.write(" ")
+      run self.writeNode(sf, node.c)
+    }
+    if last >= 4 {
+      run self.write(" ")
+      run self.writeNode(sf, node.d)
+    }
+    run self.writeList(sf, node.list, "[", "]")
+    run self.writeList(sf, node.list2, "<", ">")
+    run self.writeList(sf, node.list3, "{", "}")
+    run self.write(")")
+    return ()
+  }
+
+  /// Dumps the statements of `sf`, separated by single spaces, without the SourceFile node.
+  pub effect fn dumpStatements<'src>(sf: &SourceFile<'src>) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut dumper = AstDumper.make()
+    let root = sf.arena.get(sf.root)
+    let mut i: u32 = 0
+    while i < root.list.count {
+      if i > 0 {
+        run dumper.write(" ")
+      }
+      run dumper.writeNode(sf, sf.arena.listAt(root.list, i))
+      i = i + 1
+    }
+    return move dumper.out
+  }
+}
