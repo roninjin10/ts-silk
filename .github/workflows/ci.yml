@@ -44,4 +44,13 @@ jobs:
           bun tests/fuzz/fuzz-aot-wasm.mjs --cases=50
           bun tests/fuzz/fuzz-parser-scanner.mjs
       - name: Verify NPM Binary Packaging
-        run: node bin/ts-silk.mjs check examples/effect-pricing/pricing.ts
+        run: |
+          consumer=$(mktemp -d)
+          npm pack ./dist/npm/linux-x64 --pack-destination "$consumer"
+          npm pack --pack-destination "$consumer"
+          npm install --prefix "$consumer" --offline --no-audit --no-fund --ignore-scripts "$consumer"/*.tgz
+          cli="$consumer/node_modules/.bin/ts-silk"
+          echo 'export function add(x: number, y: number): number { return x + y; }' > "$consumer/add.ts"
+          "$cli" check "$consumer/add.ts"
+          "$cli" aot examples/effect-pricing/pricing.ts -o "$consumer/pricing.wasm"
+          wasm-validate "$consumer/pricing.wasm"
