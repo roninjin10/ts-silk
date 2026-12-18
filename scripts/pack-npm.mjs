@@ -48,6 +48,7 @@ for (const t of selected) {
     version,
     description: `Prebuilt ts-silk native binary for ${t.os}-${t.cpu}`,
     license: "MIT",
+    repository: pkg.repository,
     os: [t.os],
     cpu: [t.cpu],
     files: ["bin/"],

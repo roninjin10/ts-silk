@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "TypeScript & Effect.ts AOT-to-WebAssembly compiler written in Silk",
   "license": "MIT",
+  "repository": "github:roninjin10/ts-silk",
   "type": "module",
   "bin": {
     "ts-silk": "./bin/ts-silk.mjs"
@@ -31,6 +32,6 @@
     "@ts-silk/win32-x64": "0.1.0"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=26.15.1"
   }
 }

@@ -9,12 +9,17 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
       - name: Install Silk, Z3, and wabt
         run: |
           sudo apt-get update && sudo apt-get install -y z3 wabt
-          curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/2a50c925bba091f44bf96cb1e5de2d59ac27ce38/install.sh | SILK_RELEASE=v0.1.0-dev.123+2a50c925bba0 sh
           echo "$HOME/.silk/bin" >> "$GITHUB_PATH"
       - name: Check & Unit Test (Silk)
         run: |

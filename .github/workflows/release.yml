@@ -5,30 +5,62 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency: npm-release
+
 jobs:
-  publish:
+  pack:
+    if: github.repository == 'roninjin10/ts-silk' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          node-version: 22
-          registry-url: "https://registry.npmjs.org"
+          bun-version: 1.4.5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
       - name: Install Silk
         run: |
-          curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/2a50c925bba091f44bf96cb1e5de2d59ac27ce38/install.sh | SILK_RELEASE=v0.1.0-dev.123+2a50c925bba0 sh
           echo "$HOME/.silk/bin" >> "$GITHUB_PATH"
+      - run: silk check && silk test
       - name: Cross-compile all 5 platform binaries & stage NPM packages
         run: bun scripts/pack-npm.mjs --all
-      - name: Publish platform packages & root ts-silk package
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Pack all six packages before publishing
         run: |
+          mkdir -p artifacts/platforms
           for dir in dist/npm/*; do
-            (cd "$dir" && npm publish --access public --provenance)
+            npm pack "$dir" --pack-destination artifacts/platforms
           done
-          npm publish --access public --provenance
+          test "$(find artifacts/platforms -name '*.tgz' | wc -l)" -eq 5
+          npm pack --pack-destination artifacts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: artifacts/
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-24.04
+    needs: pack
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+      - name: Publish platform packages before the CLI
+        run: |
+          for archive in platforms/*.tgz; do
+            npm publish "$archive" --ignore-scripts --access public --provenance
+          done
+          npm publish ./ts-silk-*.tgz --ignore-scripts --access public --provenance
