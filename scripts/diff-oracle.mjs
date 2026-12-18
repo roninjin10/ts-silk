@@ -7,10 +7,11 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
+import { releaseBinary } from "./native-targets.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const fixturesDir = path.join(root, "testdata/diff");
-const tsSilkBin = path.join(root, "build/aarch64-apple-darwin/release/ts-silk");
+const tsSilkBin = releaseBinary(root);
 const tsgoBin = process.env.TSGO_BIN ?? "/tmp/tsgo-oracle";
 
 if (!existsSync(tsSilkBin)) {

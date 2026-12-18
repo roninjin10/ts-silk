@@ -2,18 +2,11 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { TARGETS } from "./native-targets.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
 const version = pkg.version;
-
-const TARGETS = [
-  { os: "darwin", cpu: "arm64", triple: "aarch64-apple-darwin", exe: "ts-silk" },
-  { os: "darwin", cpu: "x64", triple: "x86_64-apple-darwin", exe: "ts-silk" },
-  { os: "linux", cpu: "arm64", triple: "aarch64-unknown-linux-gnu", exe: "ts-silk" },
-  { os: "linux", cpu: "x64", triple: "x86_64-unknown-linux-gnu", exe: "ts-silk" },
-  { os: "win32", cpu: "x64", triple: "x86_64-pc-windows-msvc", exe: "ts-silk.exe" },
-];
 
 const allTargets = process.argv.includes("--all");
 const selected = allTargets

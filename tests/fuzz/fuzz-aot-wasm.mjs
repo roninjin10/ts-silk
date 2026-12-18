@@ -16,9 +16,10 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { releaseBinary } from "../../scripts/native-targets.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
-const tsSilkBin = process.env.TS_SILK_BIN ?? path.join(root, "build/aarch64-apple-darwin/release/ts-silk");
+const tsSilkBin = process.env.TS_SILK_BIN ?? releaseBinary(root);
 const wasmValidate = process.env.WASM_VALIDATE ?? "/opt/homebrew/bin/wasm-validate";
 
 const argv = {};

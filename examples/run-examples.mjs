@@ -6,10 +6,11 @@ import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
+import { releaseBinary } from "../scripts/native-targets.mjs";
 import { cases as reviewCases2 } from "./effect-edge-cases/review-cases.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
-const bin = path.join(root, "build/aarch64-apple-darwin/release/ts-silk");
+const bin = releaseBinary(root);
 
 let assertions = 0;
 function eq(actual, expected, label) {

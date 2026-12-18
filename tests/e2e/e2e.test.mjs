@@ -28,13 +28,14 @@ import {
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
+import { releaseBinary } from "../../scripts/native-targets.mjs";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const fixtures = path.join(here, "fixtures");
 const runnerScript = path.join(here, "wasm-runner.mjs");
-const nativeBin = path.join(root, "build/aarch64-apple-darwin/release/ts-silk");
+const nativeBin = releaseBinary(root);
 const wrapper = path.join(root, "bin/ts-silk.mjs");
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
 const thisRuntime = typeof Bun !== "undefined" ? "bun" : "node";

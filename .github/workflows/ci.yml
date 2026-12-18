@@ -31,6 +31,8 @@ jobs:
         run: |
           silk build --release
           bun examples/run-examples.mjs
+      - name: Stage native npm package for E2E consumers
+        run: bun scripts/pack-npm.mjs
       - name: E2E Suite (Bun + Node)
         run: |
           bun tests/e2e/e2e.test.mjs
@@ -40,6 +42,4 @@ jobs:
           bun tests/fuzz/fuzz-aot-wasm.mjs --cases=50
           bun tests/fuzz/fuzz-parser-scanner.mjs
       - name: Verify NPM Binary Packaging
-        run: |
-          bun scripts/pack-npm.mjs
-          node bin/ts-silk.mjs check examples/effect-pricing/pricing.ts
+        run: node bin/ts-silk.mjs check examples/effect-pricing/pricing.ts
