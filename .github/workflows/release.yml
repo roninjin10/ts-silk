@@ -34,7 +34,7 @@ jobs:
         run: |
           mkdir -p artifacts/platforms
           for dir in dist/npm/*; do
-            npm pack "$dir" --pack-destination artifacts/platforms
+            npm pack "./$dir" --pack-destination artifacts/platforms
           done
           test "$(find artifacts/platforms -name '*.tgz' | wc -l)" -eq 5
           npm pack --pack-destination artifacts

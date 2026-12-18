@@ -38,6 +38,8 @@ jobs:
           bun tests/e2e/e2e.test.mjs
           node tests/e2e/e2e.test.mjs
       - name: Differential & Crash Fuzzing
+        env:
+          WASM_VALIDATE: /usr/bin/wasm-validate
         run: |
           bun tests/fuzz/fuzz-aot-wasm.mjs --cases=50
           bun tests/fuzz/fuzz-parser-scanner.mjs
