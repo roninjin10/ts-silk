@@ -3,16 +3,28 @@ name: Release NPM Binaries
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/pack-npm.mjs
+      - scripts/native-targets.mjs
+      - package.json
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and inspect all packages without publishing"
+        type: boolean
+        default: true
+        required: true
 
 permissions:
   contents: read
 
-concurrency: npm-release
+concurrency: npm-release-${{ github.event.pull_request.number || 'publish' }}
 
 jobs:
   pack:
-    if: github.repository == 'roninjin10/ts-silk' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.repository == 'roninjin10/ts-silk' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,6 +50,10 @@ jobs:
           done
           test "$(find artifacts/platforms -name '*.tgz' | wc -l)" -eq 5
           npm pack --pack-destination artifacts
+          for archive in artifacts/platforms/*.tgz; do
+            tar -tzf "$archive" | grep -E '^package/bin/ts-silk(\.exe)?$'
+          done
+          tar -tzf artifacts/ts-silk-*.tgz | grep -Fx 'package/bin/ts-silk.mjs'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages
@@ -45,6 +61,9 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run)
     runs-on: ubuntu-24.04
     needs: pack
     permissions:
