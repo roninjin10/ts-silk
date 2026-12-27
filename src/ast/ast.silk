@@ -436,6 +436,8 @@ pub struct SourceFile<'src> {
   pub root: NodeId,
   pub arena: NodeArena,
   pub errorCount: u32,
+  /// First scanner diagnostic code, or zero when scanning succeeded.
+  pub firstScannerErrorCode: i32,
 }
 
 impl<'src> SourceFile<'src> {

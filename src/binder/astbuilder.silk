@@ -143,6 +143,7 @@ impl<'src> AstBuilder<'src> {
       root: rootId,
       arena: move arena,
       errorCount: 0,
+      firstScannerErrorCode: 0,
     }
   }
 }

@@ -6,7 +6,7 @@ with `/tmp/tsgo-oracle` as the reference. Each repro below was run by hand and i
 | # | Bug | Found by | Severity |
 | --- | --- | --- | --- |
 | 1 | Deep nesting overflows the native stack: `SIGSEGV` in `check` and `emit` | `fuzz-parser-scanner.mjs` | Crash |
-| 2 | `check` exits 0 on scanner errors (unterminated literals, bad numeric literals) | `fuzz-parser-scanner.mjs` | Wrong result |
+| 2 | Fixed in `check` — scanner errors (unterminated literals, bad numeric literals) | `fuzz-parser-scanner.mjs` | Wrong result |
 | 3 | Narrowing does not apply to a property access (`o.port`) | `testdata/diff` expansion | Wrong result |
 | 4 | An undeclared name is not reported (TS2304, TS2552) | `testdata/diff` expansion | Wrong result |
 
@@ -72,9 +72,9 @@ After the fix, `--deep` must pass and the default limits in `depth()` can be rem
 
 ## 2. `check` exits 0 on scanner errors
 
-The scanner's diagnostics do not reach `ts-silk check`. A file with an unterminated literal or an
-invalid numeric literal reports `0 errors`. Parser errors (`const = ;`, `let x = (1;`) are reported
-correctly.
+The original build dropped scanner diagnostics. The examples below record that behavior.
+The current `check` command counts scanner errors and prints the first scanner diagnostic.
+Speculative scans restore their diagnostics when the parser rewinds.
 
 ```sh
 printf 'const s = "abc\n' > unterminated.ts
@@ -91,9 +91,9 @@ build/aarch64-apple-darwin/release/ts-silk emit unterminated.ts    # prints: con
 | `const a = 08;` | exit 0 | TS1489: Decimals with leading zeros are not allowed. |
 | `const a = 1__0;` | exit 0 | TS6189: Multiple consecutive numeric separators are not permitted. |
 
-This is why 64% of the adversarial inputs in a default parser-fuzz run exit 0. The parser fuzzer
-asserts crashes and hangs only, so it cannot fail on this bug. No `testdata/diff` fixture covers it,
-because the oracle run must agree 100%; add the five inputs above as fixtures with the fix.
+The parser fuzzer checks for crashes and hangs. Fixtures 27 through 31 in `testdata/diff`
+also run through both the native CLI and the Node wrapper in `tests/e2e/e2e.test.mjs`.
+Each case must exit with status 1 and print the expected diagnostic.
 
 ## 3. Narrowing does not apply to a property access
 

@@ -10,7 +10,7 @@ import core.core { Diagnostic, computeLineStarts }
 import jsnum.jsnum { parseIntegerLiteral }
 import parser.parser { Parser }
 import printer.emitter { Emitter }
-import scanner.scanner { Scanner }
+import scanner.scanner { Scanner, diagnosticMessage }
 import silk_ts.compiler { SilkCompiler }
 import silk_ts.types { TypePool }
 import stringutil.util { isWhiteSpaceLike }
@@ -153,6 +153,11 @@ pub effect fn main() -> i32
           + List<Diagnostic>.length(&bound.diagnostics)
           + List<Diagnostic>.length(&checked.diagnostics)
         if totalErrors > 0 {
+          if sf.firstScannerErrorCode != 0 {
+            run Writer.writeString("error: ") |> Effect.provideMut<Writer>(&mut out)
+            run Writer.writeString(diagnosticMessage(sf.firstScannerErrorCode)) |> Effect.provideMut<Writer>(&mut out)
+            run Writer.writeString("\n") |> Effect.provideMut<Writer>(&mut out)
+          }
           let bSlice = List<Diagnostic>.asSlice(&bound.diagnostics)
           let mut i: usize = 0
           while i < bSlice.length {

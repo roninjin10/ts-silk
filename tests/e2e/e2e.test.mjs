@@ -172,6 +172,25 @@ const TYPE_ERRORS = [
   }
 }
 
+// Scanner failures found by the parser fuzzer must reach both CLI entry points.
+const SCANNER_ERRORS = [
+  ["27-unterminated-string.ts", "Unterminated string literal."],
+  ["28-unterminated-template.ts", "Unterminated template literal."],
+  ["29-open-comment.ts", "'*/' expected."],
+  ["30-leading-zero.ts", "Decimals with leading zeros are not allowed."],
+  ["31-numeric-separator.ts", "Multiple consecutive numeric separators are not permitted."],
+];
+for (const cli of CLIS) {
+  for (const [file, message] of SCANNER_ERRORS) {
+    test(`[${cli.name}] check scanner error in ${file}`, () => {
+      const r = cli.run(["check", path.join(root, "testdata/diff", file)]);
+      assertNoCrash(r, file);
+      assert.equal(r.status, 1, r.out);
+      assert.ok(r.out.split("\n").includes(`error: ${message}`), r.out);
+    });
+  }
+}
+
 // ---- 4. check: missing input ----------------------------------------------------------------------
 
 for (const cli of CLIS) {

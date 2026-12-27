@@ -388,7 +388,7 @@ import parser.utilities {
   skipTrivia,
   tokenIsIdentifierOrKeyword,
 }
-import scanner.scanner { Scanner }
+import scanner.scanner { Scanner, ScannerDiagnostic }
 import stringutil.util { isIdentifierPart, isLineBreak }
 import silk.collections.list { List }
 import silk.core.effect { Effect }
@@ -477,6 +477,9 @@ pub struct ParserState {
   pub tokenStart: usize,
   pub token: Kind,
   pub tokenFlags: TokenFlags,
+  pub scannerErrorCount: u32,
+  pub scannerFirstError: ScannerDiagnostic,
+  pub scannerLastError: ScannerDiagnostic,
   pub errorCount: u32,
   pub firstErrorPos: usize,
   pub lastErrorPos: usize,
@@ -645,6 +648,9 @@ impl<'src> Parser<'src> {
       tokenStart: self.scanner.tokenStart,
       token: self.currentToken,
       tokenFlags: self.scanner.tokenFlags,
+      scannerErrorCount: self.scanner.errorCount,
+      scannerFirstError: self.scanner.firstError,
+      scannerLastError: self.scanner.lastError,
       errorCount: self.errorCount,
       firstErrorPos: self.firstErrorPos,
       lastErrorPos: self.lastErrorPos,
@@ -661,6 +667,9 @@ impl<'src> Parser<'src> {
     self.scanner.tokenStart = state.tokenStart
     self.scanner.token = state.token
     self.scanner.tokenFlags = state.tokenFlags
+    self.scanner.errorCount = state.scannerErrorCount
+    self.scanner.firstError = state.scannerFirstError
+    self.scanner.lastError = state.scannerLastError
     self.currentToken = state.token
     self.errorCount = state.errorCount
     self.firstErrorPos = state.firstErrorPos
@@ -6731,7 +6740,8 @@ impl<'src> Parser<'src> {
       text: text,
       root: root,
       arena: move parser.arena,
-      errorCount: parser.errorCount,
+      errorCount: parser.errorCount + parser.scanner.errorCount,
+      firstScannerErrorCode: parser.scanner.firstError.code,
     }
   }
 }
@@ -6902,6 +6912,19 @@ test effect fn nestedParenthesizedAssignmentsParseInLinearTime() -> ()
   // ParenthesizedExpression each, then `1`, `x`, the outer assignment, the statement and the
   // SourceFile.
   run Testing.expect(sf.arena.nodeCount() == 40 * 3 + 5, "one node per construct, none left by speculation")
+}
+
+test effect fn speculativeScannerErrorsAreRewound() -> ()
+  ! AssertionError<'static> {
+  let mut parser = Parser.make("a /* open")
+  let saved = parser.mark()
+  drop parser.nextToken()
+  run Testing.expect(parser.scanner.errorCount == 1, "the lookahead encountered an open comment")
+  parser.rewind(saved)
+  run Testing.expect(parser.scanner.errorCount == 0, "discard speculative errors")
+  run Testing.expect(parser.scanner.firstError.code == 0 && parser.scanner.lastError.code == 0, "restore diagnostic spans")
+  drop parser.nextToken()
+  run Testing.expect(parser.scanner.errorCount == 1, "count the committed scan once")
 }
 
 test effect fn parseErrorsAreCountedAndRecovered() -> ()
