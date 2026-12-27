@@ -41,7 +41,7 @@ impl CommandLine for TsSilkArgs {
   static fn command() -> Command<TsSilkArgs> {
     return Command<TsSilkArgs>.make("ts-silk", "TypeScript & Effect.ts AOT-to-WebAssembly compiler written in Silk")
       |> Command.withVersion("0.1.0")
-      |> Command.option("out", Opt.about("Output path for compiled .wasm or .js") |> Opt.short("o") |> Opt.default("out.wasm"))
+      |> Command.option("out", Opt.about("Output path (aot: out.wasm when omitted; emit: stdout when omitted)") |> Opt.short("o") |> Opt.default(""))
       |> Command.arg("command", Opt.about("Command: aot | check | emit | info") |> Opt.default("info"))
       |> Command.arg("input", Opt.about("Input .ts or .vibe source file") |> Opt.default(""))
   }
@@ -75,6 +75,20 @@ effect fn writeBinaryFile(pathStr: string, cwdBytes: &[u8], data: &[u8]) -> ()
   run FileSystem.writeFile(&path, data)
 }
 
+/// Writes one `error:` line for a file that did not parse. The scanner records the code of its first
+/// error; the parser records only a count, so a purely syntactic error has no specific message.
+effect fn writeSyntaxError(scannerErrorCode: i32) -> ()
+  ! WriterError
+  ? &mut Writer {
+  run Writer.writeString("error: ")
+  if scannerErrorCode != 0 {
+    run Writer.writeString(diagnosticMessage(scannerErrorCode))
+  } else {
+    run Writer.writeString("syntax error")
+  }
+  run Writer.writeString("\n")
+}
+
 pub effect fn main() -> i32
   ! FileError | HostInputError | InvalidUtf8 | OutOfMemoryError | WriterError
   ? &mut HostInput {
@@ -90,13 +104,17 @@ pub effect fn main() -> i32
     Result.Success { value: args } => {
       let cmd = String.view(&args.command)
       let inputPath = String.view(&args.input)
-      let outPath = String.view(&args.out)
+      let requestedOut = String.view(&args.out)
 
       if cmd == "aot" {
         if String.byteLength(inputPath) == 0 {
           run Writer.writeString("usage: ts-silk aot <input.ts|input.vibe> -o <out.wasm>\n")
             |> Effect.provideMut<Writer>(&mut out)
           return 2
+        }
+        let mut outPath = requestedOut
+        if String.byteLength(outPath) == 0 {
+          outPath = "out.wasm"
         }
         let source = run readUtf8File(inputPath, cwdSlice)
           |> Effect.provideMut<FileSystem>(&mut fs)
@@ -153,10 +171,8 @@ pub effect fn main() -> i32
           + List<Diagnostic>.length(&bound.diagnostics)
           + List<Diagnostic>.length(&checked.diagnostics)
         if totalErrors > 0 {
-          if sf.firstScannerErrorCode != 0 {
-            run Writer.writeString("error: ") |> Effect.provideMut<Writer>(&mut out)
-            run Writer.writeString(diagnosticMessage(sf.firstScannerErrorCode)) |> Effect.provideMut<Writer>(&mut out)
-            run Writer.writeString("\n") |> Effect.provideMut<Writer>(&mut out)
+          if sf.errorCount > 0 || sf.firstScannerErrorCode != 0 {
+            run writeSyntaxError(sf.firstScannerErrorCode) |> Effect.provideMut<Writer>(&mut out)
           }
           let bSlice = List<Diagnostic>.asSlice(&bound.diagnostics)
           let mut i: usize = 0
@@ -182,7 +198,7 @@ pub effect fn main() -> i32
 
       if cmd == "emit" {
         if String.byteLength(inputPath) == 0 {
-          run Writer.writeString("usage: ts-silk emit <input.ts>\n")
+          run Writer.writeString("usage: ts-silk emit <input.ts> [-o <out.js>]\n")
             |> Effect.provideMut<Writer>(&mut out)
           return 2
         }
@@ -191,10 +207,28 @@ pub effect fn main() -> i32
           |> Effect.provideMut<Allocator>(&mut arena)
         let sf = run Parser.parseSourceFile(inputPath, String.view(&source))
           |> Effect.provideMut<Allocator>(&mut arena)
+        if sf.errorCount > 0 {
+          run writeSyntaxError(sf.firstScannerErrorCode) |> Effect.provideMut<Writer>(&mut out)
+          return 1
+        }
         let emitted = run Emitter.emitSourceFile(&sf)
           |> Effect.provideMut<Allocator>(&mut arena)
+        if String.byteLength(requestedOut) > 0 {
+          run writeBinaryFile(requestedOut, cwdSlice, String.utf8Bytes(String.view(&emitted)))
+            |> Effect.provideMut<FileSystem>(&mut fs)
+            |> Effect.provideMut<Allocator>(&mut arena)
+          return 0
+        }
         run Writer.writeString(String.view(&emitted)) |> Effect.provideMut<Writer>(&mut out)
         return 0
+      }
+
+      if cmd != "info" {
+        run Writer.writeString("error: unknown command: ") |> Effect.provideMut<Writer>(&mut out)
+        run Writer.writeString(cmd) |> Effect.provideMut<Writer>(&mut out)
+        run Writer.writeString("\nusage: ts-silk aot | check | emit | info\n")
+          |> Effect.provideMut<Writer>(&mut out)
+        return 2
       }
 
       // Default `info` command + keep all phase modules referenced for `silk test`
@@ -214,7 +248,7 @@ pub effect fn main() -> i32
 
       run Writer.writeString("ts-silk v0.1.0 — TypeScript & Effect.ts AOT-to-Wasm compiler in Silk\n")
         |> Effect.provideMut<Writer>(&mut out)
-      run Writer.writeString("Commands: ts-silk aot <file> -o <out.wasm> | check <file> | emit <file>\n")
+      run Writer.writeString("Commands: ts-silk aot <file> -o <out.wasm> | check <file> | emit <file> [-o <file.js>]\n")
         |> Effect.provideMut<Writer>(&mut out)
       return 0
     }

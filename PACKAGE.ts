@@ -52,7 +52,7 @@ export const formal_proofs = S.Shell({
 });
 
 export const e2e_tests = S.Shell({
-  summary: "Run 53 cross-runtime CLI, emit, NPM, and Wasm E2E tests",
+  summary: "Run cross-runtime CLI, emit, NPM, and Wasm E2E tests",
   shell: "silk build --release && bun tests/e2e/e2e.test.mjs && node tests/e2e/e2e.test.mjs",
   data: [sources],
   tools: [silk, bun],

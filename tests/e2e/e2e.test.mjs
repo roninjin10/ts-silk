@@ -113,6 +113,42 @@ for (const cli of CLIS) {
   });
 }
 
+for (const cli of CLIS) {
+  test(`[${cli.name}] unknown commands fail instead of showing info`, () => {
+    const r = cli.run(["chekc", path.join(fixtures, "valid.ts")]);
+    assert.equal(r.status, 2, r.out);
+    assert.match(r.out, /error: unknown command: chekc/);
+  });
+
+  test(`[${cli.name}] check and emit report syntax errors before writing`, () => {
+    const dir = tmp(`bad-syntax-${cli.name.replace(/\W+/g, "-")}`);
+    const dest = path.join(dir, "out.js");
+    writeFileSync(dest, "keep");
+    for (const source of ["const x = ;", 'const y = "oops']) {
+      const file = path.join(dir, "bad.ts");
+      writeFileSync(file, source);
+      for (const args of [["check", file], ["emit", file], ["emit", file, "-o", dest]]) {
+        const r = cli.run(args);
+        assert.equal(r.status, 1, r.out);
+        assert.match(r.out, /^error: .+/m);
+      }
+      assert.equal(readFileSync(dest, "utf8"), "keep");
+    }
+  });
+
+  test(`[${cli.name}] emit -o writes the same bytes as stdout`, () => {
+    const dir = tmp(`emit-output-${cli.name.replace(/\W+/g, "-")}`);
+    const file = path.join(fixtures, "emit.ts");
+    const expected = cli.run(["emit", file]);
+    assert.equal(expected.status, 0, expected.out);
+    assert.ok(expected.stdout.length);
+    const r = cli.run(["emit", file, "-o", "out.js"], { cwd: dir });
+    assert.equal(r.status, 0, r.out);
+    assert.equal(r.stdout, "");
+    assert.equal(readFileSync(path.join(dir, "out.js"), "utf8"), expected.stdout);
+  });
+}
+
 // ---- 2. check: valid programs ---------------------------------------------------------------------
 
 const VALID = ["valid.ts", "valid.effect.ts", "valid.vibe", "emit.ts"];
@@ -556,14 +592,6 @@ const KNOWN_GAPS = [
       const f = path.join(tmp("gap-2355"), "t.ts");
       writeFileSync(f, "export function f(n: number): number {\n  try { return n; } catch (e) { return 0; }\n}\n");
       return run(nativeBin, ["check", f]).status !== 0;
-    },
-  },
-  {
-    name: "emit: -o is ignored; JS always goes to stdout",
-    stillBroken: () => {
-      const d = tmp("gap-emit-o");
-      run(nativeBin, ["emit", path.join(fixtures, "valid.ts"), "-o", "out.js"], { cwd: d });
-      return !existsSync(path.join(d, "out.js"));
     },
   },
   ...[

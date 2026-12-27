@@ -19,7 +19,10 @@ ts-silk aot examples/effect-pricing/pricing.ts -o pricing.wasm
 ts-silk aot examples/vibelang-fib/fib.vibe -o fib.wasm
 ts-silk check examples/effect-pricing/pricing.ts
 ts-silk emit examples/effect-pricing/pricing.ts
+ts-silk emit examples/effect-pricing/pricing.ts -o pricing.js
 ```
+
+`emit` writes JavaScript to stdout by default. Use `-o` to save it to a file. A syntax error stops emission before the destination is opened.
 
 Run the Effect.ts & VibeLang WebAssembly test suite (575 assertions, `wasm-validate`, and benchmarks):
 
@@ -61,9 +64,9 @@ All checksums verified bit-for-bit against JavaScript reference implementations:
 
 ```sh
 silk check                        # Type-check & borrow-check all 31 Silk modules (0.38s)
-silk test                         # Run all 107 Silk unit tests (183 ms)
+silk test                         # Run the Silk unit tests
 bun proofs/verify.mjs             # Z3 formal proofs: 32 obligations unsat, 36/36 seeded bugs refuted
-bun tests/e2e/e2e.test.mjs        # 53 E2E tests (CLI, emit, NPM, Bun+Node Wasm)
+bun tests/e2e/e2e.test.mjs        # E2E tests (CLI, emit, NPM, Bun+Node Wasm)
 bun tests/fuzz/fuzz-aot-wasm.mjs  # Differential AOT-to-Wasm fuzzer (150 cases, 25,140 assertions, 0 divergences)
 bun tests/fuzz/fuzz-parser-scanner.mjs # Adversarial parser/scanner crash fuzzer (200 inputs, 0 crashes)
 bun examples/run-examples.mjs     # Run all 575 Wasm assertions + benchmarks
