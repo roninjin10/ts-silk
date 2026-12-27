@@ -35,6 +35,7 @@ import ast.kind {
   KindExclamationEqualsToken,
   KindExclamationToken,
   KindFalseKeyword,
+  KindForStatement,
   KindFunctionDeclaration,
   KindFunctionExpression,
   KindGreaterThanEqualsToken,
@@ -59,6 +60,7 @@ import ast.kind {
   KindPercentToken,
   KindPlusPlusToken,
   KindPlusToken,
+  KindPostfixUnaryExpression,
   KindPrefixUnaryExpression,
   KindPropertyAccessExpression,
   KindPropertyAssignment,
@@ -79,6 +81,11 @@ import ast.kind {
 import ast.modifierflags { ModifierFlagsExport }
 import ast.nodeflags { NodeFlagsConst }
 import jsnum.jsnum { parseIntegerLiteral }
+import parser.parser { Parser }
+import parser.utilities { isAssignmentOperator }
+import scanner.scanner { Scanner, TokenValueKindTemplate }
+import silk.core.effect { Effect }
+import silk.mem.arena { Arena }
 import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.core.result { Result }
@@ -291,7 +298,7 @@ pub struct CallEdge {
 impl Copy for CallEdge {}
 
 pub struct StaticString {
-  pub text: String,
+  pub length: usize,
   pub ptr: u32,
 }
 
@@ -483,7 +490,7 @@ pub fn lambdaParamName(sf: &SourceFile<'_>, id: NodeId, index: u32) -> NodeId {
   return sf.arena.get(sf.arena.listAt(sf.arena.get(id).list, index)).a
 }
 
-/// Whether `op` is `=` or a compound assignment operator.
+/// Assignment operators supported by the Wasm emitter.
 pub fn isAssignKind(op: Kind) -> bool {
   return op == KindEqualsToken || op == KindPlusEqualsToken || op == KindMinusEqualsToken
     || op == KindAsteriskEqualsToken || op == KindSlashEqualsToken
@@ -543,6 +550,9 @@ pub effect fn valueChildren(sf: &SourceFile<'_>, id: NodeId, out: &mut List<Node
   }
   if node.c.isSome() {
     run List<NodeId>.append(&mut out, node.c)
+  }
+  if k == KindForStatement && node.d.isSome() {
+    run List<NodeId>.append(&mut out, node.d)
   }
   let mut i: u32 = 0
   while i < node.list.count {
@@ -645,10 +655,10 @@ pub effect fn assigns(sf: &SourceFile<'_>, id: NodeId, name: string) -> bool
   }
   let node = sf.arena.get(id)
   let mut target = NodeId.none()
-  if node.kind == KindBinaryExpression && isAssignKind(node.operatorKind) {
+  if node.kind == KindBinaryExpression && isAssignmentOperator(node.operatorKind) {
     target = unwrapParens(sf, node.a)
   }
-  if node.kind == KindPrefixUnaryExpression
+  if (node.kind == KindPrefixUnaryExpression || node.kind == KindPostfixUnaryExpression)
     && (node.operatorKind == KindPlusPlusToken || node.operatorKind == KindMinusMinusToken) {
     target = unwrapParens(sf, node.a)
   }
@@ -992,43 +1002,32 @@ impl ProgramFacts {
   pub effect fn internString(self: &mut Self, text: string) -> u32
     ! OutOfMemoryError
     ? &mut Allocator {
+    // Reuse the scanner for escapes and template newlines. Compare cooked
+    // bytes directly so even an unpaired surrogate keeps its distinct value.
+    let mut scanner = Scanner.make(text, false)
+    scanner.tokenValueKind = TokenValueKindTemplate
+    scanner.tokenValueEnd = String.byteLength(text)
+    let decoded = run scanner.tokenValueBytes()
+    let bytes = decoded.asSlice()
     let slice = List<StaticString>.asSlice(&self.strings)
+    let existing = self.staticData.asSlice()
     let mut i: usize = 0
     while i < slice.length {
-      if String.view(&slice[i].text) == text {
-        return slice[i].ptr
+      if slice[i].length == bytes.length {
+        let start = u32.toUsize(slice[i].ptr - DATA_BASE) + 4
+        let mut j: usize = 0
+        while j < bytes.length && existing[start + j] == bytes[j] {
+          j = j + 1
+        }
+        if j == bytes.length {
+          return slice[i].ptr
+        }
       }
       i = i + 1
     }
-    // Decode the common escapes; anything else keeps the escaped character itself.
-    let raw = String.utf8Bytes(text)
-    let mut decoded = ByteBuf.make()
-    let mut r: usize = 0
-    while r < raw.length {
-      let ch = u8.toU32(raw[r])
-      if ch == 0x5C && r + 1 < raw.length {
-        let esc = u8.toU32(raw[r + 1])
-        if esc == 0x6E {
-          run decoded.push(0x0A)
-        } else if esc == 0x74 {
-          run decoded.push(0x09)
-        } else if esc == 0x72 {
-          run decoded.push(0x0D)
-        } else if esc == 0x30 {
-          run decoded.push(0x00)
-        } else {
-          run decoded.push(raw[r + 1])
-        }
-        r = r + 2
-      } else {
-        run decoded.push(raw[r])
-        r = r + 1
-      }
-    }
-    let len = usize.toU32(decoded.len())
+    let len = usize.toU32(bytes.length)
     let addr = run self.staticAlloc(4 + len)
     self.staticWrite32(addr, len)
-    let bytes = decoded.asSlice()
     let data = List<u8>.asMutSlice(&mut self.staticData.data)
     let base = u32.toUsize(addr - DATA_BASE) + 4
     let mut b: usize = 0
@@ -1036,8 +1035,7 @@ impl ProgramFacts {
       data[base + b] = bytes[b]
       b = b + 1
     }
-    let owned = run String.copy(text)
-    run List<StaticString>.append(&mut self.strings, StaticString { text: move owned, ptr: addr })
+    run List<StaticString>.append(&mut self.strings, StaticString { length: bytes.length, ptr: addr })
     return addr
   }
 
@@ -2367,4 +2365,85 @@ test effect fn floatLiteralsParseCorrectlyRounded() -> ()
   run Testing.expect(f64.toBits(parseFloatLiteral("1.7976931348623157e308")) == 0x7FEFFFFFFFFFFFFF, "f64 max")
   run Testing.expect(parseFloatLiteral("1_000.5") == 1000.5, "separator fallback")
   run Testing.expect(parseFloatLiteral("2.5e-3") == 0.0025, "negative exponent")
+}
+
+effect fn linkedFacts(source: string) -> ProgramFacts
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let sf = run Parser.parseSourceFile("test.ts", source)
+  let mut facts = ProgramFacts.make()
+  run facts.scan(&sf)
+  facts.link()
+  return move facts
+}
+
+effect fn assignsX(source: string) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let sf = run Parser.parseSourceFile("test.ts", source)
+  return run assigns(&sf, sf.root, "x")
+}
+
+test effect fn forBodyContributesFacts() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut arena = Arena.make(Allocator.systemAllocatorProvider())
+  let facts = run linkedFacts("function leaf(n: number): number { return n } function loop(n: number) { return Effect.gen(function* () { for (let i = 0; i < n; i = i + 1) { const c = yield* Config; yield* Effect.fail(new Boom(leaf(c))) } }) }")
+    |> Effect.provideMut<Allocator>(&mut arena)
+  let fns = List<FnSummary>.asSlice(&facts.functions)
+  run Testing.expect(facts.findTag("Boom") != 0, "a tag raised only in a for body is registered")
+  run Testing.expect(fns[1].errSet == tagBit(facts.findTag("Boom")) && fns[1].tier == TierSyncFail, "the failure escapes")
+  run Testing.expect(facts.findService("Config") == 0 && fns[1].envSet == slotBit(0), "the service is required")
+  let edges = List<CallEdge>.asSlice(&facts.edges)
+  let mut called = false
+  let mut e: usize = 0
+  while e < edges.length {
+    if edges[e].caller == 1 && edges[e].callee == 0 {
+      called = true
+    }
+    e = e + 1
+  }
+  run Testing.expect(called, "the call is an edge")
+}
+
+test effect fn assignsSeesEveryMutation() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut arena = Arena.make(Allocator.systemAllocatorProvider())
+  let writes: [string; 20] = [
+    "x++", "x--", "++x", "--x", "x = 1", "x += 1", "x -= 1", "x *= 1", "x /= 1", "x %= 1",
+    "x **= 1", "x <<= 1", "x >>= 1", "x >>>= 1", "x &= 1", "x |= 1", "x ^= 1", "x &&= 1", "x ||= 1", "x ??= 1",
+  ]
+  let mut i: usize = 0
+  while i < writes.length {
+    let found = run assignsX(writes[i]) |> Effect.provideMut<Allocator>(&mut arena)
+    run Testing.expect(found, "the operator writes to x")
+    i = i + 1
+  }
+  let reads: [string; 3] = ["x + 1", "x == 1", "y++"]
+  i = 0
+  while i < reads.length {
+    let found = run assignsX(reads[i]) |> Effect.provideMut<Allocator>(&mut arena)
+    run Testing.expect(!found, "x is only read")
+    i = i + 1
+  }
+}
+
+test effect fn stringEscapesDecodeBeforeInterning() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut arena = Arena.make(Allocator.systemAllocatorProvider())
+  let mut facts = ProgramFacts.make()
+  let plain = run facts.internString("A") |> Effect.provideMut<Allocator>(&mut arena)
+  let spellings: [string; 4] = ["\\x41", "\\u0041", "\\u{41}", "\\\nA"]
+  let mut i: usize = 0
+  while i < spellings.length {
+    let ptr = run facts.internString(spellings[i]) |> Effect.provideMut<Allocator>(&mut arena)
+    run Testing.expect(ptr == plain, "equal decoded values share one record")
+    i = i + 1
+  }
+  let actual = run facts.internString("\\uD83D\\uDE00") |> Effect.provideMut<Allocator>(&mut arena)
+  let expected = run facts.internString("😀") |> Effect.provideMut<Allocator>(&mut arena)
+  run Testing.expect(actual == expected, "surrogate pair and literal share a record")
+  let ptr = run facts.internString("\\b\\v\\f\\0") |> Effect.provideMut<Allocator>(&mut arena)
+  let data = facts.staticData.asSlice()
+  let start = u32.toUsize(ptr - DATA_BASE) + 4
+  run Testing.expect(data[start] == 8 && data[start + 1] == 11 && data[start + 2] == 12 && data[start + 3] == 0, "control escapes")
 }
