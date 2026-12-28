@@ -6,7 +6,13 @@ A TypeScript compiler and Effect.ts / VibeLang Ahead-of-Time (AOT) compiler targ
 
 ```sh
 npm install -g ts-silk
-# or run directly
+```
+
+The pricing example lives in the repository. To try it with `npx`, start in a directory where you can create a new checkout.
+
+```sh
+git clone https://github.com/roninjin10/ts-silk.git
+cd ts-silk
 npx ts-silk aot examples/effect-pricing/pricing.ts -o pricing.wasm
 ```
 
