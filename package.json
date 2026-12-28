@@ -14,6 +14,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "bench": "bun bench/compile.mjs",
     "build": "silk build --release",
     "test": "silk test && bun proofs/verify.mjs && bun tests/e2e/e2e.test.mjs && bun examples/run-examples.mjs",
     "test:e2e": "bun tests/e2e/e2e.test.mjs",

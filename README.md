@@ -30,6 +30,19 @@ Run the Effect.ts & VibeLang WebAssembly test suite (575 assertions, `wasm-valid
 bun examples/run-examples.mjs
 ```
 
+### Compiler latency
+
+Run `silk build --release` with the Silk version in `silk.toml`, then `bun run bench`.
+This times the native `aot` command from process launch through writing a fresh Wasm file
+for the pricing and Fibonacci examples. Each module must instantiate without compiler
+diagnostics, pass success and error cases, and match the first build byte for byte.
+Validation, temporary file cleanup and the release build are outside the timer.
+
+The JSON reports the first invocation, then three warmups and 21 measured invocations
+per example, with median and nearest-rank p95 in milliseconds. Compare repeated runs
+on the same machine with matching input hashes and toolchain versions.
+The table below measures execution of the compiled modules separately.
+
 ### Measured AOT WebAssembly Benchmarks (Apple Silicon, Bun)
 
 All checksums verified bit-for-bit against JavaScript reference implementations:
