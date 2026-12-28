@@ -36,6 +36,10 @@ jobs:
           node-version: 26.15.1
           package-manager-cache: false
       - name: Install Silk
+        # The pinned installer checks GitHub release metadata, even for an exact tag.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
           curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/2a50c925bba091f44bf96cb1e5de2d59ac27ce38/install.sh | SILK_RELEASE=v0.1.0-dev.123+2a50c925bba0 sh
           echo "$HOME/.silk/bin" >> "$GITHUB_PATH"
