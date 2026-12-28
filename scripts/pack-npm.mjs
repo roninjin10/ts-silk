@@ -2,16 +2,14 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { TARGETS } from "./native-targets.mjs";
+import { TARGETS, nativeTarget } from "./native-targets.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
 const version = pkg.version;
 
 const allTargets = process.argv.includes("--all");
-const selected = allTargets
-  ? TARGETS
-  : TARGETS.filter((t) => t.os === process.platform && t.cpu === process.arch);
+const selected = allTargets ? TARGETS : [nativeTarget()];
 
 const outBase = path.join(root, "dist/npm");
 mkdirSync(outBase, { recursive: true });

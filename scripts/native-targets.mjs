@@ -8,8 +8,13 @@ export const TARGETS = [
   { os: "win32", cpu: "x64", triple: "x86_64-pc-windows-msvc", exe: "ts-silk.exe" },
 ];
 
+export function nativeTarget(os = process.platform, cpu = process.arch) {
+  const target = TARGETS.find(t => t.os === os && t.cpu === cpu);
+  if (!target) throw new Error(`Unsupported platform ${os}-${cpu}`);
+  return target;
+}
+
 export function releaseBinary(root) {
-  const target = TARGETS.find(t => t.os === process.platform && t.cpu === process.arch);
-  if (!target) throw new Error(`Unsupported platform ${process.platform}-${process.arch}`);
+  const target = nativeTarget();
   return path.join(root, "build", target.triple, "release", target.exe);
 }
