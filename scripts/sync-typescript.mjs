@@ -56,16 +56,20 @@ if (existsSync(path.join(localTsgo, ".git"))) {
     `https://api.github.com/repos/microsoft/typescript-go/compare/${pinnedSha}...main`,
     { headers: { "User-Agent": "ts-silk-sync" } },
   );
-  if (resp.ok) {
-    const data = await resp.json();
-    headSha = data.commits?.at(-1)?.sha ?? pinnedSha;
-    commits = (data.commits ?? []).map((c) => ({
-      sha: c.sha,
-      date: (c.commit?.author?.date ?? "").slice(0, 10),
-      subject: (c.commit?.message ?? "").split("\n")[0],
-    }));
-    touchedFiles = (data.files ?? []).map((f) => f.filename);
+  if (!resp.ok) {
+    throw new Error(`Failed to compare typescript-go ${pinnedSha}...main (HTTP ${resp.status})`);
   }
+  const data = await resp.json();
+  if (!Array.isArray(data?.commits)) {
+    throw new Error("Invalid typescript-go comparison response: missing commit list");
+  }
+  headSha = data.commits.at(-1)?.sha ?? pinnedSha;
+  commits = data.commits.map((c) => ({
+    sha: c.sha,
+    date: (c.commit?.author?.date ?? "").slice(0, 10),
+    subject: (c.commit?.message ?? "").split("\n")[0],
+  }));
+  touchedFiles = (data.files ?? []).map((f) => f.filename);
 }
 
 const affectedModules = new Map();
