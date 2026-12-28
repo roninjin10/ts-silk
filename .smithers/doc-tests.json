@@ -1,0 +1,6 @@
+{
+  "README.md": [
+    "tests/e2e/quick-start.test.mjs",
+    "tests/e2e/e2e.test.mjs"
+  ]
+}

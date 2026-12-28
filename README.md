@@ -23,12 +23,16 @@ Prebuilt native binaries are distributed via optional platform packages (`@ts-si
 ```sh
 ts-silk aot examples/effect-pricing/pricing.ts -o pricing.wasm
 ts-silk aot examples/vibelang-fib/fib.vibe -o fib.wasm
-ts-silk check examples/effect-pricing/pricing.ts
-ts-silk emit examples/effect-pricing/pricing.ts
-ts-silk emit examples/effect-pricing/pricing.ts -o pricing.js
+ts-silk check tests/e2e/fixtures/emit.ts
+ts-silk emit tests/e2e/fixtures/emit.ts
+ts-silk emit tests/e2e/fixtures/emit.ts -o example.mjs
 ```
 
+Run the commands from the repository root. The WebAssembly exports return `115n` for `safeTotal(100n)` and `55n` for `fib(10n)`. The pricing source uses Effect constructs that the separate type checker currently rejects. Use the smaller TypeScript fixture for `check` and `emit`. Its emitted module exports `greet("reader")`, which returns `"hello reader"`.
+
 `emit` writes JavaScript to stdout by default. Use `-o` to save it to a file. A syntax error stops emission before the destination is opened.
+
+The [quick start test](tests/e2e/quick-start.test.mjs) runs these five commands through the CLI wrapper, instantiates both Wasm modules and imports the JavaScript. The [end-to-end suite](tests/e2e/e2e.test.mjs) also checks that a syntax error leaves a pre-existing file intact. Its separate known-gap report includes cases where `emit` exits successfully but loses code, including loops and classes. Check your generated JavaScript before using it.
 
 Run the Effect.ts & VibeLang WebAssembly test suite (575 assertions, `wasm-validate`, and benchmarks):
 
@@ -82,9 +86,11 @@ All checksums verified bit-for-bit against JavaScript reference implementations:
 ## Verification, Fuzzing & Formal Proofs
 
 ```sh
-silk check                        # Type-check & borrow-check all 31 Silk modules (0.38s)
+silk check                        # Type-check and borrow-check the package
 silk test                         # Run the Silk unit tests
 bun proofs/verify.mjs             # Z3 formal proofs: 32 obligations unsat, 36/36 seeded bugs refuted
+silk build --release              # Build the local CLI before testing the examples
+node --test tests/e2e/quick-start.test.mjs
 bun tests/e2e/e2e.test.mjs        # E2E tests (CLI, emit, NPM, Bun+Node Wasm)
 bun tests/fuzz/fuzz-aot-wasm.mjs  # Differential AOT-to-Wasm fuzzer (150 cases, 25,140 assertions, 0 divergences)
 bun tests/fuzz/fuzz-parser-scanner.mjs # Adversarial parser/scanner crash fuzzer (200 inputs, 0 crashes)
@@ -98,3 +104,5 @@ bun scripts/sync-typescript.mjs   # Check upstream typescript-go commits since U
 - **Smithers CI:** `WORKSPACE.ts`, `PACKAGE.ts`, and `.github/workflows/`.
 - **TypeScript Rebase Workflow:** `UPSTREAM_TSGO_COMMIT` pins the synced `microsoft/typescript-go` commit. `.smithers/workflows/sync-typescript.tsx` and `.github/workflows/sync-typescript.yml` inspect commits since that SHA, map changed Go files to Silk modules, port deltas, and verify with `silk test` + Wasm examples.
 - **Upstream Silk Contributions:** Bugs/gaps hit while building `ts-silk` are tracked in `SILK_BUGS.md` and filed upstream (`silk-lang/silk#3450`, `silk-lang/silk#3451`).
+
+Update the affected pages in the same change as a [linked test](.smithers/doc-tests.json). [Smithers dependency checks](https://github.com/smithersai/action/blob/9ffe28243c293febcd2731bfdc5abe06d56b2dc0/docs/impact.md)
